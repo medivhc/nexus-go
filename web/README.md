@@ -60,7 +60,8 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 - **路径健康**：已解析路径 `score` 的均值（`score>1` 时按 0–100 归一，
   实测真机引擎返回 85 这种 0–100 值；mock 沿用同一尺度）。
 - **平均延迟**：直连路径实测 RTT 均值；**RTT 为 0 一律显示“未测得”**，
-  不显示 0 ms（I2 的 `ExplainRoute` 不实测 RTT，见 BUILD.md I2 遗留）。
+  不显示 0 ms（I3 起 `ExplainRoute` 内拨测目标计时，本地/blocked/公网
+  目的地仍为 0）。
 - **设备延迟**：proto 的 `Device` 没有 RTT 字段，页面逐设备调
   `ExplainRoute（设备名）`取得；失败或 0 → “未测得”。
 - **路径列表**：proto 无 ListPaths，逐服务调 `DirectoryService.Resolve`
@@ -76,34 +77,36 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
   （与 CLI 同一接口）。
 - **加入新设备**：调 `NodeService.Join`（重加入形态）；首次入网仍需 CLI
   `--via`（proto `JoinRequest` 无管理端地址字段），弹窗与报错都如实写明。
+- **生成邀请码**：调 `NodeService.Invite`（I3 P5，与 CLI `nexus invite`
+  同一 store 调用；一次性、10 分钟有效，仅管理端）。
 
-## proto 缺口（给 M3-complete 轨，不是本轨能补的）
+## proto 缺口（I3 集成后状态）
 
-本轮不改 proto（冻结）。以下缺口已在页面里用推导/禁用兜底，待 M3 补齐
-方法后页面直接改调新方法，不改页面结构：
+以下缺口仍在页面里用推导/禁用兜底；已闭合的项见后：
 
-1. 无 ListPaths / ListRelays（路径列表与中继池现为推导值）。
+1. 无 ListPaths / ListRelays（路径列表与中继池现为推导值）——延期 I4。
 2. 无每设备 RTT 字段（现逐设备 ExplainRoute）。
-3. `DoctorService` 服务端未落地（I2 的 `internal/control` 未注册）：
-   live 下体检与诊断卡会报 `[unimplemented] HTTP 404`，mock 下正常。
-   `npm run livecheck` 会断言这一失败（真 daemon 实测，见下）。
-4. `ExplainRoute` RTT 恒 0（I2 遗留；M3 轨决策前置，路径页不编造数值）。
-5. `ListServices` 只列本机服务（I2 已知限制）；`Resolve` 远端返回 port 0。
-6. `Path.score` 的量纲未在 proto 写明（实测 0–100，页面已归一）。
+3. `ListServices` 只列本机服务（I2 已知限制）；`Resolve` 远端返回 port 0
+   ——远端服务列表延期 I4。
+4. `Path.score` 的量纲未在 proto 写明（实测 0–100，页面已归一）。
 
-## 集成：daemon 接线点（协调者做，本轨不动 daemon）
+已闭合（I3 集成）：`DoctorService` 服务端已注册（`RunChecks`/`GetReport`
+均可用）；`ExplainRoute` RTT 已实测（内拨测，见 `I3-TASK.md` §4）；
+`NodeService.Invite` 已落地（设备页“生成邀请码”）。
+
+## 集成：daemon 接线点（I3 集成已做）
 
 - `internal/console`：唯一导出 `console.Handler() http.Handler`，
   把 `web/dist/` 以 `go:embed` 嵌进二进制并暴露；未知路径回落 index.html，
   index.html `Cache-Control: no-store`。
-- 接线（在 `cmd/nexus/daemon.go`，本轨未改）：
-  `mux.Handle("/ui/", http.StripPrefix("/ui/", console.Handler()))`；
-  挂 `/` 也可以（前端用 hash 路由 + 相对资源路径，任意前缀可用）。
-- **R158 回环令牌**：`Handler()` 本身不做鉴权；daemon 挂载前须用自己的
-  token 中间件包一层（M11 轨落地）。前端在 `window.__NEXUS_LOOPBACK_TOKEN__`
-  被服务端设置时，会以 `Authorization: Bearer` 发出；未设置则不带。
+- 接线（`cmd/nexus/daemon.go`）：`ctrlSrv.SetConsoleHandler(console.Handler())`，
+  控制台挂在回环监听的 `/`（Connect API 在 `/nexus.v1.*`，无冲突）。
+- **R158 回环令牌**：静态文件不做鉴权（无秘密；见 `internal/control/server.go`
+  的注释），API 路径仍要求 `X-Nexus-Loopback-Token`。前端从本页 URL 的
+  `?token=` 读令牌（`nexus ui` 打开的 URL 自带），随每个 API 调用发出；
   控制台不做登录 UI、不存 token、不打 token 进日志。
-- 构建顺序：`web/` 里 `npm run build` → `web/dist/` 进仓 →
+- 构建顺序：`web/` 里 `npm run build` → `sh web/scripts/sync-dist.sh` →
+  `web/dist/` 与 `internal/console/dist/` 双份进仓 →
   `go build ./...` 无需 node。
 
 ## 验证（本机实测，均有命令与输出）
@@ -114,5 +117,5 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 - 真 daemon livecheck（沙盒 `nexus init testbox` + daemon，回环
   `127.0.0.1:45061`）：生成客户端 `listDevices` / `listServices` /
   `explainRoute` / `listRules` / `resolve（全名）` 全部通，与 CLI
-  `nexus services` / `route explain` 输出一致；`getReport` / `runChecks`
-  按预期报 `[unimplemented] HTTP 404`（DoctorService 未注册，见缺口 3）。
+  `nexus services` / `route explain` 输出一致；I3 集成后 `getReport` /
+  `runChecks` 也通（DoctorService 已注册，M10 当时的 404 是未集成态）。

@@ -19,7 +19,12 @@ import {
 } from "../gen/nexus/v1/common_pb.js";
 import { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
 import { Rule } from "../gen/nexus/v1/routing_pb.js";
-import type { Api, DoctorReport, RouteExplanation } from "./types.js";
+import type {
+  Api,
+  DoctorReport,
+  InviteResult,
+  RouteExplanation,
+} from "./types.js";
 
 function peerId(seed: string): Uint8Array<ArrayBuffer> {
   // Deterministic fake 32-byte peer id (NOT a real key): FNV-ish hash of the name.
@@ -239,6 +244,20 @@ export class MockApi implements Api {
     );
     this.rosterVersion += 1n;
     return { devices: [...this.devices] };
+  }
+
+  async invite(): Promise<InviteResult> {
+    await this.lag();
+    // Fake code in the real 6+6 shape; the mock manager is the first
+    // device, and the fingerprint is its deterministic fake peer id.
+    // A real invite is single-use / 10 minutes — the mock never burns.
+    const mgr = this.devices[0];
+    return {
+      code: "DEMO12-ABCDEF",
+      managerPeerId: mgr ? mgr.peerId : peerId("mock-manager"),
+      rootFingerprint: peerId("mock-root"),
+      managerAddrs: ["10.144.144.4:4433"],
+    };
   }
 
   async revoke(peerId: Uint8Array) {

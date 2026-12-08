@@ -449,6 +449,39 @@
         ]
       }
     },
+    "/nexus.v1.NodeService/Invite": {
+      "post": {
+        "summary": "Invite issues a fresh join code for the next device (R02, R62;\nI3 P5). Manager only: same store call as `nexus invite`.",
+        "operationId": "NodeService_Invite",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1InviteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1InviteRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NodeService"
+        ]
+      }
+    },
     "/nexus.v1.NodeService/Join": {
       "post": {
         "summary": "Join enters the network with a short join code (R02, R62).",
@@ -1270,6 +1303,35 @@
         },
         "joinCode": {
           "type": "string"
+        }
+      }
+    },
+    "v1InviteRequest": {
+      "type": "object"
+    },
+    "v1InviteResponse": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Single-use join code, valid for 10 minutes (same as `nexus invite`)."
+        },
+        "managerPeerId": {
+          "type": "string",
+          "format": "byte",
+          "description": "Manager peer id (32 bytes) for --expect-peer verification."
+        },
+        "rootFingerprint": {
+          "type": "string",
+          "format": "byte",
+          "description": "Root public key, for the joiner to compare after joining."
+        },
+        "managerAddrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Manager addresses for `nexus join \u003ccode\u003e --via \u003caddr\u003e` (the\ndaemon's advertised addresses; may be empty when unknown)."
         }
       }
     },

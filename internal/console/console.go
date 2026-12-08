@@ -10,25 +10,24 @@
 // `go build ./...` works from a clean checkout without node installed.
 // Never edit internal/console/dist/ by hand — it is generated.
 //
-// Wiring (integration stage, coordinator-owned — NOT done here; this
-// package deliberately does not touch cmd/nexus/daemon.go):
+// Wiring (I3 integration, done in cmd/nexus/daemon.go):
 //
-//	mux.Handle("/ui/", http.StripPrefix("/ui/", console.Handler()))
+//	ctrlSrv.SetConsoleHandler(console.Handler())
 //
-// The console uses hash routing (#/, #/devices, ...) and relative asset
-// URLs (Vite base './'), so it works mounted at any prefix. Mounting at
-// "/" works too: mux.Handle("/", console.Handler()).
+// The console is served at "/" on the loopback listener (the Connect
+// API lives under /nexus.v1.*, so there is no path collision). It uses
+// hash routing (#/, #/devices, ...) and relative asset URLs (Vite
+// base './'), so it works mounted at any prefix.
 //
 // Authentication (R158 loopback token, M11 track): Handler itself does
-// no auth. The daemon must wrap it with its token-checking middleware
-// before mounting, e.g.:
-//
-//	mux.Handle("/ui/", authMiddleware(http.StripPrefix("/ui/", console.Handler())))
-//
-// The frontend sends the token when the serving page sets
-// window.__NEXUS_LOOPBACK_TOKEN__ (see web/src/api/connect.ts); without
-// a token the console's API calls go out unauthenticated, exactly like
-// the CLI does today.
+// no auth — the loopback listener serves static files without the
+// token check (they carry no secret; the token lives only in the
+// console tab's own URL) and token-checks every API path. The
+// frontend reads the token from its URL (?token=, put there by
+// `nexus ui`) and sends it as header X-Nexus-Loopback-Token on every
+// API call (see web/src/api/connect.ts). No token is ever stored,
+// logged, or shown in the UI by this console, and no login UI is
+// built here.
 package console
 
 import (

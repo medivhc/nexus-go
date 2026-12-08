@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/console"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/doctor"
@@ -298,6 +299,11 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("doctor runner: %w", err)
 	}
 	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner))
+	// Web console (M10, I3 integration): the daemon serves the built
+	// console at "/" on the loopback listener. Static files are not
+	// token-gated (see control.Server.SetConsoleHandler); every API
+	// call the console makes still carries the R158 token header.
+	ctrlSrv.SetConsoleHandler(console.Handler())
 	controlAddr, err := ctrlSrv.ListenLoopback(":0")
 	if err != nil {
 		return fmt.Errorf("control plane loopback: %w", err)

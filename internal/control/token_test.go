@@ -1,10 +1,13 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -170,6 +173,83 @@ func TestLoopbackTokenEnforced(t *testing.T) {
 	}
 	if len(resp.Msg.GetDevices()) != 1 || resp.Msg.GetDevices()[0].GetName() != "mgrnode" {
 		t.Fatalf("right token ListDevices = %+v, want one device mgrnode", resp.Msg.GetDevices())
+	}
+}
+
+// TestLoopbackConsoleMount: with a console handler set, the loopback
+// listener serves static paths ("/", "/assets/...") WITHOUT the token
+// — the files carry no secret — while API paths under /nexus.v1.*
+// still require it. Without a console handler, "/" answers 404
+// (the mux has no such route).
+func TestLoopbackConsoleMount(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := newManagerStore(t, dir, "mgrnode")
+	token, err := GenerateLoopbackToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New()
+	srv.SetLoopbackToken(token)
+	srv.RegisterNode(NewNodeService(store))
+	srv.SetConsoleHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "CONSOLE")
+	}))
+	addr, err := srv.ListenLoopback(":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string, withToken bool) (int, string) {
+		req, err := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withToken {
+			req.Header.Set(LoopbackTokenHeader, token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	// Static paths: no token needed (this is what `nexus ui`'s probe
+	// and the browser's plain GET rely on).
+	if code, body := get("/", false); code != http.StatusOK || body != "CONSOLE" {
+		t.Fatalf("GET / without token: %d %q, want 200 CONSOLE", code, body)
+	}
+	if code, body := get("/assets/index-abc.js", false); code != http.StatusOK || body != "CONSOLE" {
+		t.Fatalf("GET /assets/... without token: %d %q, want 200 CONSOLE", code, body)
+	}
+	// API paths: still token-gated. Unary Connect calls are POST with
+	// a JSON body; a GET is rejected by the protocol itself (not the
+	// token gate), so the with-token case posts.
+	if code, _ := get("/nexus.v1.NodeService/ListDevices", false); code != http.StatusUnauthorized {
+		t.Fatalf("GET API without token: %d, want 401", code)
+	}
+	post := func(withToken bool) int {
+		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/nexus.v1.NodeService/ListDevices", bytes.NewReader([]byte("{}")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if withToken {
+			req.Header.Set(LoopbackTokenHeader, token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	if code := post(false); code != http.StatusUnauthorized {
+		t.Fatalf("POST API without token: %d, want 401", code)
+	}
+	if code := post(true); code != http.StatusOK {
+		t.Fatalf("POST API with token: %d, want 200", code)
 	}
 }
 

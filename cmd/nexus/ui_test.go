@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,9 +78,19 @@ func TestUIHelp(t *testing.T) {
 func TestConsoleURL(t *testing.T) {
 	token := strings.Repeat("a1", 32)
 	got := consoleURL("127.0.0.1:4321", token)
-	want := "http://127.0.0.1:4321/?token=" + token
-	if got != want {
-		t.Fatalf("consoleURL = %q, want %q", got, want)
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Scheme != "http" || u.Host != "127.0.0.1:4321" || u.Path != "/" {
+		t.Fatalf("consoleURL = %q, want http://127.0.0.1:4321/ with token+api params", got)
+	}
+	if u.Query().Get("token") != token {
+		t.Fatalf("consoleURL token = %q, want %q", u.Query().Get("token"), token)
+	}
+	// The served console defaults to live mode against this same daemon.
+	if u.Query().Get("api") != "http://127.0.0.1:4321" {
+		t.Fatalf("consoleURL api = %q, want http://127.0.0.1:4321", u.Query().Get("api"))
 	}
 }
 
@@ -113,7 +124,7 @@ func TestUINoBrowserWithRunningDaemon(t *testing.T) {
 	for _, want := range []string{
 		"daemon: already running (control plane " + addr + ")",
 		"console: http://127.0.0.1:",
-		"/?token=" + token,
+		"token=" + token,
 		"does not serve the console page yet",
 	} {
 		if !strings.Contains(out, want) {
@@ -199,7 +210,7 @@ func TestUIStartsDaemonWhenDown(t *testing.T) {
 	if !strings.Contains(out, "daemon: started (control plane "+addr+")") {
 		t.Fatalf("output missing 'daemon: started':\n%s", out)
 	}
-	if !strings.Contains(out, "/?token="+token) {
+	if !strings.Contains(out, "token="+token) {
 		t.Fatalf("output missing console URL with the token:\n%s", out)
 	}
 }

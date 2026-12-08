@@ -32,6 +32,11 @@ type Server struct {
 	// (ServeStream) never consults it. Empty means no token check
 	// (tests and pre-R158 daemons).
 	loopbackToken string
+	// consoleHandler, when non-nil, serves the M10 web console's
+	// static files on the loopback listener (SetConsoleHandler, before
+	// ListenLoopback). The QUIC bridge never serves it: remote peers
+	// must not get the console. See loopbackHandler for the auth rule.
+	consoleHandler http.Handler
 }
 
 // New returns a Server with an empty mux. Register the services before
@@ -81,6 +86,18 @@ func (s *Server) SetLoopbackToken(token string) {
 	s.mu.Unlock()
 }
 
+// SetConsoleHandler mounts the M10 web console's static files on the
+// loopback listener (I3 integration). Call it before ListenLoopback;
+// a nil handler means no console (tests, headless daemons). The
+// console is served at "/" — the Connect API lives under
+// /nexus.v1.*, so there is no path collision. See loopbackHandler
+// for why the static files are not token-gated.
+func (s *Server) SetConsoleHandler(h http.Handler) {
+	s.mu.Lock()
+	s.consoleHandler = h
+	s.mu.Unlock()
+}
+
 // loopbackHandler wraps the mux with the R158 token check. It is used
 // by the loopback listener ONLY: the QUIC bridge (ServeStream) serves
 // the bare mux, so network peers keep authenticating by certificate
@@ -90,11 +107,26 @@ func (s *Server) SetLoopbackToken(token string) {
 // outside h2c would go out as an HTTP/1.1 response on a connection
 // where the client speaks HTTP/2 prior knowledge, which the client
 // rejects as a malformed frame instead of Unauthenticated.
+//
+// Console exception (I3 integration): when a console handler is set,
+// paths outside /nexus.v1.* are served by it WITHOUT the token check.
+// The static files carry no secret — the token lives only in the
+// console tab's own URL (?token=), which a foreign local page cannot
+// read — and every API call the console makes still goes through the
+// token-checked mux below. Gating the HTML would break the entry
+// point (`nexus ui` opens it with a plain browser GET, and its probe
+// does the same) without adding security: the data boundary is the
+// API, not the shell.
 func (s *Server) loopbackHandler() http.Handler {
 	checked := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		want := s.loopbackToken
+		console := s.consoleHandler
 		s.mu.Unlock()
+		if console != nil && !isConnectAPIPath(r.URL.Path) {
+			console.ServeHTTP(w, r)
+			return
+		}
 		if want != "" && !ValidLoopbackToken(want, r.Header.Get(LoopbackTokenHeader)) {
 			http.Error(w, "missing or invalid loopback token", http.StatusUnauthorized)
 			return
@@ -102,6 +134,13 @@ func (s *Server) loopbackHandler() http.Handler {
 		s.mux.ServeHTTP(w, r)
 	})
 	return h2c.NewHandler(checked, &http2.Server{})
+}
+
+// isConnectAPIPath reports whether p is a Connect RPC path: all of
+// them live under /nexus.v1.<Service>/, so anything else on the
+// loopback listener is console static content.
+func isConnectAPIPath(p string) bool {
+	return len(p) > len("/nexus.v1.") && p[:len("/nexus.v1.")] == "/nexus.v1."
 }
 
 // Handler returns the mux serving every registered service, wrapped
@@ -123,7 +162,9 @@ func (s *Server) Handler() http.Handler {
 // must carry header X-Nexus-Loopback-Token with the token the daemon
 // wrote to ~/.nexus/control-token; missing or wrong answers 401
 // (connect maps it to Unauthenticated). The QUIC bridge does not use
-// this handler and is unaffected.
+// this handler and is unaffected. Exception: when SetConsoleHandler
+// was called, non-API paths (anything outside /nexus.v1.*) are served
+// by the console handler without the token check — see loopbackHandler.
 func (s *Server) ListenLoopback(addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {

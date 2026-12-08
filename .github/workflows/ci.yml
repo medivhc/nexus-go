@@ -45,3 +45,43 @@ jobs:
           buf lint
           buf generate
           test -z "$(git status --porcelain gen)"
+
+  web:
+    # M10 console (I3): typecheck + build + smoke + codegen/dist freshness.
+    # The Go build embeds internal/console/dist, so a stale dist would
+    # ship an old console — this job fails when a rebuild changes the
+    # committed dist or the generated TS client.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Smoke
+        run: npm run smoke
+      - name: TS codegen check
+        run: |
+          # buf v1.76.0 prebuilt binary (same pin as the Go job); the
+          # protoc-gen-es / protoc-gen-connect-es plugins come from
+          # web/node_modules/.bin (see web/scripts/codegen.sh).
+          mkdir -p "$HOME/bin"
+          curl -sSL https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-Linux-x86_64 -o "$HOME/bin/buf"
+          chmod +x "$HOME/bin/buf"
+          export PATH="$HOME/bin:$PATH"
+          npm run codegen
+          test -z "$(git status --porcelain ../web/src/gen)"
+      - name: Dist freshness check
+        run: |
+          sh scripts/sync-dist.sh
+          test -z "$(git status --porcelain ../web/dist ../internal/console/dist)"

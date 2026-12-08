@@ -20,7 +20,8 @@ export interface RouteExplanation {
   /** "direct" | "relay" | "transit" | "blocked" (proto ExplainRouteResponse.via). */
   via: string;
   /** Measured RTT in ms. 0 means "not measured" — callers must render
-   *  "未测得", never "0 ms" (I2: ExplainRoute RTT is unmeasured). */
+   *  "未测得", never "0 ms" (I3: ExplainRoute measures RTT by probing
+   *  the target; local/blocked/public destinations stay 0). */
   rttMs: bigint;
 }
 
@@ -30,9 +31,18 @@ export interface DoctorReport {
   summary: string;
 }
 
+export interface InviteResult {
+  code: string;
+  managerPeerId: Uint8Array;
+  rootFingerprint: Uint8Array;
+  managerAddrs: string[];
+}
+
 export interface Api {
   listDevices(): Promise<{ devices: Device[]; rosterVersion: bigint }>;
   join(code: string, deviceName: string): Promise<{ devices: Device[] }>;
+  /** Issues a fresh join code (NodeService.Invite, I3 P5). Manager only. */
+  invite(): Promise<InviteResult>;
   revoke(peerId: Uint8Array<ArrayBuffer>): Promise<bigint>;
   listServices(): Promise<Service[]>;
   publishService(service: Service): Promise<void>;

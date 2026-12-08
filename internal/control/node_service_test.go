@@ -142,6 +142,52 @@ func TestNodeServiceRevokeAndRotateRoot(t *testing.T) {
 	}
 }
 
+// TestNodeServiceInvite covers P5: the manager issues a fresh code
+// (single-use shape, manager peer id + root fingerprint attached),
+// and a member device is refused with FailedPrecondition.
+func TestNodeServiceInvite(t *testing.T) {
+	dir := t.TempDir()
+	store, self := newManagerStore(t, dir, "mgrnode")
+	svc := NewNodeService(store)
+	ctx := context.Background()
+
+	inv, err := svc.Invite(ctx, connect.NewRequest(&nexusv1.InviteRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := inv.Msg.GetCode()
+	if len(code) != 13 || code[6] != '-' {
+		t.Fatalf("invite code = %q, want 6+6 shape", code)
+	}
+	if string(inv.Msg.GetManagerPeerId()) != string(self[:]) {
+		t.Fatal("invite manager_peer_id is not the self peer id")
+	}
+	root, err := store.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(inv.Msg.GetRootFingerprint()) != string(root.Public) {
+		t.Fatal("invite root_fingerprint is not the root public key")
+	}
+	// A second invite is a different code (single-use codes are fresh).
+	inv2, err := svc.Invite(ctx, connect.NewRequest(&nexusv1.InviteRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv2.Msg.GetCode() == code {
+		t.Fatal("second invite returned the same code")
+	}
+
+	// A member (no root private key) cannot issue codes.
+	memberDir := t.TempDir()
+	member, _ := newMemberStore(t, memberDir, store)
+	memberSvc := NewNodeService(member)
+	_, err = memberSvc.Invite(ctx, connect.NewRequest(&nexusv1.InviteRequest{}))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("member Invite err = %v, want CodeFailedPrecondition", err)
+	}
+}
+
 // TestNodeServiceInitNetwork covers the three branches: a fresh store
 // really initialises (join code out), a manager refuses as
 // AlreadyExists, and a member refuses as FailedPrecondition.

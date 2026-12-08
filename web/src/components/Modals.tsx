@@ -55,6 +55,89 @@ export function JoinDeviceModal({ onClose, onDone }: { onClose: () => void; onDo
   );
 }
 
+/** Issue a join code. Calls NodeService.Invite (I3 P5 — the same store
+ *  call as `nexus invite`): single-use, valid for 10 minutes, manager
+ *  only. The modal shows the code, the join command for the new
+ *  device, and the root fingerprint to compare after joining. */
+export function InviteCodeModal({ onClose }: { onClose: () => void }) {
+  const { api } = useApi();
+  const [code, setCode] = useState("");
+  const [via, setVia] = useState("");
+  const [fingerprint, setFingerprint] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const issue = async () => {
+    setError("");
+    setBusy(true);
+    try {
+      const res = await api.invite();
+      setCode(res.code);
+      setVia(res.managerAddrs[0] ?? "");
+      setFingerprint(
+        [...res.rootFingerprint]
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join(""),
+      );
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="生成加入码" onClose={onClose}>
+      {!code && !error && (
+        <p className="mb-4 text-sm text-slate-400">
+          为下一台设备签发一个加入码（一次性、10 分钟有效，仅管理端可签发，与 CLI `nexus invite` 同一接口）。
+        </p>
+      )}
+      {error && <p className="mb-3 text-sm text-red-300">{error}</p>}
+      {code && (
+        <>
+          <Field label="加入码（一次性，10 分钟内有效）">
+            <input className={inputClass} value={code} readOnly onFocus={(e) => e.target.select()} />
+          </Field>
+          <Field label="在新设备上运行">
+            <input
+              className={inputClass}
+              value={via ? `nexus join ${code} --via ${via}` : `nexus join ${code} --via <管理端地址>`}
+              readOnly
+              onFocus={(e) => e.target.select()}
+            />
+          </Field>
+          <p className="mb-4 break-all font-mono text-xs text-slate-500">
+            根指纹（加入后核对）：{fingerprint}
+          </p>
+        </>
+      )}
+      <div className="flex justify-end gap-2">
+        <GhostButton onClick={onClose}>关闭</GhostButton>
+        {code ? (
+          <PrimaryButton
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(code);
+                setCopied(true);
+              } catch {
+                setCopied(false);
+              }
+            }}
+          >
+            {copied ? "已复制" : "复制加入码"}
+          </PrimaryButton>
+        ) : (
+          <PrimaryButton onClick={issue} disabled={busy}>
+            {busy ? "签发中…" : "签发加入码"}
+          </PrimaryButton>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
 export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
   const { api } = useApi();
   const [name, setName] = useState("");

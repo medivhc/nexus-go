@@ -5,12 +5,14 @@
 // Base URL selection (see index.ts): VITE_NEXUS_API_URL at build time, or
 // ?api=<url> at runtime (for acceptance against a running daemon).
 //
-// R158 loopback token (M11 track, NOT implemented here): when the console
-// is served by `nexus ui`, the serving page may set
-// window.__NEXUS_LOOPBACK_TOKEN__ before this module loads; the transport
-// then sends it as `Authorization: Bearer <token>`. No token is ever
-// stored, logged, or shown in the UI by this console, and no login UI is
-// built here — the token is injected by the daemon side (M11).
+// R158 loopback token (I3 integration): when the console is served by
+// the daemon, `nexus ui` opens it as /?token=<hex>&api=<origin>; the
+// token is read from the page URL here and sent as header
+// X-Nexus-Loopback-Token on every API call (the frozen loopback
+// contract — same header the CLI sends). No token is ever stored,
+// logged, or shown in the UI by this console, and no login UI is
+// built here. Without a token the requests go out unchanged and the
+// daemon answers 401, surfaced verbatim.
 import { createPromiseClient, type PromiseClient } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 import { NodeService } from "../gen/nexus/v1/node_connect.js";
@@ -18,6 +20,7 @@ import { DirectoryService } from "../gen/nexus/v1/directory_connect.js";
 import { RoutingService } from "../gen/nexus/v1/routing_connect.js";
 import { DoctorService } from "../gen/nexus/v1/doctor_connect.js";
 import {
+  InviteRequest,
   JoinRequest,
   ListDevicesRequest,
   RevokeRequest,
@@ -40,15 +43,10 @@ import type { Service } from "../gen/nexus/v1/common_pb.js";
 import type {
   Api,
   DoctorReport,
+  InviteResult,
   RouteExplanation,
 } from "./types.js";
 import type { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
-
-declare global {
-  interface Window {
-    __NEXUS_LOOPBACK_TOKEN__?: string;
-  }
-}
 
 export class ConnectApi implements Api {
   private node: PromiseClient<typeof NodeService>;
@@ -59,17 +57,18 @@ export class ConnectApi implements Api {
   constructor(baseUrl: string) {
     const token =
       typeof window !== "undefined"
-        ? window.__NEXUS_LOOPBACK_TOKEN__
+        ? new URLSearchParams(window.location.search).get("token") ??
+          undefined
         : undefined;
     const transport = createConnectTransport({
       baseUrl,
-      // The R158 token, when injected by `nexus ui`, rides as a bearer
-      // header. Without it the request goes out unchanged (M3 I2 has no
-      // loopback token yet — see internal/control/server.go).
+      // The R158 token, when the console was opened by `nexus ui`,
+      // rides as the X-Nexus-Loopback-Token header. Without it the
+      // request goes out unchanged and the daemon answers 401.
       interceptors: token
         ? [
             (next) => async (req) => {
-              req.header.set("Authorization", `Bearer ${token}`);
+              req.header.set("X-Nexus-Loopback-Token", token);
               return next(req);
             },
           ]
@@ -94,6 +93,16 @@ export class ConnectApi implements Api {
       new JoinRequest({ code, deviceName }),
     );
     return { devices: res.roster };
+  }
+
+  async invite(): Promise<InviteResult> {
+    const res = await this.node.invite(new InviteRequest({}));
+    return {
+      code: res.code,
+      managerPeerId: res.managerPeerId,
+      rootFingerprint: res.rootFingerprint,
+      managerAddrs: res.managerAddrs,
+    };
   }
 
   async revoke(peerId: Uint8Array<ArrayBuffer>) {

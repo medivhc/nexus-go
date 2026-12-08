@@ -9,9 +9,11 @@
 // that token, so the console logs in without the user copying
 // anything:
 //
-//	http://127.0.0.1:<control-port>/?token=<hex>
+//	http://127.0.0.1:<control-port>/?token=<hex>&api=http://127.0.0.1:<control-port>
 //
-// Scheme (decided on this track, for the M3 server side to match):
+// The ?api= parameter tells the served console to talk live to this
+// same daemon instead of its mock demo; without it the console would
+// default to mock. Scheme (decided on this track, for the M3 server
 // the console entry point accepts the token as the ?token= query
 // parameter, the same value as the control-token file and the
 // X-Nexus-Loopback-Token header. A query parameter is used instead
@@ -62,7 +64,7 @@ Starts the daemon if it is not running, then opens the browser at
 the loopback console, logged in with the R158 loopback token — no
 copying of tokens:
 
-  http://127.0.0.1:<port>/?token=<hex>
+  http://127.0.0.1:<port>/?token=<hex>&api=http://127.0.0.1:<port>
 
 The token is generated fresh by the daemon on every start and lives
 in <state-dir>/control-token (0600). It is only ever sent to
@@ -169,11 +171,15 @@ func runUI(args []string) error {
 }
 
 // consoleURL builds the browser URL for the loopback console: the
-// control-plane address plus the loopback token as ?token=.
+// control-plane address plus the loopback token as ?token= and the
+// API base as ?api= (same origin), so the served console defaults to
+// live mode instead of its mock demo. The token is the R158 value
+// from the token file; the api value is just this same address.
 func consoleURL(addr, token string) string {
 	u := url.URL{Scheme: "http", Host: addr, Path: "/"}
 	q := u.Query()
 	q.Set(control.LoopbackTokenQueryParam, token)
+	q.Set("api", "http://"+addr)
 	u.RawQuery = q.Encode()
 	return u.String()
 }

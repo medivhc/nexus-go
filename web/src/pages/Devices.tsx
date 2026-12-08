@@ -19,12 +19,13 @@ import {
   useDeviceLatencies,
 } from "../components/helpers.js";
 import { DoctorModal } from "../components/DoctorModal.js";
-import { ConfirmModal, JoinDeviceModal } from "../components/Modals.js";
+import { ConfirmModal, InviteCodeModal, JoinDeviceModal } from "../components/Modals.js";
 
 export function Devices() {
   const { api } = useApi();
   const [query, setQuery] = useState("");
   const [joinOpen, setJoinOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
   const [doctorOpen, setDoctorOpen] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<{ name: string; peerId: Uint8Array<ArrayBuffer> } | null>(null);
 
@@ -56,6 +57,7 @@ export function Devices() {
           placeholder="搜索设备名称或能力…"
         />
         <PrimaryButton onClick={() => setJoinOpen(true)}>＋ 加入新设备</PrimaryButton>
+        <GhostButton onClick={() => setInviteOpen(true)}>生成邀请码</GhostButton>
       </div>
 
       <GlassCard>
@@ -149,6 +151,7 @@ export function Devices() {
       </GlassCard>
 
       {joinOpen && <JoinDeviceModal onClose={() => setJoinOpen(false)} onDone={() => devicesLoad.retry()} />}
+      {inviteOpen && <InviteCodeModal onClose={() => setInviteOpen(false)} />}
       {doctorOpen && <DoctorModal title="远程诊断（一键体检）" onClose={() => setDoctorOpen(false)} />}
       {revokeTarget && (
         <ConfirmModal

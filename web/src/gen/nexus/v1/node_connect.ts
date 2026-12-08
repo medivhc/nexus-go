@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { GetDeviceRequest, GetDeviceResponse, InitNetworkRequest, InitNetworkResponse, JoinRequest, JoinResponse, ListDevicesRequest, ListDevicesResponse, RevokeRequest, RevokeResponse, RotateRootRequest, RotateRootResponse } from "./node_pb.js";
+import { GetDeviceRequest, GetDeviceResponse, InitNetworkRequest, InitNetworkResponse, InviteRequest, InviteResponse, JoinRequest, JoinResponse, ListDevicesRequest, ListDevicesResponse, RevokeRequest, RevokeResponse, RotateRootRequest, RotateRootResponse } from "./node_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -82,6 +82,18 @@ export const NodeService = {
       name: "RotateRoot",
       I: RotateRootRequest,
       O: RotateRootResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * Invite issues a fresh join code for the next device (R02, R62;
+     * I3 P5). Manager only: same store call as `nexus invite`.
+     *
+     * @generated from rpc nexus.v1.NodeService.Invite
+     */
+    invite: {
+      name: "Invite",
+      I: InviteRequest,
+      O: InviteResponse,
       kind: MethodKind.Unary,
     },
   }
