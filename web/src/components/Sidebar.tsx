@@ -54,7 +54,9 @@ export function Sidebar({ route }: { route: string }) {
       <div className="mt-auto">
         <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5">
           <span className="h-2 w-2 rounded-full bg-emerald-400" />
-          <span className="text-[13px] text-slate-300">本机 · xc-pc-linux</span>
+          {/* No device name is invented here (same M4 rule as the
+              overview topology): the proto has no self marker. */}
+          <span className="text-[13px] text-slate-300">本机</span>
         </div>
       </div>
     </aside>

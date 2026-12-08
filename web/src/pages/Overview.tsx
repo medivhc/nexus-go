@@ -50,7 +50,9 @@ function Topology({
   latencies: Map<string, bigint | null>;
   vias: Map<string, string>;
 }) {
-  const self = "xc-pc-linux";
+  // "本机" is the honest label for the local device: the proto has
+  // no self marker, so no device name is invented here.
+  const self = "本机";
   const others = devices.filter((d) => d.name !== self);
   const shown = devices.filter((d) => d.name === self || others.includes(d));
   return (
@@ -131,7 +133,10 @@ export function Overview() {
       const viaEntries = await Promise.all(
         names.map(async (n) => {
           try {
-            const ex = await api.explainRoute(n);
+            // `.internal`: the engine only resolves roster devices
+            // by that name; a bare name is treated as public and
+            // never probed (same fix as useDeviceLatencies).
+            const ex = await api.explainRoute(`${n}.internal`);
             return [n, ex.via] as const;
           } catch {
             return [n, ""] as const;
@@ -159,8 +164,10 @@ export function Overview() {
   );
 
   const online = devices.filter((d) => d.online).length;
+  // The local device needs no name check here: its RTT is 0
+  // (a local target is never probed), already excluded by rtt > 0n.
   const directRtts = [...latencies.entries()]
-    .filter(([name, rtt]) => name !== "xc-pc-linux" && vias.get(name) === "direct" && rtt !== null && rtt > 0n)
+    .filter(([name, rtt]) => vias.get(name) === "direct" && rtt !== null && rtt > 0n)
     .map(([, rtt]) => Number(rtt));
   const avgLatency =
     directRtts.length > 0

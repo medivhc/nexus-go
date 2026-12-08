@@ -56,7 +56,7 @@ export function Paths() {
           try {
             const r = await api.resolve(s.name);
             for (const p of r.paths) {
-              rows.push({ from: "xc-pc-linux", to: s.device, path: p });
+            rows.push({ from: "本机", to: s.device, path: p });
             }
           } catch {
             // One service failing to resolve only drops its rows.
@@ -128,7 +128,7 @@ export function Paths() {
                 ；原因：{explain.reason}；延迟{" "}
                 <span className="font-mono text-emerald-300">{fmtRtt(explain.rttMs)}</span>
                 {explain.rttMs === 0n && (
-                  <span className="text-xs text-slate-400">（I2 的 ExplainRoute 不实测 RTT，路径页不编造数值）</span>
+                  <span className="text-xs text-slate-400">（未测得：本地目标不拨测，拨测失败亦不编造数值）</span>
                 )}
               </p>
               <Chip tone={viaTone(explain.via)}>{viaLabel(explain.via)}</Chip>
@@ -139,9 +139,10 @@ export function Paths() {
         </div>
       </GlassCard>
 
-      {/* 路径列表 */}
+      {/* 路径列表 — 仅本机视角：行由本机对每项服务 Resolve 推导，
+          不是跨对路径实测（P1 延期 I4）。 */}
       <GlassCard>
-        <CardTitle right={<span className="text-sm text-slate-400">共 {rows.length} 条活跃隧道</span>}>
+        <CardTitle right={<span className="text-sm text-slate-400">共 {rows.length} 条活跃隧道 · 仅本机视角</span>}>
           路径列表
         </CardTitle>
         {pathsLoad.loading ? (
@@ -188,9 +189,9 @@ export function Paths() {
       </GlassCard>
 
       <div className="flex gap-4">
-        {/* 中继池 */}
+        {/* 中继池 — 仅本机视角：由已解析路径的 via 推导（P2 延期 I4）。 */}
         <GlassCard className="flex-1">
-          <CardTitle right={<Chip>故障时自动切换</Chip>}>中继池</CardTitle>
+          <CardTitle right={<Chip>故障时自动切换</Chip>}>中继池 <span className="text-xs font-normal text-slate-400">· 仅本机视角</span></CardTitle>
           <div className="space-y-3 px-5 pb-5">
             {relays.length === 0 ? (
               <EmptyState text="暂无经中继的路径，未发现中继（proto 无 ListRelays 方法，中继池由已解析路径推导）" />

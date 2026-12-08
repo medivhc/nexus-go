@@ -49,7 +49,9 @@ export function viaLabel(via: string): string {
 }
 
 /** RTT rendering rule (honesty): 0 or missing means "not measured",
- *  never "0 ms" — I2's ExplainRoute never probes. */
+ *  never "0 ms" — a local target is never probed (I3 decision (a)
+ *  probes remote roster devices, so a remote 0 means the probe
+ *  failed or never ran). */
 export function fmtRtt(rttMs: bigint | number | null | undefined): string {
   if (rttMs === null || rttMs === undefined) return "—";
   const n = typeof rttMs === "bigint" ? Number(rttMs) : rttMs;
@@ -76,7 +78,11 @@ export function scoreLabel(score: number): { text: string; tone: "blue" | "amber
 }
 
 /** Per-device latency via ExplainRoute (the proto has no per-device RTT
- *  field). Failures and 0 (unmeasured) both render as "未测得"/"—". */
+ *  field). Failures and 0 (unmeasured) both render as "未测得"/"—".
+ *  The engine only resolves roster devices by their `.internal`
+ *  name — a bare name is treated as a public name and never probed —
+ *  so the query carries the suffix while the map stays keyed by the
+ *  bare roster name. */
 export function useDeviceLatencies(
   names: string[],
 ): Map<string, bigint | null> {
@@ -92,7 +98,7 @@ export function useDeviceLatencies(
     Promise.all(
       names.map(async (name) => {
         try {
-          const ex = await api.explainRoute(name);
+          const ex = await api.explainRoute(`${name}.internal`);
           return [name, ex.rttMs] as const;
         } catch {
           return [name, null] as const;
@@ -122,13 +128,15 @@ export function deviceStatus(
   return { tone: "green", label: "在线" };
 }
 
+/** Capability chips, derived per the P6 ruling (I3-TASK.md §4) — the
+ *  proto caps are NOT shown as-is:
+ *  - 终端：every device runs the daemon, so every device has a terminal.
+ *  - 出口：only when caps["relay"] == "1".
+ *  - 服务：unknown until P3 lands remote-service discovery, so the
+ *    chip says so instead of pretending to know.
+ *  Unknown caps keys are dropped, never shown bare ("files"). */
 export function capsOf(device: { caps: Record<string, string> }): string[] {
-  const labels: Record<string, string> = {
-    terminal: "终端",
-    service: "服务",
-    exit: "出口",
-    relay: "中继",
-    multipath: "多路径",
-  };
-  return Object.keys(device.caps).map((k) => labels[k] ?? k);
+  const chips = ["终端", "服务未知"];
+  if (device.caps["relay"] === "1") chips.push("出口");
+  return chips;
 }

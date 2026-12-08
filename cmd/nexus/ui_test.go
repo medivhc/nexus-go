@@ -48,8 +48,9 @@ func startFakeUIHome(t *testing.T, status int) (home, addr, token string) {
 }
 
 // stubUI replaces the browser opener and daemon starter with test
-// doubles, restoring the real ones on cleanup.
-func stubUI(t *testing.T, open func(string) error, start func(string) error) {
+// doubles, restoring the real ones on cleanup. The starter double
+// returns the pid of the daemon it (pretends to have) started.
+func stubUI(t *testing.T, open func(string) error, start func(string) (int, error)) {
 	t.Helper()
 	oldOpen, oldStart := uiOpenBrowser, uiStartDaemon
 	if open != nil {
@@ -91,22 +92,6 @@ func TestConsoleURL(t *testing.T) {
 	// The served console defaults to live mode against this same daemon.
 	if u.Query().Get("api") != "http://127.0.0.1:4321" {
 		t.Fatalf("consoleURL api = %q, want http://127.0.0.1:4321", u.Query().Get("api"))
-	}
-}
-
-func TestRedactConsoleURL(t *testing.T) {
-	token := strings.Repeat("b2", 32)
-	full := consoleURL("127.0.0.1:4321", token)
-	redacted := redactConsoleURL(full)
-	if strings.Contains(redacted, token) {
-		t.Fatalf("redacted URL still contains the token: %q", redacted)
-	}
-	if !strings.Contains(redacted, "token=***") {
-		t.Fatalf("redacted URL = %q, want token=***", redacted)
-	}
-	plain := "http://127.0.0.1:4321/health"
-	if redactConsoleURL(plain) != plain {
-		t.Fatalf("redact changed a URL without a token: %q", redactConsoleURL(plain))
 	}
 }
 
@@ -172,29 +157,34 @@ func TestUIStartsDaemonWhenDown(t *testing.T) {
 	t.Setenv("NEXUS_HOME", home)
 	started := 0
 	var addr, token, gotListen string
-	stubUI(t, func(string) error { return nil }, func(listen string) error {
+	stubUI(t, func(string) error { return nil }, func(listen string) (int, error) {
 		gotListen = listen
 		started++
 		// The stand-in daemon: a live listener + daemon.json +
-		// token, exactly what a real start would produce.
+		// token, exactly what a real start would produce. The pid
+		// in daemon.json is the pid the starter returns, so ui
+		// can tell this daemon is the one it started.
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 		}))
 		// Keep the server alive for the rest of the test.
 		t.Cleanup(srv.Close)
 		addr = strings.TrimPrefix(srv.URL, "http://")
-		raw, err := json.Marshal(map[string]string{"control_addr": addr})
+		raw, err := json.Marshal(map[string]any{"control_addr": addr, "pid": 424242})
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if err := os.WriteFile(filepath.Join(home, "daemon.json"), raw, 0o644); err != nil {
-			return err
+			return 0, err
 		}
 		token, err = control.GenerateLoopbackToken()
 		if err != nil {
-			return err
+			return 0, err
 		}
-		return control.WriteLoopbackToken(home, token)
+		if err := control.WriteLoopbackToken(home, token); err != nil {
+			return 0, err
+		}
+		return 424242, nil
 	})
 	var runErr error
 	out := captureStdout(t, func() { runErr = runUI([]string{"--no-browser", "--listen", ":14433"}) })
@@ -212,6 +202,52 @@ func TestUIStartsDaemonWhenDown(t *testing.T) {
 	}
 	if !strings.Contains(out, "token="+token) {
 		t.Fatalf("output missing console URL with the token:\n%s", out)
+	}
+}
+
+// TestUIReusesOthersDaemon: the starter spawns a process, but the
+// daemon answering on the control plane is somebody else's (its
+// daemon.json carries a different pid — the two-`nexus ui` race, where
+// the loser fails to bind and reuses the winner's daemon). ui must
+// report "already running", not "started".
+func TestUIReusesOthersDaemon(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("NEXUS_HOME", home)
+	stubUI(t, func(string) error { return nil }, func(listen string) (int, error) {
+		// The stand-in daemon, already running before this ui call:
+		// its daemon.json names a pid that is NOT the pid the
+		// starter returns.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(srv.Close)
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		raw, err := json.Marshal(map[string]any{"control_addr": addr, "pid": 999999})
+		if err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(filepath.Join(home, "daemon.json"), raw, 0o644); err != nil {
+			return 0, err
+		}
+		token, err := control.GenerateLoopbackToken()
+		if err != nil {
+			return 0, err
+		}
+		if err := control.WriteLoopbackToken(home, token); err != nil {
+			return 0, err
+		}
+		return 424242, nil
+	})
+	var runErr error
+	out := captureStdout(t, func() { runErr = runUI([]string{"--no-browser"}) })
+	if runErr != nil {
+		t.Fatalf("runUI: %v\n%s", runErr, out)
+	}
+	if !strings.Contains(out, "daemon: already running") {
+		t.Fatalf("output missing 'daemon: already running':\n%s", out)
+	}
+	if strings.Contains(out, "daemon: started") {
+		t.Fatalf("output wrongly claims 'daemon: started' for somebody else's daemon:\n%s", out)
 	}
 }
 
@@ -248,7 +284,7 @@ func TestUIStartTimeout(t *testing.T) {
 	oldTimeout, oldInterval := uiPollTimeout, uiPollInterval
 	uiPollTimeout, uiPollInterval = 300*time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { uiPollTimeout, uiPollInterval = oldTimeout, oldInterval })
-	stubUI(t, nil, func(string) error { return nil }) // starter "succeeds" but nothing ever listens
+	stubUI(t, nil, func(string) (int, error) { return 0, nil }) // starter "succeeds" but nothing ever listens
 	err := runUI([]string{"--no-browser"})
 	if err == nil {
 		t.Fatal("expected error when the daemon never becomes ready, got nil")

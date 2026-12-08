@@ -21,8 +21,10 @@ Explain where a destination goes and why (R41).
   nexus route explain example.com
 
 The answer is one of direct, relay or blocked, with the reason. The
-explanation is computed from the roster and the candidate paths only;
-it never dials. Setting rules (nexus route set) is the I4 rule engine
+explanation is computed from the roster and the candidate paths; a
+remote roster device is dialled once to measure the RTT (3s budget,
+same as the doctor peer-dial), while local, blocked, public and
+IP-literal destinations are never dialled. Setting rules (nexus route set) is the I4 rule engine
 and is not implemented in I2 — asking for it fails with that message
 instead of pretending to work.
 `

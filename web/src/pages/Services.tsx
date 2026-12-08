@@ -70,6 +70,8 @@ export function Services() {
         />
         <PrimaryButton onClick={() => setPublishOpen(true)}>＋ 发布服务</PrimaryButton>
       </div>
+      {/* 本页只列本机服务：远端服务列表待 I4（P3），不编数据。 */}
+      <p className="text-xs text-slate-500">仅列出本机发布的服务；远端设备上的服务待 I4（P3 远端服务列表）后展示。</p>
       {copied && (
         <p className="text-sm text-emerald-300">已复制地址：{copied}（在网内设备上直接访问即可）</p>
       )}

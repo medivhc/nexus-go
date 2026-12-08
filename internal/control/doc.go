@@ -20,7 +20,7 @@
 // certificate PeerID (D4). The token is never logged, and a bad token
 // is answered only with "missing or invalid loopback token".
 // Methods that only the managing device may perform (Revoke,
-// RotateRoot) check the local store for the root private key and
+// RotateRoot, Invite) check the local store for the root private key and
 // refuse on members.
 //
 // Services are registered with RegisterNode / RegisterTerminal /

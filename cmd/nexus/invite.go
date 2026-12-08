@@ -4,8 +4,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/identity"
 )
 
@@ -52,7 +55,7 @@ func cmdInvite(args []string) error {
 			return fmt.Errorf("issue join code: %w", err)
 		}
 	}
-	manager := firstAddr(localAddrs(4433))
+	manager := firstAddr(localAddrs(managerPort()))
 	root, err := store.Root()
 	if err != nil {
 		return fmt.Errorf("read root key: %w", err)
@@ -69,4 +72,27 @@ func cmdInvite(args []string) error {
 	fmt.Println("  join through any relay member instead (I2 Phase 1):")
 	fmt.Printf("        nexus join %s --via-relay <relay-address> --expect-peer %s\n", code, hex.EncodeToString(self[:]))
 	return nil
+}
+
+// managerPort is the QUIC port the manager address below must carry:
+// the listen_addr of the running daemon (daemon.json), so `nexus
+// invite` prints the same address the roster, daemon.json and the
+// Invite RPC report. When the daemon is not running there is no
+// daemon.json to read — invite still works (it only needs the local
+// store), and the port falls back to the default :4433.
+func managerPort() int {
+	const defaultPort = 4433
+	listenAddr, err := control.ReadDaemonListenAddr()
+	if err != nil {
+		return defaultPort
+	}
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return defaultPort
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n <= 0 || n > 65535 {
+		return defaultPort
+	}
+	return n
 }
