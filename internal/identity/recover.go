@@ -1,0 +1,272 @@
+// Recovery codes: the root key split into copyable Shamir shares
+// (R64/R144/R145/R162).
+//
+// A recovery code is 3 shares, threshold 2: lose any one share and the
+// root still recovers; lose two and it is gone, with an explicit error
+// (never a silent wrong key). Each share renders as Crockford base32
+// grouped in fours, e.g. XXXX-XXXX-XXXX-... Crockford's alphabet
+// (0-9, A-Z minus I, L, O, U) has no easily-confused characters, and
+// decoding additionally tolerates O→0 and I/L→1 for hand copies.
+//
+// Share payload (39 bytes, base32 → 63 chars):
+//
+//	version (1) | root generation, big-endian (4) | x (1) | y (32) | checksum (1)
+//
+// The generation binds a share to one root generation: after RotateRoot
+// the generation advances and old shares fail with
+// ErrStaleRecoveryCode, forcing a fresh copy (R144). The checksum is
+// the first byte of SHA-256 over everything before it, so a single
+// mistyped character is caught at parse time, before any key material
+// is derived.
+//
+// Recovery codes NEVER enter the Vault (R145): they are the thing that
+// rebuilds the root the Vault's encryption depends on. SplitRoot and
+// CombineRoot are pure functions on key material; the store methods
+// below add the generation bookkeeping. Never log, print, or persist a
+// share outside the moment the user copies it down.
+package identity
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+const (
+	// recoveryShareCount is the number of shares a recovery code splits into.
+	recoveryShareCount = 3
+	// recoveryThreshold is how many shares are needed to rebuild the root.
+	recoveryThreshold = 2
+	// recoveryShareVersion is the payload version byte.
+	recoveryShareVersion = 1
+)
+
+var (
+	// ErrStaleRecoveryCode is returned when shares were split from a
+	// root generation that has since been rotated. The holder must copy
+	// the current recovery code, not the old one.
+	ErrStaleRecoveryCode = errors.New("identity: recovery shares are from an older root key (rotated); copy the current recovery code")
+	// ErrRecoveryMismatch is returned when combined shares rebuild a
+	// different root key than the one this store holds.
+	ErrRecoveryMismatch = errors.New("identity: recovery shares do not match this network's root key")
+	// ErrBadShare is returned when a share string fails to parse or its
+	// checksum does not match (a copying error).
+	ErrBadShare = errors.New("identity: recovery share is malformed or mistyped")
+)
+
+// crockfordBase32 is base32 with Crockford's unambiguous alphabet and no
+// padding.
+var crockfordBase32 = base32.NewEncoding("0123456789ABCDEFGHJKMNPQRSTVWXYZ").WithPadding(base32.NoPadding)
+
+// SplitRoot splits the root private key into 3 copyable shares (threshold
+// 2) bound to the given root generation. The caller is responsible for
+// showing the shares to the user exactly once and never storing them.
+func SplitRoot(root RootKey, generation uint64) ([]string, error) {
+	if len(root.Private) == 0 {
+		return nil, ErrNotManagingDevice
+	}
+	if generation > 0xFFFFFFFF {
+		return nil, errors.New("identity: root generation does not fit in a recovery share")
+	}
+	seed := root.Private.Seed()
+	if len(seed) != ed25519.SeedSize {
+		return nil, errors.New("identity: root private key has a bad seed")
+	}
+	raw, err := splitSecret(seed, recoveryShareCount, recoveryThreshold)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(raw))
+	for i, sh := range raw {
+		payload := make([]byte, 0, 39)
+		payload = append(payload, recoveryShareVersion)
+		var gen [4]byte
+		binary.BigEndian.PutUint32(gen[:], uint32(generation))
+		payload = append(payload, gen[:]...)
+		payload = append(payload, sh...) // x (1) + y (32)
+		sum := sha256.Sum256(payload)
+		payload = append(payload, sum[0])
+		out[i] = renderShare(payload)
+	}
+	return out, nil
+}
+
+// CombineRoot rebuilds the root key from at least 2 shares and returns
+// the root generation the shares belong to. One share alone, shares
+// from different codes, or a mistyped share all fail.
+func CombineRoot(shares []string) (RootKey, uint64, error) {
+	if len(shares) < recoveryThreshold {
+		return RootKey{}, 0, fmt.Errorf("identity: need at least %d recovery shares, got %d", recoveryThreshold, len(shares))
+	}
+	raw := make([][]byte, 0, len(shares))
+	var generation uint64
+	for i, s := range shares {
+		payload, err := parseShare(s)
+		if err != nil {
+			return RootKey{}, 0, err
+		}
+		gen := uint64(binary.BigEndian.Uint32(payload[1:5]))
+		if i == 0 {
+			generation = gen
+		} else if gen != generation {
+			return RootKey{}, 0, errors.New("identity: recovery shares are from different root generations")
+		}
+		raw = append(raw, payload[5:38]) // x (1) + y (32)
+	}
+	seed, err := combineSecret(raw, recoveryThreshold)
+	if err != nil {
+		return RootKey{}, 0, err
+	}
+	if len(seed) != ed25519.SeedSize {
+		return RootKey{}, 0, errors.New("identity: recovered root key has the wrong length")
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	return RootKey{
+		Public:  ed25519.PublicKey(priv.Public().(ed25519.PublicKey)),
+		Private: priv,
+	}, generation, nil
+}
+
+// SplitRecoveryShares splits this store's root key into the 3-share
+// recovery code for the current generation.
+func (s *FileStore) SplitRecoveryShares() ([]string, error) {
+	root, err := s.Root()
+	if err != nil {
+		return nil, err
+	}
+	gen, err := s.RootGeneration()
+	if err != nil {
+		return nil, err
+	}
+	return SplitRoot(root, gen)
+}
+
+// RecoverRoot rebuilds the root key from recovery shares and installs it
+// in this store, making this device the managing device. Shares from a
+// rotated generation are refused with ErrStaleRecoveryCode; shares that
+// rebuild a different key than the stored root are refused with
+// ErrRecoveryMismatch. Installing on a device that already holds the
+// same root is a no-op success.
+func (s *FileStore) RecoverRoot(shares []string) error {
+	root, generation, err := CombineRoot(shares)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.loadRootLocked()
+	switch {
+	case err == nil && len(existing.Private) != 0:
+		if existing.Generation != 0 && existing.Generation != generation {
+			return ErrStaleRecoveryCode
+		}
+		if string(existing.Public) != string(root.Public) {
+			return ErrRecoveryMismatch
+		}
+		return nil // already recovered
+	case err == nil:
+		// Public-only root (ordinary member): the shares must rebuild
+		// that same public key, or they belong to another network.
+		if string(existing.Public) != string(root.Public) {
+			return ErrRecoveryMismatch
+		}
+		// Fall through and install the private half.
+	case !errors.Is(err, ErrNoRoot):
+		return err
+	}
+	gen := generation
+	if gen == 0 {
+		gen = 1
+	}
+	return s.saveRootLocked(&rootFile{
+		Public:     append([]byte(nil), root.Public...),
+		Private:    root.Private.Seed(),
+		Generation: gen,
+	})
+}
+
+// VerifyRecoveryShares checks that the given shares transcribe correctly
+// and rebuild the root key this store already holds (R144 copy check).
+// It installs nothing. On a store with no root yet it only verifies
+// format, checksums and that the shares belong to one generation.
+func (s *FileStore) VerifyRecoveryShares(shares []string) error {
+	root, generation, err := CombineRoot(shares)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.loadRootLocked()
+	if errors.Is(err, ErrNoRoot) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Generation != 0 && existing.Generation != generation {
+		return ErrStaleRecoveryCode
+	}
+	if string(existing.Public) != string(root.Public) {
+		return ErrRecoveryMismatch
+	}
+	return nil
+}
+
+// renderShare encodes a share payload as Crockford base32 grouped in
+// fours with '-'.
+func renderShare(payload []byte) string {
+	enc := crockfordBase32.EncodeToString(payload)
+	var b strings.Builder
+	for i, c := range enc {
+		if i > 0 && i%4 == 0 {
+			b.WriteByte('-')
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}
+
+// parseShare decodes a share string, tolerating separators, spaces,
+// lower case, and the Crockford O→0 / I,L→1 confusions. It verifies the
+// version byte and checksum; a mistyped character fails here, before
+// any key is derived.
+func parseShare(s string) ([]byte, error) {
+	cleaned := strings.Map(func(r rune) rune {
+		switch {
+		case r == '-' || r == ' ' || r == '\t' || r == '\n':
+			return -1
+		case r >= 'a' && r <= 'z':
+			return r - 'a' + 'A'
+		case r == 'O':
+			return '0'
+		case r == 'I' || r == 'L':
+			return '1'
+		case r >= '0' && r <= '9' || r >= 'A' && r <= 'Z':
+			return r
+		default:
+			return -1
+		}
+	}, s)
+	if len(cleaned) != 63 { // 39 payload bytes -> 63 base32 chars
+		return nil, fmt.Errorf("%w: want 63 characters, got %d", ErrBadShare, len(cleaned))
+	}
+	payload, err := crockfordBase32.DecodeString(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBadShare, err)
+	}
+	if len(payload) != 39 {
+		return nil, fmt.Errorf("%w: bad length %d", ErrBadShare, len(payload))
+	}
+	if payload[0] != recoveryShareVersion {
+		return nil, fmt.Errorf("%w: unsupported share version %d", ErrBadShare, payload[0])
+	}
+	sum := sha256.Sum256(payload[:38])
+	if payload[38] != sum[0] {
+		return nil, fmt.Errorf("%w: checksum mismatch (a character was copied wrong)", ErrBadShare)
+	}
+	return payload, nil
+}

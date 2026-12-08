@@ -1,0 +1,595 @@
+package doctor
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
+	"github.com/quic-go/quic-go"
+)
+
+// fakeStore is an IdentityReader with scripted results.
+type fakeStore struct {
+	selfID     core.PeerID
+	selfPriv   ed25519.PrivateKey
+	root       identity.RootKey
+	rootErr    error
+	rootPub    ed25519.PublicKey
+	rootPubErr error
+	roster     []core.Device
+	rosterErr  error
+}
+
+func (f *fakeStore) Self() (core.PeerID, ed25519.PrivateKey) { return f.selfID, f.selfPriv }
+func (f *fakeStore) Root() (identity.RootKey, error)         { return f.root, f.rootErr }
+func (f *fakeStore) RootPublic() (ed25519.PublicKey, error)  { return f.rootPub, f.rootPubErr }
+func (f *fakeStore) Roster() ([]core.Device, error)          { return f.roster, f.rosterErr }
+
+func testIdentity(t *testing.T) (core.PeerID, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id core.PeerID
+	copy(id[:], pub)
+	return id, priv
+}
+
+// fakeConn is a transport.Conn that does nothing.
+type fakeConn struct{}
+
+func (fakeConn) OpenStream(kind transport.StreamKind) (transport.Stream, error) {
+	return nil, nil
+}
+func (fakeConn) AcceptStream(ctx context.Context) (transport.Stream, error) {
+	return nil, nil
+}
+func (fakeConn) SendDatagram([]byte) error                           { return nil }
+func (fakeConn) ReceiveDatagram(ctx context.Context) ([]byte, error) { return nil, nil }
+func (fakeConn) Paths() []core.Path                                  { return nil }
+func (fakeConn) ConnectionState() quic.ConnectionState               { return quic.ConnectionState{} }
+func (fakeConn) RemotePeerID() core.PeerID                           { return core.PeerID{} }
+func (fakeConn) Close() error                                        { return nil }
+
+// fakeTransport dials with a scripted outcome per peer.
+type fakeTransport struct {
+	dialErr   error
+	dialed    []core.PeerID
+	dialAddrs [][]netip.AddrPort
+}
+
+func (f *fakeTransport) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (transport.Conn, error) {
+	f.dialed = append(f.dialed, peer)
+	f.dialAddrs = append(f.dialAddrs, addrs)
+	if f.dialErr != nil {
+		return nil, f.dialErr
+	}
+	return fakeConn{}, nil
+}
+func (f *fakeTransport) Listen(addr netip.AddrPort) error { return nil }
+func (f *fakeTransport) Accept(ctx context.Context) (transport.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+func (f *fakeTransport) Close() error { return nil }
+
+func testDevice(name string, online bool, lastSeen time.Time) core.Device {
+	pub, _, _ := ed25519.GenerateKey(nil)
+	var id core.PeerID
+	copy(id[:], pub)
+	return core.Device{
+		PeerID:   id,
+		Name:     core.NodeID(name),
+		Addrs:    []netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:4433")},
+		LastSeen: lastSeen,
+		Online:   online,
+	}
+}
+
+func newTestRunner(t *testing.T, homeDir string, store IdentityReader, tr transport.Transport) *Runner {
+	t.Helper()
+	r, err := NewRunner(Options{
+		HomeDir:   homeDir,
+		Store:     store,
+		Transport: tr,
+		Now:       func() time.Time { return time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func runAll(t *testing.T, r *Runner) (Report, []Check) {
+	t.Helper()
+	var emitted []Check
+	report := r.Run(context.Background(), func(c Check) { emitted = append(emitted, c) })
+	return report, emitted
+}
+
+func findCheck(t *testing.T, checks []Check, name string) Check {
+	t.Helper()
+	for _, c := range checks {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("check %q not found in %v", name, checks)
+	return Check{}
+}
+
+func TestNewRunnerRequiresStore(t *testing.T) {
+	if _, err := NewRunner(Options{}); err == nil {
+		t.Fatal("expected error without Store")
+	}
+}
+
+func TestResolveHomeDirEnv(t *testing.T) {
+	t.Setenv("NEXUS_HOME", "/tmp/nexus-test-home")
+	dir, err := ResolveHomeDir()
+	if err != nil || dir != "/tmp/nexus-test-home" {
+		t.Fatalf("ResolveHomeDir() = %q, %v", dir, err)
+	}
+}
+
+func TestStateDir(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+
+	t.Run("missing dir fails with hint", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "no-such-dir")
+		r := newTestRunner(t, home, &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "state-dir")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("state-dir = %+v, want fail with hint", c)
+		}
+	})
+
+	t.Run("existing writable dir passes", func(t *testing.T) {
+		home := t.TempDir()
+		r := newTestRunner(t, home, &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}}, nil)
+		report, _ := runAll(t, r)
+		if c := findCheck(t, report.Checks, "state-dir"); c.Status != StatusPass {
+			t.Fatalf("state-dir = %+v, want pass", c)
+		}
+	})
+
+	t.Run("state path is a file fails", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(home, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := newTestRunner(t, home, &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "state-dir")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("state-dir = %+v, want fail with hint", c)
+		}
+	})
+}
+
+func TestIdentity(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+
+	t.Run("valid key passes", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}}, nil)
+		report, _ := runAll(t, r)
+		if c := findCheck(t, report.Checks, "identity"); c.Status != StatusPass {
+			t.Fatalf("identity = %+v, want pass", c)
+		}
+	})
+
+	t.Run("missing key fails with hint", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{root: identity.RootKey{Public: rootPub}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "identity")
+		if c.Status != StatusFail || c.Hint == "" || !strings.Contains(c.Hint, "nexus join") {
+			t.Fatalf("identity = %+v, want fail with join hint", c)
+		}
+	})
+
+	t.Run("mismatched peer id fails", func(t *testing.T) {
+		otherID, _ := testIdentity(t)
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: otherID, selfPriv: priv, root: identity.RootKey{Public: rootPub}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "identity")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("identity = %+v, want fail with hint", c)
+		}
+	})
+}
+
+func TestRoster(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	now := time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC)
+
+	t.Run("empty roster warns with join hint", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "roster")
+		if c.Status != StatusWarn || !strings.Contains(c.Hint, "nexus join") {
+			t.Fatalf("roster = %+v, want warn with join hint", c)
+		}
+	})
+
+	t.Run("non-empty roster passes", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{testDevice("xc", true, now)}}, nil)
+		report, _ := runAll(t, r)
+		if c := findCheck(t, report.Checks, "roster"); c.Status != StatusPass {
+			t.Fatalf("roster = %+v, want pass", c)
+		}
+	})
+
+	t.Run("roster error fails with hint", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, rosterErr: errors.New("disk error")}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "roster")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("roster = %+v, want fail with hint", c)
+		}
+	})
+}
+
+func TestRootKey(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	_, rootPriv, _ := ed25519.GenerateKey(nil)
+
+	t.Run("public only passes as non-managing", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "root-key")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "not a managing device") {
+			t.Fatalf("root-key = %+v, want pass non-managing", c)
+		}
+	})
+
+	t.Run("private present passes as managing", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub, Private: rootPriv}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "root-key")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "managing device") {
+			t.Fatalf("root-key = %+v, want pass managing", c)
+		}
+	})
+
+	// Regression (live test 2026-12-09): a joined member's Root()
+	// fails with ErrNotManagingDevice even though the public key is
+	// saved; the check must fall back to RootPublic instead of
+	// reporting the key missing.
+	t.Run("not-managing error falls back to root public key", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, rootErr: identity.ErrNotManagingDevice, rootPub: rootPub}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "root-key")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "not a managing device") {
+			t.Fatalf("root-key = %+v, want pass non-managing via RootPublic", c)
+		}
+	})
+
+	t.Run("missing root fails with hint", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, rootErr: errors.New("no root.pub")}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "root-key")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("root-key = %+v, want fail with hint", c)
+		}
+	})
+}
+
+func TestListener(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	store := &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{}}
+
+	writeDaemonJSON := func(t *testing.T, home, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "daemon.json"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("no daemon.json warns daemon not running", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), store, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "listener")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "does not appear to be running") {
+			t.Fatalf("listener = %+v, want warn daemon-not-running", c)
+		}
+	})
+
+	t.Run("malformed daemon.json warns", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, "{not json")
+		r := newTestRunner(t, home, store, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "listener")
+		if c.Status != StatusWarn || c.Hint == "" {
+			t.Fatalf("listener = %+v, want warn with hint", c)
+		}
+	})
+
+	t.Run("UDP port occupied passes", func(t *testing.T) {
+		home := t.TempDir()
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		port := pc.LocalAddr().(*net.UDPAddr).Port
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":":%d"}`, port))
+		r := newTestRunner(t, home, store, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "listener")
+		if c.Status != StatusPass {
+			t.Fatalf("listener = %+v, want pass", c)
+		}
+	})
+
+	t.Run("UDP port free fails", func(t *testing.T) {
+		home := t.TempDir()
+		// Pick a free port by binding then releasing it.
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := pc.LocalAddr().(*net.UDPAddr).Port
+		pc.Close()
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":":%d"}`, port))
+		r := newTestRunner(t, home, store, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "listener")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("listener = %+v, want fail with hint", c)
+		}
+	})
+
+	t.Run("control plane reachable passes", func(t *testing.T) {
+		home := t.TempDir()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				c.Close()
+			}
+		}()
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":":4433","control_addr":%q}`, ln.Addr().String()))
+		r := newTestRunner(t, home, store, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "listener")
+		if c.Status != StatusPass {
+			t.Fatalf("listener = %+v, want pass", c)
+		}
+	})
+
+	t.Run("control plane unreachable fails", func(t *testing.T) {
+		home := t.TempDir()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		ln.Close() // nothing listening now
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":":4433","control_addr":%q}`, addr))
+		r := newTestRunner(t, home, store, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "listener")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("listener = %+v, want fail with hint", c)
+		}
+	})
+}
+
+func TestPeerDial(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	now := time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC)
+
+	t.Run("nil transport warns", func(t *testing.T) {
+		peer := testDevice("xc", true, now)
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "peer-dial")
+		if c.Status != StatusWarn {
+			t.Fatalf("peer-dial = %+v, want warn", c)
+		}
+	})
+
+	t.Run("online peer dial ok passes per peer", func(t *testing.T) {
+		peer := testDevice("xc", true, now)
+		tr := &fakeTransport{}
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}, tr)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "peer-dial/xc")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "rtt") {
+			t.Fatalf("peer-dial/xc = %+v, want pass with rtt", c)
+		}
+		if len(tr.dialed) != 1 || tr.dialed[0] != peer.PeerID {
+			t.Fatalf("dialed = %v, want [%x]", tr.dialed, peer.PeerID[:4])
+		}
+	})
+
+	t.Run("dial failure fails with hint, offline peer skipped", func(t *testing.T) {
+		peer := testDevice("xc", true, now)
+		off := testDevice("nu", false, now)
+		tr := &fakeTransport{dialErr: errors.New("connection refused")}
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer, off}}, tr)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "peer-dial/xc")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("peer-dial/xc = %+v, want fail with hint", c)
+		}
+		if len(tr.dialed) != 1 {
+			t.Fatalf("dialed %d peers, want 1 (offline skipped)", len(tr.dialed))
+		}
+	})
+
+	t.Run("self excluded, empty roster passes", func(t *testing.T) {
+		self := core.Device{PeerID: id, Name: "self", Addrs: []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:4433")}, LastSeen: now, Online: true}
+		tr := &fakeTransport{}
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{self}}, tr)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "peer-dial")
+		if c.Status != StatusPass {
+			t.Fatalf("peer-dial = %+v, want pass (no peers)", c)
+		}
+		if len(tr.dialed) != 0 {
+			t.Fatalf("dialed self: %v", tr.dialed)
+		}
+	})
+
+	t.Run("no online peers warns", func(t *testing.T) {
+		off := testDevice("nu", false, now)
+		tr := &fakeTransport{}
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{off}}, tr)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "peer-dial")
+		if c.Status != StatusWarn {
+			t.Fatalf("peer-dial = %+v, want warn", c)
+		}
+	})
+}
+
+func TestClock(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	now := time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC)
+
+	t.Run("sane clock passes", func(t *testing.T) {
+		peer := testDevice("xc", true, now.Add(-time.Minute))
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}, nil)
+		report, _ := runAll(t, r)
+		if c := findCheck(t, report.Checks, "clock"); c.Status != StatusPass {
+			t.Fatalf("clock = %+v, want pass", c)
+		}
+	})
+
+	t.Run("future LastSeen warns", func(t *testing.T) {
+		peer := testDevice("xc", true, now.Add(2*time.Hour))
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "clock")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "xc") || c.Hint == "" {
+			t.Fatalf("clock = %+v, want warn naming xc with hint", c)
+		}
+	})
+
+	t.Run("roster error warns", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, rosterErr: errors.New("boom")}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "clock")
+		if c.Status != StatusWarn {
+			t.Fatalf("clock = %+v, want warn", c)
+		}
+	})
+}
+
+func TestRunStreamsInOrderAndCounts(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	now := time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC)
+	peer := testDevice("xc", true, now)
+	store := &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}
+
+	r := newTestRunner(t, t.TempDir(), store, &fakeTransport{})
+	report, emitted := runAll(t, r)
+	if len(emitted) != len(report.Checks) {
+		t.Fatalf("emitted %d checks, report has %d", len(emitted), len(report.Checks))
+	}
+	for i := range emitted {
+		if emitted[i] != report.Checks[i] {
+			t.Fatalf("emitted[%d] != report.Checks[%d]", i, i)
+		}
+	}
+	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "listener", "peer-dial/xc", "clock"}
+	if len(report.Checks) != len(wantOrder) {
+		t.Fatalf("got %d checks, want %d: %v", len(report.Checks), len(wantOrder), report.Checks)
+	}
+	for i, name := range wantOrder {
+		if report.Checks[i].Name != name {
+			t.Fatalf("check %d = %q, want %q", i, report.Checks[i].Name, name)
+		}
+	}
+	// state-dir passes (TempDir), identity/roster/root-key pass,
+	// listener warns (no daemon.json), peer-dial passes, clock passes.
+	if report.Passed != 6 || report.Warned != 1 || report.Failed != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 6/1/0", report.Passed, report.Warned, report.Failed)
+	}
+	if report.HasFailure() {
+		t.Fatal("HasFailure true, want false")
+	}
+	if report.Summary != "6 passed, 1 warning, 0 failed" {
+		t.Fatalf("summary = %q", report.Summary)
+	}
+}
+
+func TestReportJSONRoundTrip(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{}}, nil)
+	report, _ := runAll(t, r)
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Report
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Summary != report.Summary || len(back.Checks) != len(report.Checks) {
+		t.Fatalf("round trip mismatch: %+v vs %+v", back, report)
+	}
+	if !strings.Contains(string(raw), `"status":"pass"`) {
+		t.Fatalf("JSON missing pass status: %s", raw)
+	}
+	// Every failing check must carry a hint.
+	for _, c := range back.Checks {
+		if c.Status == StatusFail && c.Hint == "" {
+			t.Fatalf("failing check %q has no hint", c.Name)
+		}
+	}
+}
+
+func TestLoopbackAddr(t *testing.T) {
+	cases := map[string]string{
+		":4433":          "127.0.0.1:4433",
+		"0.0.0.0:4433":   "127.0.0.1:4433",
+		"[::]:4433":      "127.0.0.1:4433",
+		"127.0.0.1:4433": "127.0.0.1:4433",
+	}
+	for in, want := range cases {
+		if got := loopbackAddr(in); got != want {
+			t.Fatalf("loopbackAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

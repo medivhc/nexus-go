@@ -1,0 +1,197 @@
+package identity
+
+import (
+	"crypto/ed25519"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestShamirRoundTrip(t *testing.T) {
+	mgr := openTestStore(t)
+	root, err := mgr.InitAsManager()
+	if err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	gen, err := mgr.RootGeneration()
+	if err != nil {
+		t.Fatalf("RootGeneration: %v", err)
+	}
+	shares, err := SplitRoot(root, gen)
+	if err != nil {
+		t.Fatalf("SplitRoot: %v", err)
+	}
+	if len(shares) != 3 {
+		t.Fatalf("SplitRoot returned %d shares, want 3", len(shares))
+	}
+	// Every pair of the 3 shares must recover the root.
+	for i := 0; i < 3; i++ {
+		for j := i + 1; j < 3; j++ {
+			got, gotGen, err := CombineRoot([]string{shares[i], shares[j]})
+			if err != nil {
+				t.Fatalf("CombineRoot shares %d,%d: %v", i, j, err)
+			}
+			if gotGen != gen {
+				t.Fatalf("CombineRoot generation %d, want %d", gotGen, gen)
+			}
+			if string(got.Public) != string(root.Public) {
+				t.Fatalf("CombineRoot shares %d,%d rebuilt the wrong key", i, j)
+			}
+		}
+	}
+	// All three together also work.
+	got, _, err := CombineRoot(shares)
+	if err != nil {
+		t.Fatalf("CombineRoot all shares: %v", err)
+	}
+	if string(got.Public) != string(root.Public) {
+		t.Fatal("CombineRoot with all shares rebuilt the wrong key")
+	}
+}
+
+func TestShamirLosingOneShareRecoversLosingTwoFails(t *testing.T) {
+	mgr := openTestStore(t)
+	root, err := mgr.InitAsManager()
+	if err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	shares, err := mgr.SplitRecoveryShares()
+	if err != nil {
+		t.Fatalf("SplitRecoveryShares: %v", err)
+	}
+	// Lose any one share: the remaining two recover.
+	for drop := 0; drop < 3; drop++ {
+		var kept []string
+		for i, s := range shares {
+			if i != drop {
+				kept = append(kept, s)
+			}
+		}
+		got, _, err := CombineRoot(kept)
+		if err != nil {
+			t.Fatalf("CombineRoot without share %d: %v", drop, err)
+		}
+		if string(got.Public) != string(root.Public) {
+			t.Fatalf("CombineRoot without share %d rebuilt the wrong key", drop)
+		}
+	}
+	// Lose two shares: one share alone must fail, explicitly.
+	for i, s := range shares {
+		if _, _, err := CombineRoot([]string{s}); err == nil {
+			t.Fatalf("CombineRoot with only share %d succeeded, want failure", i)
+		}
+	}
+	if _, _, err := CombineRoot(nil); err == nil {
+		t.Fatal("CombineRoot with no shares succeeded, want failure")
+	}
+}
+
+func TestShamirSharesFromDifferentCodesDoNotMix(t *testing.T) {
+	mgr := openTestStore(t)
+	root, err := mgr.InitAsManager()
+	if err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	gen, _ := mgr.RootGeneration()
+	a, err := SplitRoot(root, gen)
+	if err != nil {
+		t.Fatalf("SplitRoot: %v", err)
+	}
+	b, err := SplitRoot(root, gen)
+	if err != nil {
+		t.Fatalf("SplitRoot: %v", err)
+	}
+	// Two shares with the same x from different splits: duplicate-x
+	// rejection, or a wrong key — never a silent success with the
+	// right key from mismatched material. Mixing share 0 of A with
+	// share 1 of B interpolates a different polynomial.
+	got, _, err := CombineRoot([]string{a[0], b[1]})
+	if err == nil && string(got.Public) == string(root.Public) {
+		t.Fatal("mixed shares from two splits rebuilt the original key (should be impossible)")
+	}
+	// Duplicate share (same x twice) is rejected.
+	if _, _, err := CombineRoot([]string{a[0], a[0]}); err == nil {
+		t.Fatal("CombineRoot with a duplicated share succeeded, want failure")
+	}
+}
+
+func TestShareChecksumCatchesTypos(t *testing.T) {
+	mgr := openTestStore(t)
+	if _, err := mgr.InitAsManager(); err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	shares, err := mgr.SplitRecoveryShares()
+	if err != nil {
+		t.Fatalf("SplitRecoveryShares: %v", err)
+	}
+	// Flip one base32 character in the middle of a share.
+	bad := []rune(shares[0])
+	for i, r := range bad {
+		if r != '-' {
+			if r == 'A' {
+				bad[i] = 'B'
+			} else {
+				bad[i] = 'A'
+			}
+			break
+		}
+	}
+	if _, _, err := CombineRoot([]string{string(bad), shares[1]}); err == nil {
+		t.Fatal("CombineRoot with a mistyped share succeeded, want failure")
+	}
+	// Separators and case are tolerated; a truncated share is not.
+	compact := strings.ReplaceAll(shares[0], "-", "")
+	compact = strings.ToLower(compact)
+	if _, _, err := CombineRoot([]string{compact, shares[1]}); err != nil {
+		t.Fatalf("CombineRoot with separators stripped / lowercased: %v", err)
+	}
+	if _, _, err := CombineRoot([]string{shares[0][:20], shares[1]}); err == nil {
+		t.Fatal("CombineRoot with a truncated share succeeded, want failure")
+	}
+}
+
+func TestRecoverRootOnFreshDevice(t *testing.T) {
+	mgr := openTestStore(t)
+	root, err := mgr.InitAsManager()
+	if err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	shares, err := mgr.SplitRecoveryShares()
+	if err != nil {
+		t.Fatalf("SplitRecoveryShares: %v", err)
+	}
+	// A fresh device (no root at all) recovers the manager identity.
+	fresh := openTestStore(t)
+	if err := fresh.RecoverRoot(shares[:2]); err != nil {
+		t.Fatalf("RecoverRoot: %v", err)
+	}
+	got, err := fresh.Root()
+	if err != nil {
+		t.Fatalf("Root after recovery: %v", err)
+	}
+	if string(got.Public) != string(root.Public) {
+		t.Fatal("recovered root public key does not match the original")
+	}
+	// The recovered device is now a manager: it can verify its own shares.
+	if err := fresh.VerifyRecoveryShares(shares[1:]); err != nil {
+		t.Fatalf("VerifyRecoveryShares after recovery: %v", err)
+	}
+	// Shares from another network do not install.
+	other := openTestStore(t)
+	if _, err := other.InitAsManager(); err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	otherShares, err := other.SplitRecoveryShares()
+	if err != nil {
+		t.Fatalf("SplitRecoveryShares: %v", err)
+	}
+	if err := fresh.RecoverRoot(otherShares[:2]); !errors.Is(err, ErrRecoveryMismatch) {
+		t.Fatalf("RecoverRoot with foreign shares = %v, want ErrRecoveryMismatch", err)
+	}
+	// SplitRoot refuses a non-manager root.
+	plain := openTestStore(t)
+	if _, err := SplitRoot(RootKey{Public: ed25519.PublicKey(make([]byte, 32))}, 1); err == nil {
+		t.Fatal("SplitRoot without a private key succeeded, want error")
+	}
+	_ = plain
+}

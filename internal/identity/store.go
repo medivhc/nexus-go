@@ -1,0 +1,592 @@
+// FileStore is the file-backed implementation of the frozen Store
+// interface (DESIGN M2, R00/R01/R129).
+//
+// Layout under the state directory (DefaultDir: $NEXUS_HOME, else
+// ~/.nexus):
+//
+//	identity.key    ed25519 seed (32 bytes), 0600. Created on first open.
+//	root.json       root public key; private seed only on the managing
+//	                device; root generation counter. 0600.
+//	roster.json     {version, devices, revoked peer IDs}. 0644.
+//	joincodes.json  issued join-code records (sha256 of the code, expiry,
+//	                used/revoked). 0600. Only the hash is stored: a stolen
+//	                copy of this file does not yield a usable code.
+//
+// All writes go through a temp file in the same directory followed by an
+// atomic rename, so a crash mid-write never leaves a half-written state
+// file behind. Secrets (private keys, recovery shares) are never written
+// anywhere except the files above, and never logged.
+package identity
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+
+	"github.com/medivhc/nexus-go/internal/core"
+)
+
+// versionString is the software version recorded on roster entries this
+// build creates. It is informational only; wire compatibility is decided
+// by capability negotiation (G02), not by this string.
+const versionString = "0.1.0"
+
+// Errors returned by the file store.
+var (
+	// ErrNoRoot is returned when the store holds no root key at all
+	// (the device has never joined a network nor created one).
+	ErrNoRoot = errors.New("identity: no root key in this store")
+	// ErrBadRosterSignature is returned by AddDevice when the supplied
+	// signature does not verify against the root public key.
+	ErrBadRosterSignature = errors.New("identity: device signature does not verify against the root key")
+	// ErrDeviceRevoked is returned when a revoked PeerID is (re-)added
+	// to the roster.
+	ErrDeviceRevoked = errors.New("identity: peer is revoked")
+	// ErrNotInRoster is returned when an operation names a peer that is
+	// not in the roster.
+	ErrNotInRoster = errors.New("identity: peer not in roster")
+)
+
+// rootFile is the on-disk form of the root key. Private holds the ed25519
+// seed and is present only on the managing device.
+type rootFile struct {
+	Public     []byte `json:"public"` // ed25519 public key, 32 bytes
+	Private    []byte `json:"private,omitempty"`
+	Generation uint64 `json:"generation"`
+}
+
+// rosterFile is the on-disk form of the roster. Version increments on
+// every membership change (R126); revoked PeerIDs are kept so a revoked
+// device can never be re-added, even by a replayed signed entry.
+type rosterFile struct {
+	Version uint64        `json:"version"`
+	Devices []core.Device `json:"devices"`
+	Revoked []string      `json:"revoked"` // hex-encoded PeerIDs
+}
+
+// FileStore persists identity, root key, roster and join codes in files.
+type FileStore struct {
+	dir string
+	mu  sync.Mutex
+
+	selfID  core.PeerID
+	selfKey ed25519.PrivateKey
+}
+
+// DefaultDir returns the state directory: $NEXUS_HOME when set, else
+// ~/.nexus. Tests must set NEXUS_HOME to a temp dir.
+func DefaultDir() (string, error) {
+	if d := os.Getenv("NEXUS_HOME"); d != "" {
+		return d, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("identity: cannot locate home directory: %w", err)
+	}
+	return filepath.Join(home, ".nexus"), nil
+}
+
+// Open opens (creating if needed) the store in dir. It ensures the local
+// identity key exists, so Self never has to do I/O and the frozen
+// Self() signature (no error return) stays honest.
+func Open(dir string) (*FileStore, error) {
+	if dir == "" {
+		return nil, errors.New("identity: empty store directory")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("identity: cannot create store directory: %w", err)
+	}
+	s := &FileStore{dir: dir}
+	id, key, err := s.loadOrCreateSelf()
+	if err != nil {
+		return nil, err
+	}
+	s.selfID, s.selfKey = id, key
+	return s, nil
+}
+
+// DefaultStore opens the store in DefaultDir.
+func DefaultStore() (*FileStore, error) {
+	dir, err := DefaultDir()
+	if err != nil {
+		return nil, err
+	}
+	return Open(dir)
+}
+
+// Dir returns the store directory.
+func (s *FileStore) Dir() string { return s.dir }
+
+// Self returns the local identity. The key is loaded (or created) once
+// by Open, so this never touches the disk.
+func (s *FileStore) Self() (core.PeerID, ed25519.PrivateKey) {
+	return s.selfID, s.selfKey
+}
+
+func (s *FileStore) loadOrCreateSelf() (core.PeerID, ed25519.PrivateKey, error) {
+	path := filepath.Join(s.dir, "identity.key")
+	seed, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if len(seed) != ed25519.SeedSize {
+			return core.PeerID{}, nil, fmt.Errorf("identity: %s is corrupt (want %d bytes, got %d)", path, ed25519.SeedSize, len(seed))
+		}
+		priv := ed25519.NewKeyFromSeed(seed)
+		var id core.PeerID
+		copy(id[:], priv.Public().(ed25519.PublicKey))
+		return id, priv, nil
+	case errors.Is(err, os.ErrNotExist):
+		id, priv, err := GenerateKey()
+		if err != nil {
+			return core.PeerID{}, nil, err
+		}
+		if err := writeFileAtomic(path, priv.Seed(), 0o600); err != nil {
+			return core.PeerID{}, nil, err
+		}
+		return id, priv, nil
+	default:
+		return core.PeerID{}, nil, fmt.Errorf("identity: cannot read %s: %w", path, err)
+	}
+}
+
+// Root returns the network root key. Only the managing device holds the
+// private half; every other device gets ErrNotManagingDevice (use
+// RootPublic to verify signatures on a non-managing device).
+func (s *FileStore) Root() (RootKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRootLocked()
+	if err != nil {
+		return RootKey{}, err
+	}
+	if len(rf.Private) == 0 {
+		return RootKey{}, ErrNotManagingDevice
+	}
+	return RootKey{
+		Public:  ed25519.PublicKey(append([]byte(nil), rf.Public...)),
+		Private: ed25519.NewKeyFromSeed(rf.Private),
+	}, nil
+}
+
+// RootPublic returns the root public key (present on every member device).
+func (s *FileStore) RootPublic() (ed25519.PublicKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRootLocked()
+	if err != nil {
+		return nil, err
+	}
+	return ed25519.PublicKey(append([]byte(nil), rf.Public...)), nil
+}
+
+// RootGeneration returns the current root generation counter (1 at
+// creation, +1 on every rotation). Zero means no root is stored yet.
+func (s *FileStore) RootGeneration() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRootLocked()
+	if err != nil {
+		if errors.Is(err, ErrNoRoot) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return rf.Generation, nil
+}
+
+// Roster returns the roster, sorted by PeerID for stable output.
+func (s *FileStore) Roster() ([]core.Device, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return nil, err
+	}
+	out := append([]core.Device(nil), rf.Devices...)
+	sort.Slice(out, func(i, j int) bool {
+		return bytes.Compare(out[i].PeerID[:], out[j].PeerID[:]) < 0
+	})
+	return out, nil
+}
+
+// RosterVersion returns the roster version counter (R126).
+func (s *FileStore) RosterVersion() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return 0, err
+	}
+	return rf.Version, nil
+}
+
+// AddDevice verifies the root signature over the device entry and then
+// adds (or updates) the device in the roster. A revoked PeerID is never
+// re-added, even with a valid signature.
+func (s *FileStore) AddDevice(d core.Device, sig []byte) error {
+	if d.PeerID == (core.PeerID{}) {
+		return errors.New("identity: device has a zero PeerID")
+	}
+	if d.Name == "" {
+		return errors.New("identity: device has an empty name")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return err
+	}
+	if rf.isRevoked(d.PeerID) {
+		return ErrDeviceRevoked
+	}
+	root, err := s.loadRootLocked()
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(ed25519.PublicKey(root.Public), DeviceSigningBytes(d), sig) {
+		return ErrBadRosterSignature
+	}
+	found := false
+	for i := range rf.Devices {
+		if rf.Devices[i].PeerID == d.PeerID {
+			rf.Devices[i] = d
+			found = true
+		}
+	}
+	if !found {
+		rf.Devices = append(rf.Devices, d)
+	}
+	rf.Version++
+	return s.saveRosterLocked(rf)
+}
+
+// Revoke removes the peer from the roster (if present) and records the
+// PeerID in the revocation list. Revoking an unknown peer still records
+// it, so a later signed entry for that peer is refused. After this call
+// IsRevoked reports true. What takes effect immediately: roster removal,
+// relay refusal, and refusal to re-add the peer. What does NOT yet take
+// effect: the connection layer (QUIC handshake) does not check
+// revocation, so a revoked device's existing certificate is still
+// accepted at dial time — that check is an I4 follow-up item, not part
+// of this call.
+func (s *FileStore) Revoke(peer core.PeerID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return err
+	}
+	kept := rf.Devices[:0]
+	for _, d := range rf.Devices {
+		if d.PeerID != peer {
+			kept = append(kept, d)
+		}
+	}
+	rf.Devices = kept
+	if !rf.isRevoked(peer) {
+		rf.Revoked = append(rf.Revoked, hex.EncodeToString(peer[:]))
+	}
+	rf.Version++
+	return s.saveRosterLocked(rf)
+}
+
+// IsRevoked reports whether peer is in the revocation list.
+func (s *FileStore) IsRevoked(peer core.PeerID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return false
+	}
+	return rf.isRevoked(peer)
+}
+
+// Revoked lists the revoked PeerIDs.
+func (s *FileStore) Revoked() ([]core.PeerID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.PeerID, 0, len(rf.Revoked))
+	for _, h := range rf.Revoked {
+		b, err := hex.DecodeString(h)
+		if err != nil || len(b) != 32 {
+			continue
+		}
+		var id core.PeerID
+		copy(id[:], b)
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+// InitAsManager creates the network root key (generation 1) and records
+// this device in the roster, signed by the new root. It is idempotent:
+// if a root already exists the existing key is returned unchanged.
+//
+// The root write and the roster write are two files, so they cannot be
+// one atomic commit: a crash between them leaves root saved with no
+// self entry in the roster (N7). Re-running InitAsManager repairs
+// exactly that state instead of failing: when the root already exists
+// but the roster has no self entry, the self entry is appended (with
+// the same "self" placeholder the fresh path writes; cmd/nexus init
+// then fixes it up with the real name and addresses) and the existing
+// root is returned. A root that already has its self entry is returned
+// unchanged, as before.
+func (s *FileStore) InitAsManager() (RootKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rf, err := s.loadRootLocked(); err == nil && len(rf.Public) == 32 {
+		if len(rf.Private) == 0 {
+			return RootKey{}, ErrNotManagingDevice
+		}
+		root := RootKey{
+			Public:  ed25519.PublicKey(append([]byte(nil), rf.Public...)),
+			Private: ed25519.NewKeyFromSeed(rf.Private),
+		}
+		// Idempotent repair (N7): root saved, roster missing self
+		// (crash between the two writes on the first run). Append
+		// the self entry instead of returning a half-initialised
+		// store; the caller (cmd/nexus init) replaces this
+		// placeholder with the real device entry.
+		roster, err := s.loadRosterLocked()
+		if err != nil {
+			return RootKey{}, err
+		}
+		if !rosterHasSelf(roster, s.selfID) {
+			roster.Devices = append(roster.Devices, core.Device{PeerID: s.selfID, Name: "self", Version: versionString})
+			roster.Version++
+			if err := s.saveRosterLocked(roster); err != nil {
+				return RootKey{}, err
+			}
+		}
+		return root, nil
+	} else if err != nil && !errors.Is(err, ErrNoRoot) {
+		return RootKey{}, err
+	}
+	id, priv, err := GenerateKey()
+	if err != nil {
+		return RootKey{}, err
+	}
+	root := RootKey{Public: ed25519.PublicKey(id[:]), Private: priv}
+	if err := s.saveRootLocked(&rootFile{
+		Public:     root.Public,
+		Private:    priv.Seed(),
+		Generation: 1,
+	}); err != nil {
+		return RootKey{}, err
+	}
+	// Record this device in the roster. The manager writes its own entry
+	// directly (it holds the root key); entries arriving from elsewhere
+	// always go through AddDevice and its signature check.
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return RootKey{}, err
+	}
+	self := core.Device{PeerID: s.selfID, Name: "self", Version: versionString}
+	if !rosterHasSelf(rf, s.selfID) {
+		// A roster file can pre-date this root (e.g. a previous
+		// network's roster left behind after its root was removed):
+		// never record self twice.
+		rf.Devices = append(rf.Devices, self)
+		rf.Version++
+	}
+	if err := s.saveRosterLocked(rf); err != nil {
+		return RootKey{}, err
+	}
+	return root, nil
+}
+
+// rosterHasSelf reports whether roster records peer as a device.
+func rosterHasSelf(rf *rosterFile, peer core.PeerID) bool {
+	for _, d := range rf.Devices {
+		if d.PeerID == peer {
+			return true
+		}
+	}
+	return false
+}
+
+// RotateResult describes a root rotation (R75).
+type RotateResult struct {
+	// NewRoot is the new root key (managing device only).
+	NewRoot RootKey
+	// Generation is the new root generation counter.
+	Generation uint64
+	// RecoveryRecopyRequired is always true after a rotation: shares
+	// split from the old root no longer verify (R144) and the new
+	// recovery code must be copied down again.
+	RecoveryRecopyRequired bool
+}
+
+// RotateRoot generates a new root key, bumps the roster version and the
+// root generation, and invalidates every recovery share split from the
+// old root. Callers must re-split and re-copy the recovery code
+// (RecoveryRecopyRequired) before considering the rotation complete.
+func (s *FileStore) RotateRoot() (RotateResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, err := s.loadRootLocked()
+	if err != nil {
+		return RotateResult{}, err
+	}
+	if len(old.Private) == 0 {
+		return RotateResult{}, ErrNotManagingDevice
+	}
+	id, priv, err := GenerateKey()
+	if err != nil {
+		return RotateResult{}, err
+	}
+	newRoot := RootKey{Public: ed25519.PublicKey(id[:]), Private: priv}
+	gen := old.Generation + 1
+	if err := s.saveRootLocked(&rootFile{
+		Public:     newRoot.Public,
+		Private:    priv.Seed(),
+		Generation: gen,
+	}); err != nil {
+		return RotateResult{}, err
+	}
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return RotateResult{}, err
+	}
+	rf.Version++
+	if err := s.saveRosterLocked(rf); err != nil {
+		return RotateResult{}, err
+	}
+	return RotateResult{NewRoot: newRoot, Generation: gen, RecoveryRecopyRequired: true}, nil
+}
+
+// DeviceSigningBytes returns the canonical bytes a root signature covers
+// for a roster entry: a domain separator plus PeerID, name and version,
+// each length-prefixed so no two distinct entries collide.
+func DeviceSigningBytes(d core.Device) []byte {
+	var b bytes.Buffer
+	b.WriteString("nexus-go/roster-device/v1\x00")
+	b.Write(d.PeerID[:])
+	writePrefixed(&b, []byte(d.Name))
+	writePrefixed(&b, []byte(d.Version))
+	return b.Bytes()
+}
+
+// SignDevice signs a roster entry with the root private key. Only the
+// managing device can do this.
+func SignDevice(root RootKey, d core.Device) ([]byte, error) {
+	if len(root.Private) == 0 {
+		return nil, ErrNotManagingDevice
+	}
+	return ed25519.Sign(root.Private, DeviceSigningBytes(d)), nil
+}
+
+func writePrefixed(b *bytes.Buffer, v []byte) {
+	var lenBuf [4]byte
+	n := len(v)
+	lenBuf[0] = byte(n >> 24)
+	lenBuf[1] = byte(n >> 16)
+	lenBuf[2] = byte(n >> 8)
+	lenBuf[3] = byte(n)
+	b.Write(lenBuf[:])
+	b.Write(v)
+}
+
+// --- on-disk helpers (caller holds s.mu) ---
+
+func (s *FileStore) loadRootLocked() (*rootFile, error) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "root.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNoRoot
+		}
+		return nil, fmt.Errorf("identity: cannot read root key: %w", err)
+	}
+	var rf rootFile
+	if err := json.Unmarshal(data, &rf); err != nil {
+		return nil, fmt.Errorf("identity: root key file is corrupt: %w", err)
+	}
+	if len(rf.Public) != ed25519.PublicKeySize {
+		return nil, errors.New("identity: root key file has a bad public key")
+	}
+	if len(rf.Private) != 0 && len(rf.Private) != ed25519.SeedSize {
+		return nil, errors.New("identity: root key file has a bad private seed")
+	}
+	return &rf, nil
+}
+
+func (s *FileStore) saveRootLocked(rf *rootFile) error {
+	data, err := json.Marshal(rf)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(s.dir, "root.json"), data, 0o600)
+}
+
+func (s *FileStore) loadRosterLocked() (*rosterFile, error) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "roster.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &rosterFile{}, nil
+		}
+		return nil, fmt.Errorf("identity: cannot read roster: %w", err)
+	}
+	var rf rosterFile
+	if err := json.Unmarshal(data, &rf); err != nil {
+		return nil, fmt.Errorf("identity: roster file is corrupt: %w", err)
+	}
+	return &rf, nil
+}
+
+func (s *FileStore) saveRosterLocked(rf *rosterFile) error {
+	data, err := json.Marshal(rf)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(s.dir, "roster.json"), data, 0o644)
+}
+
+func (rf *rosterFile) isRevoked(peer core.PeerID) bool {
+	h := hex.EncodeToString(peer[:])
+	for _, r := range rf.Revoked {
+		if r == h {
+			return true
+		}
+	}
+	return false
+}
+
+// writeFileAtomic writes data to a temp file in the same directory and
+// renames it over path, so readers never see a partial write. The temp
+// file gets perm before the rename so the final file has the right mode
+// even when it did not exist before.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("identity: cannot create temp file in %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("identity: cannot write temp file: %w", err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return fmt.Errorf("identity: cannot chmod temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("identity: cannot close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("identity: cannot install %s: %w", path, err)
+	}
+	return nil
+}
