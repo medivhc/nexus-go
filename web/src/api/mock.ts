@@ -156,7 +156,9 @@ const EXPLAINS: Record<string, RouteExplanation> = {
     destination: "xc-pc-linux.internal",
     reason: "同一网络直连",
     via: "direct",
-    rttMs: 12n,
+    // 本机：真实引擎不拨测本地目标，RTT 恒为 0（未测得）。
+    // mock 若给 12ms，总览平均延迟会把本机算进去，与 live 行为不符。
+    rttMs: 0n,
   },
   "NU-SH-1217.internal": {
     destination: "NU-SH-1217.internal",

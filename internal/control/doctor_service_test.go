@@ -392,13 +392,20 @@ func TestDoctorServiceGetReportSingleFlight(t *testing.T) {
 
 // gatedCountingTransport blocks Dial until release is closed, so a
 // test can hold a run in flight while a second caller waits on it.
+// started closes on the first Dial entry: tests wait on it instead of
+// sleeping a fixed interval (a sleep is load-sensitive — under -race
+// plus parallel load the leader may not have reached Dial yet, and
+// the waiter would wrongly become the leader).
 type gatedCountingTransport struct {
 	dials   atomic.Int32
 	release chan struct{}
+	started chan struct{}
 }
 
 func (c *gatedCountingTransport) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (transport.Conn, error) {
-	c.dials.Add(1)
+	if c.dials.Add(1) == 1 {
+		close(c.started)
+	}
 	select {
 	case <-c.release:
 		return nil, errors.New("boom")
@@ -420,7 +427,7 @@ func TestDoctorServiceGetReportWaiterCancelled(t *testing.T) {
 	dir := t.TempDir()
 	store, _ := newManagerStore(t, dir, "mgrnode")
 	addOnlinePeer(t, store, "nu-sh-1217")
-	tr := &gatedCountingTransport{release: make(chan struct{})}
+	tr := &gatedCountingTransport{release: make(chan struct{}), started: make(chan struct{})}
 	runner, err := doctor.NewRunner(doctor.Options{
 		HomeDir:   dir,
 		Store:     store,
@@ -449,8 +456,13 @@ func TestDoctorServiceGetReportWaiterCancelled(t *testing.T) {
 			err       error
 		}{resp.Msg.GetCheckedAtUnix(), nil}
 	}()
-	// Let the leader's run start and block in Dial.
-	time.Sleep(200 * time.Millisecond)
+	// Wait until the leader's run is actually blocked in Dial (not a
+	// fixed sleep: under load the leader may not have started yet).
+	select {
+	case <-tr.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("leader's run did not reach Dial within 10s")
+	}
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()

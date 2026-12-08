@@ -135,11 +135,22 @@ func (s *DoctorService) GetReport(ctx context.Context, req *connect.Request[nexu
 		s.inflight = done
 		s.mu.Unlock()
 
+		// The deferred close covers a panicking Run as well: without
+		// it a panic would leave inflight set and the channel
+		// unclosed, and every later GetReport would wait on a dead
+		// channel until its own context ended.
+		defer func() {
+			s.mu.Lock()
+			if s.inflight == done {
+				s.inflight = nil
+			}
+			close(done)
+			s.mu.Unlock()
+		}()
+
 		r := s.runner.Run(ctx, nil)
 		s.mu.Lock()
 		s.report = &r
-		s.inflight = nil
-		close(done)
 		s.mu.Unlock()
 		return reportResponse(&r), nil
 	}
