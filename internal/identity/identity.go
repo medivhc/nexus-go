@@ -70,10 +70,21 @@ type RosterEntry struct {
 }
 
 // NewJoinCode returns a short join code (6+6 characters, unambiguous
-// alphabet) bound to a root signature with a short TTL. The Wave 1
-// implementation fills in the binding; this scaffold returns the code
-// format only.
+// alphabet) with the given TTL.
+//
+// The code itself carries no signature — 12 characters cannot hold one.
+// The binding lives on the managing device: IssueJoinCode records the
+// code's hash and expiry, and VerifyJoinCode checks a presented code
+// against those records (single-use). See join.go for the full design.
+// root is validated (a public key must be present) and ttl must be
+// positive; a code with no expiry would be a standing credential.
 func NewJoinCode(root RootKey, ttl time.Duration) (string, error) {
+	if len(root.Public) != ed25519.PublicKeySize {
+		return "", errors.New("identity: join code needs a root public key")
+	}
+	if ttl <= 0 {
+		return "", errors.New("identity: join code TTL must be positive")
+	}
 	const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	b := make([]byte, 12)
 	if _, err := rand.Read(b); err != nil {
