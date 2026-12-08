@@ -253,6 +253,19 @@ func cmdDaemon(args []string) error {
 		logger.Printf("unified entry listening on 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP)")
 	}
 
+	// R158 (I3): a fresh loopback token on every start, written to
+	// <state-dir>/control-token (0600). Local callers (CLI, nexus ui)
+	// read it and send it as X-Nexus-Loopback-Token; the browser
+	// console URL carries it as ?token=. The value is never logged.
+	// Server-side verification of the token is M3's I3 work — this
+	// daemon generates the token and the CLI sends it; until M3
+	// enforces it the loopback listener still accepts unauthenticated
+	// local calls, as it did in I2.
+	if _, err := control.GenerateLoopbackToken(dir); err != nil {
+		return fmt.Errorf("loopback token: %w", err)
+	}
+	logger.Printf("loopback token written (rotated on every start)")
+
 	// Control plane (I2 integration): one Connect handler serves the
 	// loopback listener (CLI/Web, via control.DialLocal) and, via
 	// relay.Server.ControlHTTP, QUIC 0x01 control streams from network

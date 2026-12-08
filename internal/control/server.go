@@ -73,9 +73,14 @@ func (s *Server) Handler() http.Handler {
 // write it into daemon.json's control_addr. The bind is loopback-only
 // by construction: any non-loopback host is refused.
 //
-// I4 debt (R158, stated plainly, not implemented): there is no
-// loopback token yet — any process on this machine can call the API.
-// The binding above is the only loopback protection in I2.
+// I3 note (R158, partial): the daemon writes a fresh loopback token
+// on every start (control-token, 0600) and the CLI sends it as the
+// X-Nexus-Loopback-Token header (see control/token.go). Server-side
+// verification of the token on this listener is M3's I3 work and is
+// not in this file yet — until it lands, the loopback listener still
+// accepts unauthenticated local calls, as it did in I2. The binding
+// above (127.0.0.1 only) is the only loopback protection enforced
+// here.
 func (s *Server) ListenLoopback(addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {

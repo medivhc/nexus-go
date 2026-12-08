@@ -18,7 +18,7 @@ import (
 )
 
 // Client is the shared Connect client for the local daemon (M3): one
-// struct carrying all four I2 services, built once and handed to the
+// struct carrying all five I2/I3 services, built once and handed to the
 // CLI commands. M4/M5's CLI uses this helper — it reads daemon.json,
 // it does not reach into any module's internals — so the loopback
 // address lives in exactly one place.
@@ -32,6 +32,7 @@ type Client struct {
 	Terminal  nexusv1connect.TerminalServiceClient
 	Directory nexusv1connect.DirectoryServiceClient
 	Routing   nexusv1connect.RoutingServiceClient
+	Doctor    nexusv1connect.DoctorServiceClient
 
 	baseURL string
 }
@@ -41,7 +42,7 @@ type Client struct {
 func (c *Client) BaseURL() string { return c.baseURL }
 
 // NewClient builds a Client for baseURL (e.g. "http://127.0.0.1:4434").
-// A nil httpClient uses http.DefaultClient. All four service clients
+// A nil httpClient uses http.DefaultClient. All five service clients
 // share the one HTTP client, so one Client is one daemon connection.
 func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 	if httpClient == nil {
@@ -52,6 +53,7 @@ func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 		Terminal:  nexusv1connect.NewTerminalServiceClient(httpClient, baseURL),
 		Directory: nexusv1connect.NewDirectoryServiceClient(httpClient, baseURL),
 		Routing:   nexusv1connect.NewRoutingServiceClient(httpClient, baseURL),
+		Doctor:    nexusv1connect.NewDoctorServiceClient(httpClient, baseURL),
 		baseURL:   baseURL,
 	}
 }
@@ -63,7 +65,15 @@ func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 // The client speaks h2c (cleartext HTTP/2): TerminalService.Attach is
 // a bidi stream and a plain HTTP/1.1 client gets 505 from the server
 // for it. Unary calls work over h2c too, so one transport serves all
-// four services (integration fix, 2026-12-09).
+// five services (integration fix, 2026-12-09).
+//
+// Every request also carries the R158 loopback token (header
+// X-Nexus-Loopback-Token) when the daemon wrote one: the token is
+// read best-effort from <state-dir>/control-token, so a client
+// against a pre-token daemon keeps working — the server, once M3
+// enforces the token, answers unauthenticated and that error
+// surfaces per call instead of breaking DialLocal. The token value
+// is never logged.
 //
 // Errors are explicit, never a nil client or a nil-pointer panic:
 //   - no daemon.json: the daemon is not running.
@@ -81,7 +91,13 @@ func DialLocal() (*Client, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		},
 	}
-	return NewClient("http://"+addr, &http.Client{Transport: tr}), nil
+	var rt http.RoundTripper = tr
+	if dir, derr := identity.DefaultDir(); derr == nil {
+		if token, terr := ReadLoopbackToken(dir); terr == nil {
+			rt = &loopbackTokenTransport{base: tr, token: token}
+		}
+	}
+	return NewClient("http://"+addr, &http.Client{Transport: rt}), nil
 }
 
 // ReadControlAddr returns the loopback control address from daemon.json
