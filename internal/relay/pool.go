@@ -1,0 +1,288 @@
+package relay
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
+
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
+	"google.golang.org/protobuf/proto"
+)
+
+// RelayCandidate is one relay a peer may be reached through (R127).
+type RelayCandidate struct {
+	Peer      core.PeerID
+	Addrs     []netip.AddrPort
+	RTT       time.Duration // last measured probe RTT, zero if unprobed
+	LastProbe time.Time
+}
+
+// Pool is the relay pool (DESIGN M6, R127/R128): candidates from the
+// roster, health probing, and dialing via a relay. DialViaAny adds the
+// failover loop (R127): try candidates in order until one establishes.
+type Pool interface {
+	// Candidates returns the relay candidates for reaching peer: roster
+	// devices advertising the relay capability (caps["relay"]=="1"),
+	// excluding self and the peer itself.
+	Candidates(peer core.PeerID) []RelayCandidate
+	// Probe measures a candidate's RTT by dialing it (5s timeout, R128).
+	Probe(c RelayCandidate) (time.Duration, error)
+	// DialVia establishes a relayed connection to target via relay.
+	DialVia(relay core.PeerID, target core.PeerID) (Conn, error)
+}
+
+// probeTimeout is the R128 probe budget.
+const probeTimeout = 5 * time.Second
+
+// dialTimeout bounds one relayed-dial attempt (dial + establishment ack).
+const dialTimeout = 10 * time.Second
+
+// NewPool builds a Pool over a transport and a roster store.
+func NewPool(tr Transport, store identity.Store, self core.PeerID) *PoolImpl {
+	return &PoolImpl{tr: tr, store: store, self: self}
+}
+
+// PoolImpl is the concrete Pool.
+type PoolImpl struct {
+	tr    Transport
+	store identity.Store
+	self  core.PeerID
+}
+
+// Candidates implements Pool.Candidates.
+func (p *PoolImpl) Candidates(peer core.PeerID) []RelayCandidate {
+	roster, err := p.store.Roster()
+	if err != nil {
+		return nil
+	}
+	var out []RelayCandidate
+	for _, d := range roster {
+		if d.PeerID == p.self || d.PeerID == peer {
+			continue
+		}
+		if d.Caps["relay"] != "1" {
+			continue
+		}
+		out = append(out, RelayCandidate{Peer: d.PeerID, Addrs: append([]netip.AddrPort(nil), d.Addrs...)})
+	}
+	return out
+}
+
+// Probe implements Pool.Probe: dial the candidate and measure the RTT.
+// The probe connection is closed immediately; it carries no streams.
+func (p *PoolImpl) Probe(c RelayCandidate) (time.Duration, error) {
+	if len(c.Addrs) == 0 {
+		return 0, fmt.Errorf("relay: candidate %x has no addresses", c.Peer)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	start := time.Now()
+	conn, err := p.tr.Dial(ctx, c.Peer, c.Addrs)
+	if err != nil {
+		return 0, fmt.Errorf("relay: probe %x: %w", c.Peer, err)
+	}
+	defer conn.Close()
+	return time.Since(start), nil
+}
+
+// DialVia implements Pool.DialVia: dial the relay, open a 0x05 stream,
+// establish the relay session (first RelayFrame + ack), and return a Conn
+// whose single logical stream carries bytes to the target.
+func (p *PoolImpl) DialVia(relayID core.PeerID, target core.PeerID) (Conn, error) {
+	return p.dialVia(context.Background(), relayID, target)
+}
+
+// DialViaContext is DialVia with a caller context.
+func (p *PoolImpl) DialViaContext(ctx context.Context, relayID core.PeerID, target core.PeerID) (Conn, error) {
+	return p.dialVia(ctx, relayID, target)
+}
+
+func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core.PeerID) (Conn, error) {
+	relayDev, ok := findRoster(p.store, relayID)
+	if !ok {
+		return nil, fmt.Errorf("relay: relay %x is not in the roster", relayID)
+	}
+	if len(relayDev.Addrs) == 0 {
+		return nil, fmt.Errorf("relay: relay %x has no addresses", relayID)
+	}
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	conn, err := p.tr.Dial(ctx, relayID, relayDev.Addrs)
+	if err != nil {
+		return nil, fmt.Errorf("relay: dial relay %x: %w", relayID, err)
+	}
+	stream, err := conn.OpenStream(transport.StreamRelay)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("relay: open relay stream: %w", err)
+	}
+	if err := WriteKind(stream, byte(transport.StreamRelay)); err != nil {
+		conn.Close()
+		stream.Close()
+		return nil, fmt.Errorf("relay: write stream kind: %w", err)
+	}
+	// Establishment frame: empty payload; the target selects the session.
+	if err := WriteFrame(stream, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...)}); err != nil {
+		conn.Close()
+		stream.Close()
+		return nil, fmt.Errorf("relay: write establishment frame: %w", err)
+	}
+	// The relay acks only after the downstream leg is up, so a returned
+	// Conn means the path is established end to end (R127 failover can
+	// rely on DialVia failing fast).
+	if _, err := ReadStatusFrame(stream); err != nil {
+		conn.Close()
+		stream.Close()
+		return nil, fmt.Errorf("relay: relay %x refused target %x: %w", relayID, target, err)
+	}
+	return &relayConn{
+		conn:   conn,
+		stream: stream,
+		relay:  relayID,
+		target: target,
+	}, nil
+}
+
+// DialViaAny tries the candidates for target in roster order and returns
+// the first relayed connection that establishes (R127/R128 failover). It
+// returns the winning candidate alongside the Conn. If every candidate
+// fails, the returned error joins all attempts.
+func (p *PoolImpl) DialViaAny(ctx context.Context, target core.PeerID) (Conn, RelayCandidate, error) {
+	cands := p.Candidates(target)
+	if len(cands) == 0 {
+		return nil, RelayCandidate{}, fmt.Errorf("relay: no relay candidates for target %x", target)
+	}
+	var errs []error
+	for _, c := range cands {
+		conn, err := p.dialVia(ctx, c.Peer, target)
+		if err == nil {
+			return conn, c, nil
+		}
+		errs = append(errs, fmt.Errorf("via %x: %w", c.Peer, err))
+	}
+	return nil, RelayCandidate{}, fmt.Errorf("relay: all %d candidates failed for target %x: %w", len(cands), target, errors.Join(errs...))
+}
+
+func findRoster(store identity.Store, peer core.PeerID) (core.Device, bool) {
+	roster, err := store.Roster()
+	if err != nil {
+		return core.Device{}, false
+	}
+	for _, d := range roster {
+		if d.PeerID == peer {
+			return d, true
+		}
+	}
+	return core.Device{}, false
+}
+
+// ErrRelaySingleStream: an I1 relayed Conn carries exactly one logical
+// stream; multiplexed relayed streams are post-I1 work.
+var ErrRelaySingleStream = errors.New("relay: relayed connection carries a single stream in I1")
+
+// ErrRelayNoAccept: relayed connections are client-initiated; there is no
+// inbound stream to accept on them in I1.
+var ErrRelayNoAccept = errors.New("relay: no inbound streams on a relayed connection")
+
+// relayConn is the Conn a caller gets from DialVia. It wraps one 0x05
+// stream to the relay; OpenStream hands out that stream once (as a
+// frameStream, see below) and refuses further streams.
+type relayConn struct {
+	conn   Conn
+	stream Stream
+	relay  core.PeerID
+	target core.PeerID
+	opened bool
+	rtt    time.Duration
+}
+
+func (c *relayConn) OpenStream(kind transport.StreamKind) (Stream, error) {
+	if c.opened {
+		return nil, ErrRelaySingleStream
+	}
+	c.opened = true
+	// The kind byte for the ultimate stream is carried inside the frame
+	// payload by the caller (M4/M5 write it as their first bytes); the
+	// relay only sees RelayFrames.
+	_ = kind
+	return newFrameStream(c.stream, c.target), nil
+}
+
+func (c *relayConn) AcceptStream(ctx context.Context) (Stream, error) {
+	return nil, ErrRelayNoAccept
+}
+
+func (c *relayConn) PeerID() (core.PeerID, error) { return c.target, nil }
+
+func (c *relayConn) Paths() []core.Path {
+	return []core.Path{{
+		ID:    "relay:" + hex.EncodeToString(c.relay[:4]),
+		Via:   core.PathRelay,
+		Relay: c.relay,
+		RTT:   c.rtt,
+	}}
+}
+
+func (c *relayConn) Close() error {
+	_ = c.stream.Close()
+	return c.conn.Close()
+}
+
+// frameStream adapts a raw relay stream to a byte stream: each Write is
+// one RelayFrame carrying target + payload; each Read returns the payload
+// of the next RelayFrame (with leftovers buffered across Reads). The same
+// adapter is used by the target-side endpoint delivery in forward.go.
+type frameStream struct {
+	s        Stream
+	target   core.PeerID
+	leftover []byte
+}
+
+func newFrameStream(s Stream, target core.PeerID) *frameStream {
+	return &frameStream{s: s, target: target}
+}
+
+func (f *frameStream) Read(p []byte) (int, error) {
+	if len(f.leftover) == 0 {
+		var fr nexusv1.RelayFrame
+		if err := ReadFrame(f.s, &fr); err != nil {
+			return 0, err
+		}
+		f.leftover = fr.GetPayload()
+		if len(f.leftover) == 0 {
+			// An empty payload frame carries no bytes; report it as a
+			// zero-byte read rather than EOF so the caller retries.
+			return 0, nil
+		}
+	}
+	n := copy(p, f.leftover)
+	f.leftover = f.leftover[n:]
+	return n, nil
+}
+
+func (f *frameStream) Write(p []byte) (int, error) {
+	fr := &nexusv1.RelayFrame{
+		TargetPeerId: append([]byte(nil), f.target[:]...),
+		Payload:      append([]byte(nil), p...),
+	}
+	b, err := proto.Marshal(fr)
+	if err != nil {
+		return 0, err
+	}
+	if err := WriteRawFrame(f.s, b); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (f *frameStream) Close() error { return f.s.Close() }
+
+// Ensure PoolImpl satisfies Pool.
+var _ Pool = (*PoolImpl)(nil)
