@@ -40,11 +40,22 @@ type Endpoint interface {
 // who the stream is from — its QUIC peer is only the previous hop. An
 // empty payload means the immediate peer is the originator. Since the
 // I2 review-1 fix (Mj1) a 32-byte stamp is believed ONLY from a
-// relay-capable immediate peer (roster caps relay=1): an ordinary
+// relay-capable immediate peer (roster caps relay=1): a non-relay
 // member's stamp is ignored and the originator is forced to the
-// authenticated peer, so members cannot impersonate each other. A
-// relay-capable member forging a stamp is still believed — that needs
-// the I4 verifiable-stamp protocol to close.
+// authenticated peer.
+//
+// Honest boundary — Mj1 is still OPEN, the gate does not discriminate
+// in production today: DefaultCaps() gives EVERY member relay=1, so
+// a forged stamp from any member is still believed. The gate is real
+// logic (TestForwarderIgnoresForgedOriginatorFromMember proves it
+// with synthetic caps), but it only bites once roster caps actually
+// differentiate relay capability. Until the I4 verifiable-stamp
+// protocol lands, a member CAN impersonate another member over a
+// relay, and TerminatePeer attribution can be evaded that way. A
+// literal "always force originator = requester" would break multi-hop
+// relaying and first-join-via-relay (on the second hop the immediate
+// peer IS the relay), so the gate stays as the least-bad interim
+// shape — not as a fix.
 //
 // Admission (R129): the requester AND the target must both be roster
 // members. A non-member request is refused (status frame + log line) and
@@ -159,12 +170,14 @@ func (f *Forwarder) Handle(ctx context.Context, conn Conn, stream Stream) error 
 	// is trusted to attest the originator it forwards — that is the
 	// relay trust model itself. Telling a relay's stamp from a
 	// relay-capable member's forgery needs a verifiable stamp in the
-	// RelayFrame protocol (I4 item); until then this rule closes the
-	// hole for ordinary members while keeping multi-hop relaying and
-	// first-join-via-relay working. A literal "always force
-	// originator = requester" would break both: on the second hop
-	// the immediate peer IS the relay, so the manager would roster
-	// the relay as the joiner.
+	// RelayFrame protocol (I4 item). In production today there are
+	// no non-relay members at all (DefaultCaps gives every member
+	// relay=1), so this rule closes the hole for nobody yet — it is
+	// interim shape, kept so multi-hop relaying and
+	// first-join-via-relay keep working until the I4 protocol
+	// arrives. A literal "always force originator = requester"
+	// would break both: on the second hop the immediate peer IS the
+	// relay, so the manager would roster the relay as the joiner.
 	originator := requester
 	if len(fr.GetPayload()) == 32 {
 		if dev, ok := findRoster(f.Store, requester); ok && dev.Caps["relay"] == "1" {

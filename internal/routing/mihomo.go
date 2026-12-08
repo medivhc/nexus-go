@@ -166,8 +166,10 @@ func (en *Entry) Start() error {
 	// are still ours to claim: if another process already holds one,
 	// Start fails here naming that port instead of claiming to
 	// listen. The check is bind-then-close; a squatter that grabs
-	// the port in the tiny window before Parse is still caught by
-	// the post-Parse probe below (nothing listens at all then).
+	// the port in the tiny window between the check and Parse is NOT
+	// caught by the post-Parse probe below (the squatter accepts the
+	// probe TCP connect, so it passes) — that window is accepted as
+	// residual risk, not covered.
 	if bad := en.preflightPorts(); len(bad) > 0 {
 		ln.Close()
 		return fmt.Errorf("routing: unified entry port(s) %v on 127.0.0.1 already in use; entry is down, QUIC service access still works", bad)

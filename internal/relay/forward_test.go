@@ -92,6 +92,14 @@ func (e *captureEndpoint) ServeRelay(ctx context.Context, from core.PeerID, r io
 // is NOT a relay stamps another member's PeerID into the
 // establishment frame — the Forwarder must resolve the originator to
 // the authenticated requester, not the stamp.
+//
+// NOTE (honest boundary, review-2 N1): this test proves the gate
+// logic with synthetic caps only — setupRelayNet gives the forger
+// empty Caps, which never happens in production (DefaultCaps gives
+// every member relay=1). In production today any member's forged
+// stamp is still believed; Mj1 stays open until the I4
+// verifiable-stamp protocol lands. Do not read this test as proof
+// that impersonation is closed.
 func TestForwarderIgnoresForgedOriginatorFromMember(t *testing.T) {
 	n := setupRelayNet(t)
 	relay2ID := n.devs["relay2"].PeerID
