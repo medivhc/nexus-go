@@ -593,3 +593,72 @@ func TestLoopbackAddr(t *testing.T) {
 		}
 	}
 }
+
+// TestRunnerSkipRemote: the DoctorService RunChecks include_remote=false
+// case — peer-dial checks are omitted entirely and the transport is
+// never dialled. The default (SkipRemote false) still dials, so a
+// regression here would silently re-enable remote probes.
+func TestRunnerSkipRemote(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	now := time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC)
+	peer := testDevice("xc", true, now)
+	store := &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}
+	tr := &fakeTransport{}
+
+	skipped, err := NewRunner(Options{
+		HomeDir:    t.TempDir(),
+		Store:      store,
+		Transport:  tr,
+		SkipRemote: true,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, _ := runAll(t, skipped)
+	for _, c := range report.Checks {
+		if strings.HasPrefix(c.Name, "peer-dial") {
+			t.Fatalf("SkipRemote run emitted %q, want no peer-dial check", c.Name)
+		}
+	}
+	if len(tr.dialed) != 0 {
+		t.Fatalf("SkipRemote dialled %d peers, want 0", len(tr.dialed))
+	}
+
+	// Same store, SkipRemote false: the peer is dialled exactly once.
+	full, err := NewRunner(Options{
+		HomeDir:   t.TempDir(),
+		Store:     store,
+		Transport: tr,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, _ = runAll(t, full)
+	if c := findCheck(t, report.Checks, "peer-dial/xc"); c.Status != StatusPass {
+		t.Fatalf("full run peer-dial/xc = %+v, want pass", c)
+	}
+	if len(tr.dialed) != 1 {
+		t.Fatalf("full run dialled %d peers, want 1", len(tr.dialed))
+	}
+
+	// WithSkipRemote derives a skipping runner without mutating the
+	// original: the original still dials afterwards.
+	derived := full.WithSkipRemote()
+	report, _ = runAll(t, derived)
+	for _, c := range report.Checks {
+		if strings.HasPrefix(c.Name, "peer-dial") {
+			t.Fatalf("WithSkipRemote run emitted %q, want no peer-dial check", c.Name)
+		}
+	}
+	if len(tr.dialed) != 1 {
+		t.Fatalf("WithSkipRemote dialled, want 0 extra dials (got %d total)", len(tr.dialed))
+	}
+	report, _ = runAll(t, full)
+	if c := findCheck(t, report.Checks, "peer-dial/xc"); c.Status != StatusPass {
+		t.Fatalf("original runner after WithSkipRemote: peer-dial/xc = %+v, want pass", c)
+	}
+}

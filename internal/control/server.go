@@ -26,6 +26,12 @@ type Server struct {
 
 	mu sync.Mutex
 	ln net.Listener // loopback listener, if ListenLoopback ran
+	// loopbackToken, when non-empty, is the R158 token the loopback
+	// listener requires (header X-Nexus-Loopback-Token). Set by
+	// SetLoopbackToken before ListenLoopback; the QUIC bridge
+	// (ServeStream) never consults it. Empty means no token check
+	// (tests and pre-R158 daemons).
+	loopbackToken string
 }
 
 // New returns a Server with an empty mux. Register the services before
@@ -58,6 +64,46 @@ func (s *Server) RegisterRouting(h nexusv1connect.RoutingServiceHandler) {
 	s.mux.Handle(pattern, handler)
 }
 
+// RegisterDoctor mounts a DoctorService handler (M3, I3).
+func (s *Server) RegisterDoctor(h nexusv1connect.DoctorServiceHandler) {
+	pattern, handler := nexusv1connect.NewDoctorServiceHandler(h)
+	s.mux.Handle(pattern, handler)
+}
+
+// SetLoopbackToken sets the R158 token the loopback listener requires.
+// Call it before ListenLoopback; the daemon generates a fresh token on
+// every start and writes it to ~/.nexus/control-token. An empty token
+// disables the check (tests and pre-R158 daemons). The token value is
+// never logged; the check error never echoes it.
+func (s *Server) SetLoopbackToken(token string) {
+	s.mu.Lock()
+	s.loopbackToken = token
+	s.mu.Unlock()
+}
+
+// loopbackHandler wraps the mux with the R158 token check. It is used
+// by the loopback listener ONLY: the QUIC bridge (ServeStream) serves
+// the bare mux, so network peers keep authenticating by certificate
+// PeerID (D4) and never see the token.
+//
+// The check sits INSIDE the h2c handler (not around it): a 401 written
+// outside h2c would go out as an HTTP/1.1 response on a connection
+// where the client speaks HTTP/2 prior knowledge, which the client
+// rejects as a malformed frame instead of Unauthenticated.
+func (s *Server) loopbackHandler() http.Handler {
+	checked := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		want := s.loopbackToken
+		s.mu.Unlock()
+		if want != "" && !ValidLoopbackToken(want, r.Header.Get(LoopbackTokenHeader)) {
+			http.Error(w, "missing or invalid loopback token", http.StatusUnauthorized)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+	return h2c.NewHandler(checked, &http2.Server{})
+}
+
 // Handler returns the mux serving every registered service, wrapped
 // in h2c so bidi streaming RPCs (TerminalService.Attach) work over
 // cleartext HTTP/2 while unary calls keep working over HTTP/1.1. The
@@ -73,9 +119,11 @@ func (s *Server) Handler() http.Handler {
 // write it into daemon.json's control_addr. The bind is loopback-only
 // by construction: any non-loopback host is refused.
 //
-// I4 debt (R158, stated plainly, not implemented): there is no
-// loopback token yet — any process on this machine can call the API.
-// The binding above is the only loopback protection in I2.
+// R158 (I3): when SetLoopbackToken was called, every loopback request
+// must carry header X-Nexus-Loopback-Token with the token the daemon
+// wrote to ~/.nexus/control-token; missing or wrong answers 401
+// (connect maps it to Unauthenticated). The QUIC bridge does not use
+// this handler and is unaffected.
 func (s *Server) ListenLoopback(addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -98,7 +146,7 @@ func (s *Server) ListenLoopback(addr string) (string, error) {
 	// a plain HTTP/1.1 server answers it 505 (integration catch,
 	// 2026-12-09 — M4's CLI already speaks h2c).
 	go func() {
-		_ = (&http.Server{Handler: s.Handler()}).Serve(ln)
+		_ = (&http.Server{Handler: s.loopbackHandler()}).Serve(ln)
 	}()
 	return ln.Addr().String(), nil
 }

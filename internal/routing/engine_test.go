@@ -1,12 +1,16 @@
 package routing
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/relay"
 )
 
 // testStore builds a real FileStore in a temp dir: self named
@@ -306,4 +310,157 @@ func TestListRulesDefaultOnly(t *testing.T) {
 	if rules[0].Domain != ".internal" || rules[0].Action != ActionDirect {
 		t.Errorf("ListRules[0] = %+v, want .internal -> direct", rules[0])
 	}
+}
+
+// fakeProbeConn is a Dialer connection that does nothing but close.
+type fakeProbeConn struct{ relay.Conn }
+
+func (fakeProbeConn) Close() error { return nil }
+
+// fakeProbeDialer is a Dialer with scripted delay / failure per path
+// kind, recording which path was probed.
+type fakeProbeDialer struct {
+	delay     time.Duration
+	dialErr   error
+	viaErr    error
+	dialCalls int
+	viaCalls  int
+	lastPeer  core.PeerID
+}
+
+func (f *fakeProbeDialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (relay.Conn, error) {
+	f.dialCalls++
+	f.lastPeer = peer
+	if f.dialErr != nil {
+		return nil, f.dialErr
+	}
+	if err := f.sleep(ctx); err != nil {
+		return nil, err
+	}
+	return fakeProbeConn{}, nil
+}
+
+func (f *fakeProbeDialer) DialViaAny(ctx context.Context, target core.PeerID) (relay.Conn, relay.RelayCandidate, error) {
+	f.viaCalls++
+	f.lastPeer = target
+	if f.viaErr != nil {
+		return nil, relay.RelayCandidate{}, f.viaErr
+	}
+	if err := f.sleep(ctx); err != nil {
+		return nil, relay.RelayCandidate{}, err
+	}
+	return fakeProbeConn{}, relay.RelayCandidate{}, nil
+}
+
+func (f *fakeProbeDialer) sleep(ctx context.Context) error {
+	if f.delay <= 0 {
+		return nil
+	}
+	select {
+	case <-time.After(f.delay):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TestExplainProbed: ExplainProbed (I3 decision (a)) dials the
+// destination device and times it — direct via Dial, relay via
+// DialViaAny — and never dials for destinations with nothing to
+// measure. A failed probe keeps the routing answer and reports RTT 0
+// with the failure noted, instead of a fake number.
+func TestExplainProbed(t *testing.T) {
+	nu := testDevice(t, "nu-sh-1217", "10.144.144.66:4433")
+	nu.Caps = core.CapabilitySet{"relay": "1"}
+	offline := testDevice(t, "offline-box") // no addresses
+	offline.Caps = core.CapabilitySet{"relay": "0"}
+	s, self, _ := testStore(t, "xc-pc-linux", nu, offline)
+
+	t.Run("direct remote measures RTT", func(t *testing.T) {
+		d := &fakeProbeDialer{delay: 20 * time.Millisecond}
+		e := NewEngine(s.Dir(), s, self, d)
+		ex, err := e.ExplainProbed(context.Background(), "web.nu-sh-1217.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ex.Via != "direct" {
+			t.Fatalf("via = %q, want direct", ex.Via)
+		}
+		if ex.RTT < 20*time.Millisecond || ex.RTT > ProbeTimeout {
+			t.Fatalf("RTT = %v, want >= 20ms and < %v", ex.RTT, ProbeTimeout)
+		}
+		if d.dialCalls != 1 || d.viaCalls != 0 || d.lastPeer != nu.PeerID {
+			t.Fatalf("probe calls = dial %d via %d lastPeer %x, want dial 1 via 0 peer nu", d.dialCalls, d.viaCalls, d.lastPeer[:4])
+		}
+	})
+
+	t.Run("relay remote probes via relay", func(t *testing.T) {
+		d := &fakeProbeDialer{delay: 20 * time.Millisecond}
+		e := NewEngine(s.Dir(), s, self, d)
+		ex, err := e.ExplainProbed(context.Background(), "web.offline-box.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ex.Via != "relay" {
+			t.Fatalf("via = %q, want relay", ex.Via)
+		}
+		if ex.RTT < 20*time.Millisecond {
+			t.Fatalf("RTT = %v, want >= 20ms", ex.RTT)
+		}
+		if d.viaCalls != 1 || d.dialCalls != 0 {
+			t.Fatalf("probe calls = dial %d via %d, want dial 0 via 1", d.dialCalls, d.viaCalls)
+		}
+	})
+
+	t.Run("nothing to dial stays RTT 0", func(t *testing.T) {
+		d := &fakeProbeDialer{}
+		e := NewEngine(s.Dir(), s, self, d)
+		for _, dst := range []string{
+			"code-server.xc-pc-linux.internal", // local service
+			"xc-pc-linux.internal",             // local device
+			"web.ghost.internal",               // blocked: not in roster
+			"example.com",                      // public name
+			"10.144.144.4",                     // IP literal
+		} {
+			ex, err := e.ExplainProbed(context.Background(), dst)
+			if err != nil {
+				t.Fatalf("ExplainProbed(%q): %v", dst, err)
+			}
+			if ex.RTT != 0 {
+				t.Fatalf("ExplainProbed(%q): RTT = %v, want 0", dst, ex.RTT)
+			}
+		}
+		if d.dialCalls+d.viaCalls != 0 {
+			t.Fatalf("probed %d times for undiallable destinations, want 0", d.dialCalls+d.viaCalls)
+		}
+	})
+
+	t.Run("failed probe keeps the answer with RTT 0", func(t *testing.T) {
+		d := &fakeProbeDialer{dialErr: errors.New("connection refused")}
+		e := NewEngine(s.Dir(), s, self, d)
+		ex, err := e.ExplainProbed(context.Background(), "web.nu-sh-1217.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ex.Via != "direct" {
+			t.Fatalf("via = %q, want direct", ex.Via)
+		}
+		if ex.RTT != 0 {
+			t.Fatalf("RTT = %v, want 0 on probe failure", ex.RTT)
+		}
+		if !strings.Contains(ex.Reason, "probe failed") {
+			t.Fatalf("reason %q does not note the probe failure", ex.Reason)
+		}
+	})
+
+	t.Run("nil dialer never probes", func(t *testing.T) {
+		e := NewEngine(s.Dir(), s, self, nil)
+		ex, err := e.ExplainProbed(context.Background(), "web.nu-sh-1217.internal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ex.Via != "direct" || ex.RTT != 0 {
+			t.Fatalf("nil dialer: via = %q RTT = %v, want direct / 0", ex.Via, ex.RTT)
+		}
+	})
 }
