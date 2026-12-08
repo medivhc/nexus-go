@@ -1,0 +1,147 @@
+// Smoke test: render the real App in jsdom against the MockApi and assert
+// all four pages show their design-screen content without console errors.
+// Run: `npm run smoke` (bundles this file with esbuild, runs it in node).
+// Not part of `npm run build`; it lives outside src/ so it never ships.
+import { JSDOM } from "jsdom";
+
+const dom = new JSDOM(
+  `<!doctype html><html><body><div id="root"></div></body></html>`,
+  { url: "http://localhost:4173/", pretendToBeVisual: true },
+);
+const { window } = dom as unknown as { window: Window & Record<string, unknown> };
+
+// Minimal browser globals React + our code need.
+function setGlobal(name: string, value: unknown) {
+  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+}
+function installGlobals(w: Window & Record<string, unknown>) {
+  setGlobal("window", w);
+  setGlobal("document", w.document);
+  setGlobal("navigator", w.navigator);
+  setGlobal("location", w.location);
+  setGlobal("HTMLElement", w.HTMLElement);
+  setGlobal("Element", w.Element);
+  setGlobal("Node", w.Node);
+  setGlobal("Event", w.Event);
+  setGlobal("CustomEvent", w.CustomEvent);
+  setGlobal("getComputedStyle", (w.getComputedStyle as typeof getComputedStyle).bind(w));
+  setGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(cb, 0));
+  setGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+}
+installGlobals(window);
+
+const consoleErrors: string[] = [];
+const origError = console.error;
+console.error = (...args: unknown[]) => {
+  consoleErrors.push(args.map(String).join(" "));
+  origError(...args);
+};
+
+async function main(): Promise<void> {
+  const { createRoot } = await import("react-dom/client");
+  const { App } = await import("../src/App.js");
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  function expectContains(page: string, needles: string[]) {
+    const text = document.body.textContent ?? "";
+    const missing = needles.filter((n) => !text.includes(n));
+    if (missing.length > 0) {
+      throw new Error(`[${page}] missing in DOM: ${missing.join(", ")}`);
+    }
+    console.log(`[${page}] ok: ${needles.join(" | ")}`);
+  }
+
+  const root = createRoot(document.getElementById("root")!);
+  root.render(<App />);
+  // Mock latency ~120-300ms per call + streaming; give the overview time.
+  await sleep(4000);
+  expectContains("overview", [
+    "在线设备数",
+    "已发布服务数",
+    "路径健康",
+    "平均延迟",
+    "实时网络拓扑图",
+    "xc-pc-linux",
+    "NU-SH-1217",
+    "code-server",
+    "一键体检",
+  ]);
+
+  window.location.hash = "#/devices";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  if (!document.querySelector('input[placeholder*="搜索设备名称"]')) {
+    throw new Error("[devices] search input missing");
+  }
+  expectContains("devices", [
+    "加入新设备",
+    "MacBook Pro",
+    "高延迟",
+    "nas-home",
+    "离线",
+    "本机自检",
+  ]);
+
+  window.location.hash = "#/services";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  if (!document.querySelector('input[placeholder*="搜索服务名称"]')) {
+    throw new Error("[services] search input missing");
+  }
+  expectContains("services", [
+    "发布服务",
+    "PostgreSQL",
+    "Immich 相册",
+    "Grafana",
+    "异常",
+    "按名字连接",
+    "多端口服务组",
+  ]);
+
+  window.location.hash = "#/paths";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(3500);
+  expectContains("paths", [
+    "路由解释",
+    "路径列表",
+    "中继池",
+    "连通性诊断",
+    "sg-relay-01",
+    "racknerd-1e8245e",
+    "项通过",
+  ]);
+
+  // Empty scenario: fresh JSDOM with ?mock=empty, overview must show empty states.
+  const dom2 = new JSDOM(
+    `<!doctype html><html><body><div id="root"></div></body></html>`,
+    { url: "http://localhost:4173/?mock=empty", pretendToBeVisual: true },
+  );
+  const w2 = dom2.window as unknown as Window & Record<string, unknown>;
+  installGlobals(w2);
+  const root2 = createRoot(w2.document.getElementById("root")!);
+  root2.render(<App />);
+  await sleep(2500);
+  {
+    const text = w2.document.body.textContent ?? "";
+    for (const n of ["名册为空", "暂无已发布服务"]) {
+      if (!text.includes(n)) throw new Error(`[empty] missing in DOM: ${n}`);
+    }
+    console.log("[empty] ok: 名册为空 | 暂无已发布服务");
+  }
+
+  const reactErrors = consoleErrors.filter(
+    (m) => !m.includes("Warning:") && !m.includes("not wrapped in act"),
+  );
+  if (reactErrors.length > 0) {
+    throw new Error(`console errors:\n${reactErrors.join("\n")}`);
+  }
+  console.log("SMOKE OK: 4 pages + empty scenario, no console errors");
+  process.exit(0);
+
+}
+
+main().catch((e: unknown) => {
+  console.error(e);
+  process.exit(1);
+});

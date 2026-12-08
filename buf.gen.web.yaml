@@ -1,0 +1,12 @@
+# TypeScript client generation for the web console (M10).
+# Kept as a SEPARATE template from buf.gen.yaml on purpose: CI runs plain
+# `buf generate` (Go only) and must not require node_modules on PATH.
+# Generate with `npm run codegen` from web/ (see web/scripts/codegen.sh).
+version: v2
+plugins:
+  - local: protoc-gen-es
+    out: web/src/gen
+    opt: target=ts
+  - local: protoc-gen-connect-es
+    out: web/src/gen
+    opt: target=ts
