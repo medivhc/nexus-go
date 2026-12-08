@@ -1,16 +1,12 @@
 package main
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
@@ -18,8 +14,10 @@ import (
 )
 
 // testControlServer builds a routing Engine (self named
-// "xc-pc-linux") and mounts the M5 handlers on an httptest server,
-// then writes a daemon.json pointing at it into a temp NEXUS_HOME.
+// "xc-pc-linux") and mounts the M5 handlers on a real control.Server
+// loopback listener — the same h2c serving path the daemon uses, so
+// the CLI's h2c client can talk to it — then writes a daemon.json
+// pointing at it into a temp NEXUS_HOME.
 // It returns the engine for direct assertions.
 func testControlServer(t *testing.T) *routing.Engine {
 	t.Helper()
@@ -50,18 +48,14 @@ func testControlServer(t *testing.T) *routing.Engine {
 	}
 	e := routing.NewEngine(home, s, self, nil)
 
-	mux := http.NewServeMux()
-	dirPath, dirHandler := nexusv1connect.NewDirectoryServiceHandler(control.NewDirectoryService(e))
-	mux.Handle(dirPath, dirHandler)
-	routePath, routeHandler := nexusv1connect.NewRoutingServiceHandler(control.NewRoutingService(e))
-	mux.Handle(routePath, routeHandler)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	u, err := url.Parse(srv.URL)
+	ctrlSrv := control.New()
+	ctrlSrv.RegisterDirectory(control.NewDirectoryService(e))
+	ctrlSrv.RegisterRouting(control.NewRoutingService(e))
+	addr, err := ctrlSrv.ListenLoopback(":0")
 	if err != nil {
-		t.Fatalf("parse test server URL: %v", err)
+		t.Fatalf("ListenLoopback: %v", err)
 	}
-	daemonJSON := `{"pid":1,"listen_addr":":4433","control_addr":` + `"` + u.Host + `"` + `}`
+	daemonJSON := `{"pid":1,"listen_addr":":4433","control_addr":"` + addr + `"}`
 	if err := os.WriteFile(filepath.Join(home, "daemon.json"), []byte(daemonJSON), 0o644); err != nil {
 		t.Fatalf("write daemon.json: %v", err)
 	}
@@ -150,10 +144,10 @@ func TestCLINoDaemon(t *testing.T) {
 	t.Setenv("NEXUS_HOME", home)
 	// No daemon.json at all: the commands must fail plainly, not
 	// dial a default address.
-	if err := cmdServices(nil); err == nil || !strings.Contains(err.Error(), "start the daemon first") {
+	if err := cmdServices(nil); err == nil || !strings.Contains(err.Error(), "daemon is not running") {
 		t.Errorf("cmdServices without daemon = %v, want the start-daemon error", err)
 	}
-	if err := cmdRoute([]string{"explain", "example.com"}); err == nil || !strings.Contains(err.Error(), "start the daemon first") {
+	if err := cmdRoute([]string{"explain", "example.com"}); err == nil || !strings.Contains(err.Error(), "daemon is not running") {
 		t.Errorf("cmdRoute without daemon = %v, want the start-daemon error", err)
 	}
 }
@@ -166,7 +160,7 @@ func TestCLINoControlAddr(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "daemon.json"), []byte(`{"pid":1,"listen_addr":":4433"}`), 0o644); err != nil {
 		t.Fatalf("write daemon.json: %v", err)
 	}
-	if err := cmdServices(nil); err == nil || !strings.Contains(err.Error(), "control plane is not up") {
+	if err := cmdServices(nil); err == nil || !strings.Contains(err.Error(), "no control_addr") {
 		t.Errorf("cmdServices without control_addr = %v, want the control-plane error", err)
 	}
 }

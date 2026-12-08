@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -10,7 +11,11 @@ const version = "0.1.0"
 
 // Command is a CLI subcommand. Modules register their commands from their
 // own files (e.g. cmd/nexus/doctor.go) via init functions; main.go itself
-// is frozen after Step 0 so parallel modules never conflict on it.
+// is frozen after Step 0 so parallel modules never conflict on it —
+// except by coordinator decision: the I2 integration added the
+// exit-code mapping below (a command may return an error carrying an
+// ExitCode, e.g. nexus run propagating the remote command's code),
+// because no parallel module owns that behaviour.
 // Every command must accept --help and be usable from --help alone (R21).
 type Command func(args []string) error
 
@@ -44,6 +49,12 @@ func main() {
 	}
 	if err := cmd(os.Args[2:]); err != nil {
 		fmt.Fprintf(os.Stderr, "nexus %s: %v\n", os.Args[1], err)
+		// A command may carry a remote exit code (nexus run): exit
+		// with it instead of collapsing every failure to 1.
+		var ec interface{ ExitCode() int }
+		if errors.As(err, &ec) {
+			os.Exit(ec.ExitCode())
+		}
 		os.Exit(1)
 	}
 }

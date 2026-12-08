@@ -7,7 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
-	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
+	"github.com/medivhc/nexus-go/internal/control"
 )
 
 func init() { Register("route", cmdRoute) }
@@ -58,13 +58,13 @@ func cmdRoute(args []string) error {
 }
 
 func cmdRouteExplain(dst string) error {
-	base, err := controlBaseURL()
+	c, err := control.DialLocal()
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	client := nexusv1connect.NewRoutingServiceClient(controlHTTPClient(), base)
+	client := c.Routing
 	resp, err := client.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: dst}))
 	if err != nil {
 		return fmt.Errorf("explain route: %w", err)

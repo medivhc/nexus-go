@@ -31,10 +31,10 @@ import (
 // manager's JoinHandler on the code — but it must check roster
 // membership of `from` before serving any other kind. Since I2 Phase
 // 2 it also serves service streams (kind 0x03, via
-// Server.serveRelayedService, which checks membership); terminal
-// (0x02) still arrives with M4 and its own endpoint, so the invariant
-// holds by construction; any future kind added here must carry its own
-// membership check.
+// Server.serveRelayedService, which checks membership) and terminal
+// streams (kind 0x02, via Server.handleTerminalStream, whose admission
+// lives in terminal.Manager.ServeStream); any future kind added here
+// must carry its own membership check.
 type controlRelayEndpoint struct {
 	server *Server
 	// Logger, if non-nil, receives one line per refused relayed stream.
@@ -86,6 +86,16 @@ func (e *controlRelayEndpoint) ServeRelay(ctx context.Context, from core.PeerID,
 		// invariant: only join streams may arrive from a
 		// non-member); the service dispatcher re-checks revocation.
 		return e.server.serveRelayedService(ctx, from, s)
+	case 0x02:
+		// Terminal over relay (M4): routed to the same handler as
+		// a direct 0x02 stream, with `from` (the originator) as
+		// the peer. Admission is the handler's job
+		// (terminal.Manager.ServeStream checks membership and
+		// revocation of `from`) — the join-marker exemption does
+		// not apply here: a non-member may only ever reach this
+		// endpoint for a join stream, and this is not one.
+		e.server.handleTerminalStream(ctx, from, s)
+		return nil
 	default:
 		e.logf("relayed stream kind 0x%02x from %x: no endpoint for it, closing", kind, from)
 		return fmt.Errorf("relay: no endpoint for relayed stream kind 0x%02x", kind)

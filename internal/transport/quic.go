@@ -360,20 +360,6 @@ func (t *quicTransport) Dial(ctx context.Context, peer core.PeerID, addrs []neti
 	return t.dial(ctx, peer, addrs, core.PathDirect, core.PeerID{})
 }
 
-// DialRelay dials the target peer through a relay's UDP endpoint: the
-// packets go to the relay's addresses, but the QUIC/TLS session is still
-// end-to-end with the target peer (the relay forwards raw UDP datagrams,
-// it does not terminate QUIC — that is M6's 0x05 relay-stream Peer
-// Transit, a different mechanism). The resulting Path is marked
-// Via=relay with Relay set. NOTE (I1, unverified): whether quic-go
-// accepts handshake responses arriving via a forwarding relay — i.e.
-// source address differs from the dialed address — has not been verified
-// in the sandbox (no UDP) and must be validated on real machines in I1
-// acceptance (xc<->NU via relay) before M6 relies on it.
-func (t *quicTransport) DialRelay(ctx context.Context, peer, relay core.PeerID, addrs []netip.AddrPort) (Conn, error) {
-	return t.dial(ctx, peer, addrs, core.PathRelay, relay)
-}
-
 func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort, via core.PathVia, relay core.PeerID) (Conn, error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("transport: dial requires at least one address")

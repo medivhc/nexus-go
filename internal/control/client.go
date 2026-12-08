@@ -1,9 +1,12 @@
 package control
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"golang.org/x/net/http2"
 )
 
 // Client is the shared Connect client for the local daemon (M3): one
@@ -56,6 +60,11 @@ func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 // plane address the daemon wrote into daemon.json (control_addr) and
 // dials the loopback listener there. It never guesses an address.
 //
+// The client speaks h2c (cleartext HTTP/2): TerminalService.Attach is
+// a bidi stream and a plain HTTP/1.1 client gets 505 from the server
+// for it. Unary calls work over h2c too, so one transport serves all
+// four services (integration fix, 2026-12-09).
+//
 // Errors are explicit, never a nil client or a nil-pointer panic:
 //   - no daemon.json: the daemon is not running.
 //   - daemon.json without control_addr: the daemon predates the
@@ -66,7 +75,13 @@ func DialLocal() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewClient("http://"+addr, nil), nil
+	tr := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	return NewClient("http://"+addr, &http.Client{Transport: tr}), nil
 }
 
 // ReadControlAddr returns the loopback control address from daemon.json

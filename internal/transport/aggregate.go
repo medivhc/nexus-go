@@ -15,7 +15,11 @@
 //   - R60 (metered): metered paths score -25, so they are used last.
 //   - R61 (measurement): scores come from measured RTT/Loss fed via
 //     UpdateStats (M5/M6 probes) plus the handshake-duration seed sample.
-//   - R86 (via relay): a member dialed with DialRelay carries Via=relay.
+//   - R86 (via relay): relay transit is the 0x05 stream relay
+//     (Pool.DialVia). The UDP DialRelay mechanism was removed in I2
+//     (no callers, unverified source-address behaviour), so no
+//     transport Conn carries Via=relay yet; I4 migration work may
+//     restore it.
 //
 // I1 scope: structure + scoring inputs + primary/backup selection. The
 // split plan is pure planning (no I/O); live per-packet scheduling across

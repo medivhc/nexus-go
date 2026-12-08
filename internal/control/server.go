@@ -11,6 +11,8 @@ import (
 
 	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
 	"github.com/medivhc/nexus-go/internal/relay"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 )
 
 // Server is the Connect server skeleton (I2 Phase 2, M3). Its shape is
@@ -56,11 +58,13 @@ func (s *Server) RegisterRouting(h nexusv1connect.RoutingServiceHandler) {
 	s.mux.Handle(pattern, handler)
 }
 
-// Handler returns the mux serving every registered service. The daemon
-// does not normally need it (ListenLoopback serves the mux directly),
-// but tests and future embedders do.
+// Handler returns the mux serving every registered service, wrapped
+// in h2c so bidi streaming RPCs (TerminalService.Attach) work over
+// cleartext HTTP/2 while unary calls keep working over HTTP/1.1. The
+// daemon does not normally need it (ListenLoopback serves the mux
+// directly), but tests and future embedders do.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return h2c.NewHandler(s.mux, &http2.Server{})
 }
 
 // ListenLoopback binds the loopback interface and serves the mux on it
@@ -90,9 +94,11 @@ func (s *Server) ListenLoopback(addr string) (string, error) {
 	// One http.Server per Serve call: the QUIC bridge (ServeStream)
 	// runs its own servers against the same mux, and sharing one
 	// http.Server across concurrent Serve calls is not a contract
-	// to rely on.
+	// to rely on. The handler is h2c: Attach is a bidi stream and
+	// a plain HTTP/1.1 server answers it 505 (integration catch,
+	// 2026-12-09 — M4's CLI already speaks h2c).
 	go func() {
-		_ = (&http.Server{Handler: s.mux}).Serve(ln)
+		_ = (&http.Server{Handler: s.Handler()}).Serve(ln)
 	}()
 	return ln.Addr().String(), nil
 }
@@ -116,7 +122,7 @@ func (s *Server) ListenLoopback(addr string) (string, error) {
 // dispatcher's 30s deadline covered only the peek, not the exchange.
 func (s *Server) ServeStream(stream relay.Stream) {
 	l := newOneShotListener(stream)
-	_ = (&http.Server{Handler: s.mux}).Serve(l)
+	_ = (&http.Server{Handler: s.Handler()}).Serve(l)
 }
 
 // --- one-shot listener: one stream as one "connection" ---

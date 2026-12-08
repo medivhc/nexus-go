@@ -375,8 +375,9 @@ func Join(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, code
 // JoinWithOptions is Join with the optional relay path from opts:
 //
 //   - ViaRelay set: dial the manager through the relay at that address
-//     (0x05 stream relay, DialVia — never DialRelay, whose source-address
-//     behaviour is unverified) and skip the direct attempt.
+//     (0x05 stream relay, DialVia — the UDP DialRelay mechanism was
+//     removed in I2: no callers, unverified source-address behaviour)
+//     and skip the direct attempt.
 //   - Otherwise: try the manager addresses direct; if every direct dial
 //     fails and opts.Pool != nil and opts.ManagerPeer is known, fall back
 //     to Pool.DialViaAny over the roster's relay candidates. The pool

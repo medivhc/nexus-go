@@ -71,7 +71,9 @@
 //     goes to an Endpoint hook. The Server installs a built-in join
 //     endpoint by default (relayed 0x01 streams terminate at JoinHandler,
 //     which is what makes joining via a relay possible); an explicit
-//     Endpoint still wins, and M4/M5 plug theirs in later.
+//     Endpoint still wins, and M4 plugs its terminal handler in through
+//     Server.OnTerminalStream (direct 0x02 streams and relayed 0x02
+//     streams both land there; admission is the handler's job).
 //   - Joining via a relay (JoinWithOptions): direct first, then
 //     Pool.DialViaAny over the local roster's relay candidates, or forced
 //     via --via-relay (dial the relay by address, identity from its

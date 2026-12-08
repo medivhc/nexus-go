@@ -31,10 +31,11 @@ Accepted streams are dispatched by kind byte: 0x01 control goes to the
 control dispatcher (join, roster-sync, roster-notice by op byte; an
 HTTP method start goes to the M3 Connect control plane instead),
 0x02 terminal goes to the M4 terminal dispatcher (persistent sessions,
-roster members only), 0x03 service goes to the M5 service dispatcher
-(published services, roster members only), 0x05 relay goes to the relay
-forwarder (roster members only). Other stream kinds are closed: their
-owners (file 0x04) land in later iterations.
+roster members only, revoked peers refused before any frame is read),
+0x03 service goes to the M5 service dispatcher (published services,
+roster members only), 0x05 relay goes to the relay forwarder (roster
+members only). Other stream kinds are closed: their owners (file
+0x04) land in later iterations.
 
 Unified entry (M5, I2): the daemon also serves the loopback entry —
 SOCKS5 :1080 + HTTP proxy :8080 (mihomo embedded, bound to 127.0.0.1
@@ -162,38 +163,54 @@ func cmdDaemon(args []string) error {
 		Logger:    logger,
 	}
 	pool := relay.NewPool(adapted, store, self)
-	// M3 control plane (I2 Phase 2): the same Connect handler serves
-	// the loopback listener (CLI/Web, via control.DialLocal) and, via
-	// relay.Server.ControlHTTP, QUIC 0x01 control streams from network
-	// peers. NodeService is registered here; TerminalService (M4) and
-	// Directory/RoutingService (M5) register on these same Register
-	// methods at integration — this block is the only daemon.go
-	// surface they touch. ListenLoopback picks a free loopback port;
-	// the actual address goes into daemon.json's control_addr.
-	ctrlSrv := control.New()
-	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
-	controlAddr, err := ctrlSrv.ListenLoopback(":0")
-	if err != nil {
-		return fmt.Errorf("control plane loopback: %w", err)
-	}
-	srv.ControlHTTP = ctrlSrv.ServeStream
-	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr)
-	if err != nil {
-		return fmt.Errorf("write daemon status: %w", err)
-	}
+	// The control plane (Connect services over loopback + QUIC 0x01)
+	// is wired after the engine below: all four services register
+	// on one mux before ListenLoopback starts serving, so no
+	// registration races with a live server.
 
 	// Roster sync (I2 Phase 1): the syncer pulls from the recorded
 	// manager; the watcher pushes notices from the manager. The
 	// server reports manager connections and roster notices back to
 	// the syncer as pull triggers, and newly revoked peers lose their
 	// live connections through TerminatePeers.
+	// M4 (terminal): the session manager. Sessions live in the
+	// daemon (see internal/terminal/doc.go); the CLI only reaches
+	// them through the control plane. Load errors are logged, not
+	// fatal: a corrupt sessions file must not keep the daemon (and
+	// the whole network) down. The Manager refuses to overwrite a
+	// file it failed to load (Save returns an error while
+	// loadFailed), so the operator sees the error, fixes or moves
+	// the file, and restarts; nothing is silently dropped.
+	termMgr := newTerminalManager(dir, store, tr, pool, self, deviceName)
+	if err := termMgr.Load(); err != nil {
+		logger.Printf("terminal: load sessions: %v (starting with no sessions)", err)
+	}
+	srv.OnTerminalStream = func(ctx context.Context, peer core.PeerID, s relay.Stream) {
+		termMgr.ServeStream(ctx, peer, terminalStreamAdapter{s})
+	}
+	// The control plane registers the same manager below
+	// (control.NewTerminalService(termMgr)) — one Manager, one
+	// session set, whether the call arrives over loopback Connect
+	// or over a QUIC 0x02 stream.
+	//
+	// Revocation ends both the connection and the session: the
+	// relay kills live streams (TerminatePeers) and the terminal
+	// manager kills local session processes owned by the peer and
+	// marks its remote refs dead. It cannot kill a process on the
+	// revoked peer itself; that side refuses the next attach.
+	terminateRevoked := func(peers []core.PeerID) {
+		srv.TerminatePeers(peers)
+		for _, p := range peers {
+			termMgr.TerminatePeer(p)
+		}
+	}
 	syncer := &relay.Syncer{
 		Transport: adapted,
 		Store:     store,
 		Pool:      pool,
 		Self:      self,
 		Logger:    logger,
-		OnRevoked: srv.TerminatePeers,
+		OnRevoked: terminateRevoked,
 		OnStatus: func(st relay.SyncStatus) {
 			if err := writeSyncStatus(dir, st); err != nil {
 				logger.Printf("write sync status: %v", err)
@@ -211,7 +228,7 @@ func cmdDaemon(args []string) error {
 		Transport: adapted,
 		Store:     store,
 		Self:      self,
-		Terminate: srv.TerminatePeers,
+		Terminate: terminateRevoked,
 		Logger:    logger,
 	}
 
@@ -233,6 +250,28 @@ func cmdDaemon(args []string) error {
 		logger.Printf("unified entry listening on 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP)")
 	}
 
+	// Control plane (I2 integration): one Connect handler serves the
+	// loopback listener (CLI/Web, via control.DialLocal) and, via
+	// relay.Server.ControlHTTP, QUIC 0x01 control streams from network
+	// peers. All four I2 services register here, on the mux M3 built,
+	// with the managers M4/M5 built — nothing is built twice.
+	// ListenLoopback picks a free loopback port; the actual address
+	// goes into daemon.json's control_addr.
+	ctrlSrv := control.New()
+	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
+	ctrlSrv.RegisterTerminal(control.NewTerminalService(termMgr))
+	ctrlSrv.RegisterDirectory(control.NewDirectoryService(engine))
+	ctrlSrv.RegisterRouting(control.NewRoutingService(engine))
+	controlAddr, err := ctrlSrv.ListenLoopback(":0")
+	if err != nil {
+		return fmt.Errorf("control plane loopback: %w", err)
+	}
+	srv.ControlHTTP = ctrlSrv.ServeStream
+	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr)
+	if err != nil {
+		return fmt.Errorf("write daemon status: %w", err)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sigCh := make(chan os.Signal, 1)
@@ -252,6 +291,7 @@ func cmdDaemon(args []string) error {
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)
 	_ = os.Remove(statusPath)
+	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err
 }

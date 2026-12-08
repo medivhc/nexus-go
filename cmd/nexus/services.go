@@ -9,7 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
-	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
+	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/routing"
 )
@@ -58,13 +58,13 @@ func cmdServices(args []string) error {
 	if len(pos) != 0 {
 		return fmt.Errorf("usage: nexus services")
 	}
-	base, err := controlBaseURL()
+	c, err := control.DialLocal()
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	client := nexusv1connect.NewDirectoryServiceClient(controlHTTPClient(), base)
+	client := c.Directory
 	resp, err := client.ListServices(ctx, connect.NewRequest(&nexusv1.ListServicesRequest{}))
 	if err != nil {
 		return fmt.Errorf("list services: %w", err)
@@ -155,13 +155,13 @@ func cmdPublish(args []string) error {
 	} else {
 		fullName = strings.ToLower(name) + "." + strings.ToLower(selfName) + ".internal"
 	}
-	base, err := controlBaseURL()
+	c, err := control.DialLocal()
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	client := nexusv1connect.NewDirectoryServiceClient(controlHTTPClient(), base)
+	client := c.Directory
 	_, err = client.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
 		Service: &nexusv1.Service{Name: fullName, Device: selfName, Proto: proto, Port: int32(port)},
 	}))

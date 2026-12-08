@@ -31,11 +31,11 @@ type RevocationChecker interface {
 //	                  an HTTP method start (GET/POST) goes to
 //	                  ControlHTTP (M3 Connect over the stream),
 //	                  op bytes go to the op handlers.
+//	0x02 terminal -> OnTerminalStream, when set (M4; see below)
 //	0x03 service -> ServiceHandler when wired (M5, I2); logged and
 //	                  closed when not (I1 behaviour)
 //	0x05 relay   -> Forwarder (forward.go)
-//	other        -> logged and closed (M4 owns 0x02 in I2; 0x04 files
-//	                  land in V1.1)
+//	other        -> logged and closed (0x04 files land in V1.1)
 //
 // The transport must already be listening (Transport.Listen was called by
 // the caller, e.g. cmd/nexus daemon); Serve only runs the Accept loop.
@@ -90,6 +90,17 @@ type Server struct {
 	// dispatcher re-checks on the originator. When unset, service
 	// streams are logged and closed (the I1 behaviour).
 	ServiceHandler func(ctx context.Context, peer core.PeerID, stream Stream)
+	// OnTerminalStream, when set, handles an inbound 0x02 terminal
+	// stream (M4, internal/terminal.Manager.ServeStream). The peer
+	// is the authenticated QUIC peer for a direct stream, or the
+	// originator (`from`) for a relayed one. The hook owns admission:
+	// it must check roster membership and revocation before serving
+	// any frame — the relay only routes, it never admits. When unset
+	// the stream is logged and closed. It runs on the stream
+	// handler's goroutine (or the relay endpoint's, for relayed
+	// streams) and may run long: an attach lives as long as the
+	// client stays attached.
+	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
 
 	join    *JoinHandler
 	sync    *RosterSyncHandler
@@ -297,6 +308,13 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 			return
 		}
 		s.ServiceHandler(ctx, peer, stream)
+	case transport.StreamTerminal:
+		peer, err := conn.PeerID()
+		if err != nil {
+			s.logf("terminal stream: unauthenticated peer: %v", err)
+			return
+		}
+		s.handleTerminalStream(ctx, peer, stream)
 	case transport.StreamRelay:
 		if err := s.forward.Handle(ctx, conn, stream); err != nil {
 			s.logf("relay stream: %v", err)
@@ -339,6 +357,22 @@ func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream S
 		return nil
 	}
 	return s.handleControlOp(ctx, peer, ps)
+}
+
+// handleTerminalStream routes one 0x02 terminal stream to the M4
+// handler (OnTerminalStream). It is also the relayed path's entry
+// point: the control relay endpoint calls it with the originator
+// (`from`) as the peer. Admission lives in the handler
+// (terminal.Manager.ServeStream checks roster membership and
+// revocation); this function only routes, and refuses when no handler
+// is wired — an unwired daemon must not silently swallow terminal
+// streams.
+func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, stream Stream) {
+	if s.OnTerminalStream == nil {
+		s.logf("terminal stream from %x: no terminal handler, closing", peer)
+		return
+	}
+	s.OnTerminalStream(ctx, peer, stream)
 }
 
 // handleControlOp routes one 0x01 control stream by its op byte (see

@@ -1,0 +1,202 @@
+// Package control holds the Connect service implementations (DESIGN
+// M3). This file is M4-owned: the TerminalService handler. It only
+// depends on the terminal Manager and the generated Connect code —
+// never on transport, relay, or identity internals. The server
+// skeleton (mux, loopback listener, QUIC bridge) and the Register
+// wiring belong to M3; this handler is registered by M3's
+// control.Server.RegisterTerminal.
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
+	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/terminal"
+)
+
+// TerminalService implements nexusv1connect.TerminalServiceHandler over
+// a terminal.Manager. Sessions live in the daemon (in the Manager), so
+// a CLI that only holds a Connect client can open, attach to, and exec
+// on any device the daemon can reach.
+//
+// Error mapping: unknown session/device -> NotFound, bad input ->
+// InvalidArgument, unreachable device -> Unavailable, exec timeout ->
+// DeadlineExceeded (the result JSON still carries timeout:true when
+// the command itself timed out — that is a result, not an error).
+type TerminalService struct {
+	m *terminal.Manager
+}
+
+// NewTerminalService builds the handler M3 registers. The signature is
+// frozen by the I2 task brief: NewTerminalService(m *terminal.Manager)
+// nexusv1connect.TerminalServiceHandler.
+func NewTerminalService(m *terminal.Manager) nexusv1connect.TerminalServiceHandler {
+	return &TerminalService{m: m}
+}
+
+func (s *TerminalService) OpenSession(ctx context.Context, req *connect.Request[nexusv1.OpenSessionRequest]) (*connect.Response[nexusv1.OpenSessionResponse], error) {
+	id, err := s.m.Open(ctx, core.NodeID(req.Msg.Device), req.Msg.Command)
+	if err != nil {
+		return nil, mapTerminalError(err)
+	}
+	return connect.NewResponse(&nexusv1.OpenSessionResponse{SessionId: id}), nil
+}
+
+// Attach streams a session both ways. The first request must carry the
+// session ID; later requests carry stdin bytes and/or a resize. Output
+// is the session's scrollback replay first (from the start), then live
+// output — so a client that attaches late still sees the screen
+// (R06). The stream ends when the client disconnects or the session's
+// process exits; the session keeps running on a detach (detach, not
+// kill). A client half-closing its request stream (stdin EOF) only
+// stops input: output keeps flowing until the session ends.
+func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream[nexusv1.AttachRequest, nexusv1.AttachResponse]) error {
+	// The first message names the session. A client that sends stdin
+	// before naming a session gets InvalidArgument instead of a
+	// stream attached to nothing.
+	first, err := stream.Receive()
+	if err != nil {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach needs a first message with session_id: %w", err))
+	}
+	if first.SessionId == "" {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach needs a session_id"))
+	}
+	sub, err := s.m.Attach(ctx, first.SessionId, 0)
+	if err != nil {
+		return mapTerminalError(err)
+	}
+	defer sub.Close()
+
+	// Input pump: stdin/resize frames from the client to the session.
+	// It ends when the client closes the stream; the handler does
+	// NOT return then — stdin EOF only stops input (like ssh: the
+	// remote side keeps running and its output still arrives). The
+	// handler returns when the session ends (sub.C closes) or the
+	// stream itself ends (ctx done). Returning on input EOF would
+	// lose a fast command's output: a client with piped stdin
+	// half-closes at once, before the command has printed.
+	go func() {
+		for {
+			msg, err := stream.Receive()
+			if err != nil {
+				return
+			}
+			if len(msg.Stdin) > 0 {
+				_ = sub.SendInput(msg.Stdin)
+			}
+			if msg.Cols > 0 && msg.Rows > 0 {
+				_ = sub.Resize(int(msg.Cols), int(msg.Rows))
+			}
+		}
+	}()
+
+	// Output pump: replay first, then live, in order. A send error
+	// means the client went away; the handler returns and detaches.
+	send := func(streamName string, data []byte) error {
+		return stream.Send(&nexusv1.AttachResponse{Data: data, Stream: streamName})
+	}
+	for _, c := range sub.Replay {
+		if err := send(c.Stream, c.Data); err != nil {
+			return err
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case c, ok := <-sub.C:
+			if !ok {
+				return nil
+			}
+			if err := send(c.Stream, c.Data); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// Exec runs one command and returns the structured result (R09/R19):
+// stdout, stderr, and the exit code as three lanes, plus a JSON
+// document describing the run (argv, exit code, timeout, truncation).
+// A remote command whose connection dies mid-exec reports Unavailable
+// with "outcome unknown" — the error never pretends to know whether
+// the command ran.
+func (s *TerminalService) Exec(ctx context.Context, req *connect.Request[nexusv1.ExecRequest]) (*connect.Response[nexusv1.ExecResponse], error) {
+	timeoutMs := req.Msg.TimeoutMs
+	timeout := terminal.DefaultExecTimeout
+	if timeoutMs > 0 {
+		timeout = time.Duration(timeoutMs) * time.Millisecond
+	}
+	res, err := s.m.Exec(ctx, terminal.ExecRequest{
+		Device:  core.NodeID(req.Msg.Device),
+		Argv:    req.Msg.Argv,
+		Env:     req.Msg.Env,
+		Timeout: timeout,
+	})
+	if err != nil {
+		return nil, mapTerminalError(err)
+	}
+	doc, _ := json.Marshal(execJSON{
+		Argv:      req.Msg.Argv,
+		ExitCode:  res.ExitCode,
+		Timeout:   res.Timeout,
+		Truncated: res.Truncated,
+	})
+	return connect.NewResponse(&nexusv1.ExecResponse{
+		Stdout:   res.Stdout,
+		Stderr:   res.Stderr,
+		ExitCode: int32(res.ExitCode),
+		Json:     string(doc),
+	}), nil
+}
+
+// execJSON is the structured document in ExecResponse.json (R19). The
+// field names are the stable contract a script parses; the proto
+// carries it as an opaque string so the shape can grow without a
+// proto change.
+type execJSON struct {
+	Argv      []string `json:"argv"`
+	ExitCode  int      `json:"exit_code"`
+	Timeout   bool     `json:"timeout"`
+	Truncated bool     `json:"truncated"`
+}
+
+func (s *TerminalService) Resize(ctx context.Context, req *connect.Request[nexusv1.ResizeRequest]) (*connect.Response[nexusv1.ResizeResponse], error) {
+	if err := s.m.Resize(ctx, req.Msg.SessionId, int(req.Msg.Cols), int(req.Msg.Rows)); err != nil {
+		return nil, mapTerminalError(err)
+	}
+	return connect.NewResponse(&nexusv1.ResizeResponse{}), nil
+}
+
+// mapTerminalError turns Manager errors into Connect codes. The
+// Manager's messages already name the device/session and the reason,
+// so they are passed through — they contain no secrets (session
+// output never appears in an error).
+func mapTerminalError(err error) error {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "unknown session"):
+		return connect.NewError(connect.CodeNotFound, err)
+	case strings.Contains(msg, "unknown device"):
+		return connect.NewError(connect.CodeNotFound, err)
+	case strings.Contains(msg, "no dial path"),
+		strings.Contains(msg, "dial peer"),
+		strings.Contains(msg, "cannot reach"),
+		strings.Contains(msg, "outcome unknown"),
+		strings.Contains(msg, "not currently connected"):
+		return connect.NewError(connect.CodeUnavailable, err)
+	case strings.Contains(msg, "needs a command"),
+		strings.Contains(msg, "needs positive"),
+		strings.Contains(msg, "too many sessions"):
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	default:
+		return connect.NewError(connect.CodeInternal, err)
+	}
+}
