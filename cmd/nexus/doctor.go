@@ -169,6 +169,9 @@ func (missingStore) Self() (core.PeerID, ed25519.PrivateKey) { return core.PeerI
 func (missingStore) Root() (identity.RootKey, error) {
 	return identity.RootKey{}, identity.ErrNoRoot
 }
+func (missingStore) RootPublic() (ed25519.PublicKey, error) {
+	return nil, identity.ErrNoRoot
+}
 func (missingStore) Roster() ([]core.Device, error) {
 	return nil, errors.New("no state directory")
 }
