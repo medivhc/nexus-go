@@ -19,6 +19,18 @@ import (
 // hub.Parse holds process-global state, so two Entries must never
 // run concurrently. Do not add t.Parallel to any test in this file.
 
+// skipUnderRace skips mihomo-starting Entry tests when the test binary
+// was built with -race. See race_test.go: mihomo v1.19.34 has an
+// upstream data race in adapter/inbound globals that the detector
+// flags intermittently with no nexus-go code on any stack. The tests
+// still run in plain `go test ./...`.
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if raceDetectorEnabled {
+		t.Skip("skipped under -race: upstream mihomo v1.19.34 data race in adapter/inbound globals (I4 debt: mihomo upgrade)")
+	}
+}
+
 const (
 	testMixedPort     = 18280
 	testHTTPPort      = 18281
@@ -320,6 +332,7 @@ func TestRenderEntryYAML(t *testing.T) {
 }
 
 func TestEntryServesInternalOverSOCKS5AndHTTP(t *testing.T) {
+	skipUnderRace(t)
 	// mihomo writes a cache file under $HOME/.config/mihomo: keep
 	// it in a temp HOME so tests never touch the real one.
 	t.Setenv("HOME", t.TempDir())
@@ -384,6 +397,7 @@ func TestEntryServesInternalOverSOCKS5AndHTTP(t *testing.T) {
 }
 
 func TestEntryInternalSOCKSRefusesPublic(t *testing.T) {
+	skipUnderRace(t)
 	t.Setenv("HOME", t.TempDir())
 	s, self, _ := testStore(t, "svc-box")
 	e := NewEngine(s.Dir(), s, self, nil)
@@ -414,6 +428,7 @@ func TestEntryInternalSOCKSRefusesPublic(t *testing.T) {
 // holds one of the entry ports, Start must fail naming that port —
 // never report success while the daemon claims to listen on it.
 func TestEntryStartRefusesOccupiedPort(t *testing.T) {
+	skipUnderRace(t)
 	t.Setenv("HOME", t.TempDir())
 	squatter, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", testMixedPort3))
 	if err != nil {
@@ -443,6 +458,7 @@ func TestEntryStartRefusesOccupiedPort(t *testing.T) {
 // for the internal hand-off port — its bind is done by the daemon
 // itself, so the error must surface directly from Start.
 func TestEntryStartRefusesOccupiedInternalSOCKS(t *testing.T) {
+	skipUnderRace(t)
 	t.Setenv("HOME", t.TempDir())
 	squatter, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS4))
 	if err != nil {
