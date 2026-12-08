@@ -22,16 +22,19 @@ import (
 
 // fakeStore is an IdentityReader with scripted results.
 type fakeStore struct {
-	selfID    core.PeerID
-	selfPriv  ed25519.PrivateKey
-	root      identity.RootKey
-	rootErr   error
-	roster    []core.Device
-	rosterErr error
+	selfID     core.PeerID
+	selfPriv   ed25519.PrivateKey
+	root       identity.RootKey
+	rootErr    error
+	rootPub    ed25519.PublicKey
+	rootPubErr error
+	roster     []core.Device
+	rosterErr  error
 }
 
 func (f *fakeStore) Self() (core.PeerID, ed25519.PrivateKey) { return f.selfID, f.selfPriv }
 func (f *fakeStore) Root() (identity.RootKey, error)         { return f.root, f.rootErr }
+func (f *fakeStore) RootPublic() (ed25519.PublicKey, error)  { return f.rootPub, f.rootPubErr }
 func (f *fakeStore) Roster() ([]core.Device, error)          { return f.roster, f.rosterErr }
 
 func testIdentity(t *testing.T) (core.PeerID, ed25519.PrivateKey) {
@@ -266,6 +269,19 @@ func TestRootKey(t *testing.T) {
 		c := findCheck(t, report.Checks, "root-key")
 		if c.Status != StatusPass || !strings.Contains(c.Detail, "managing device") {
 			t.Fatalf("root-key = %+v, want pass managing", c)
+		}
+	})
+
+	// Regression (live test 2026-12-09): a joined member's Root()
+	// fails with ErrNotManagingDevice even though the public key is
+	// saved; the check must fall back to RootPublic instead of
+	// reporting the key missing.
+	t.Run("not-managing error falls back to root public key", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, rootErr: identity.ErrNotManagingDevice, rootPub: rootPub}, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "root-key")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "not a managing device") {
+			t.Fatalf("root-key = %+v, want pass non-managing via RootPublic", c)
 		}
 	})
 

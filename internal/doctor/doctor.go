@@ -112,6 +112,10 @@ func summarize(checks []Check) (summary string, passed, warned, failed int) {
 type IdentityReader interface {
 	Self() (core.PeerID, ed25519.PrivateKey)
 	Root() (identity.RootKey, error)
+	// RootPublic returns the root public key, which every member
+	// device holds. Root() fails with ErrNotManagingDevice on a
+	// non-managing device; RootPublic is the fallback for that case.
+	RootPublic() (ed25519.PublicKey, error)
 	Roster() ([]core.Device, error)
 }
 
@@ -312,25 +316,40 @@ func (r *Runner) checkRoster() ([]core.Device, Check) {
 
 // checkRootKey verifies the root public key exists and reports whether
 // this device holds the root private key (i.e. is a managing device).
+// A non-managing member holds only the public half: Root() fails with
+// ErrNotManagingDevice there, so the check falls back to RootPublic()
+// instead of reporting the key missing. (Live-test catch, 2026-12-09:
+// the first version failed every joined device with "root public key
+// missing" even though the join had saved the public key correctly.)
 func (r *Runner) checkRootKey() Check {
 	const name = "root-key"
 	root, err := r.store.Root()
-	if err != nil {
-		return Check{Name: name, Status: StatusFail,
-			Detail: fmt.Sprintf("root public key missing: %v", err),
-			Hint:   "run `nexus join <code>` to fetch the network root key"}
-	}
-	if len(root.Public) == 0 {
-		return Check{Name: name, Status: StatusFail,
-			Detail: "root public key is empty",
-			Hint:   "run `nexus join <code>` to fetch the network root key"}
-	}
-	if len(root.Private) > 0 {
+	if err == nil {
+		if len(root.Public) == 0 {
+			return Check{Name: name, Status: StatusFail,
+				Detail: "root public key is empty",
+				Hint:   "run `nexus join <code>` to fetch the network root key"}
+		}
+		if len(root.Private) > 0 {
+			return Check{Name: name, Status: StatusPass,
+				Detail: "root key present; this device holds the root private key (managing device)"}
+		}
 		return Check{Name: name, Status: StatusPass,
-			Detail: "root key present; this device holds the root private key (managing device)"}
+			Detail: "root public key present; this device does not hold the root private key (not a managing device)"}
 	}
-	return Check{Name: name, Status: StatusPass,
-		Detail: "root public key present; this device does not hold the root private key (not a managing device)"}
+	if errors.Is(err, identity.ErrNotManagingDevice) {
+		pub, perr := r.store.RootPublic()
+		if perr != nil || len(pub) == 0 {
+			return Check{Name: name, Status: StatusFail,
+				Detail: fmt.Sprintf("root public key missing: %v", perr),
+				Hint:   "run `nexus join <code>` to fetch the network root key"}
+		}
+		return Check{Name: name, Status: StatusPass,
+			Detail: "root public key present; this device does not hold the root private key (not a managing device)"}
+	}
+	return Check{Name: name, Status: StatusFail,
+		Detail: fmt.Sprintf("root public key missing: %v", err),
+		Hint:   "run `nexus join <code>` to fetch the network root key"}
 }
 
 // daemonStatus is the ~/.nexus/daemon.json file M6's daemon writes while
