@@ -27,9 +27,11 @@ Start the daemon: listen for QUIC connections and serve the network.
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
 control dispatcher (join, roster-sync, roster-notice by op byte),
-0x05 relay goes to the relay forwarder (roster members only). Other
-stream kinds are closed: their owners (terminal 0x02, service 0x03)
-land in later iterations.
+0x02 terminal goes to the session manager (M4: open/attach/exec/
+resize over the 0x02 stream, roster members only, revoked peers
+refused before any frame is read), 0x05 relay goes to the relay
+forwarder (roster members only). Other stream kinds are closed: their
+owner (service 0x03) lands in a later iteration.
 
 Roster sync (I2 Phase 1): a member daemon pulls the roster from the
 manager on start, every 5 minutes, and whenever the manager notifies
@@ -157,13 +159,43 @@ func cmdDaemon(args []string) error {
 	// the syncer as pull triggers, and newly revoked peers lose their
 	// live connections through TerminatePeers.
 	pool := relay.NewPool(adapted, store, self)
+	// M4 (terminal): the session manager. Sessions live in the
+	// daemon (see internal/terminal/doc.go); the CLI only reaches
+	// them through the control plane. Load errors are logged, not
+	// fatal: a corrupt sessions file must not keep the daemon (and
+	// the whole network) down. The Manager refuses to overwrite a
+	// file it failed to load (Save returns an error while
+	// loadFailed), so the operator sees the error, fixes or moves
+	// the file, and restarts; nothing is silently dropped.
+	termMgr := newTerminalManager(dir, store, tr, pool, self, deviceName)
+	if err := termMgr.Load(); err != nil {
+		logger.Printf("terminal: load sessions: %v (starting with no sessions)", err)
+	}
+	srv.OnTerminalStream = func(ctx context.Context, peer core.PeerID, s relay.Stream) {
+		termMgr.ServeStream(ctx, peer, terminalStreamAdapter{s})
+	}
+	// M3 integration: the control server registers the handler with
+	// control.NewTerminalService(termMgr); this file does not build
+	// the Connect server itself.
+	//
+	// Revocation ends both the connection and the session: the
+	// relay kills live streams (TerminatePeers) and the terminal
+	// manager kills local session processes owned by the peer and
+	// marks its remote refs dead. It cannot kill a process on the
+	// revoked peer itself; that side refuses the next attach.
+	terminateRevoked := func(peers []core.PeerID) {
+		srv.TerminatePeers(peers)
+		for _, p := range peers {
+			termMgr.TerminatePeer(p)
+		}
+	}
 	syncer := &relay.Syncer{
 		Transport: adapted,
 		Store:     store,
 		Pool:      pool,
 		Self:      self,
 		Logger:    logger,
-		OnRevoked: srv.TerminatePeers,
+		OnRevoked: terminateRevoked,
 		OnStatus: func(st relay.SyncStatus) {
 			if err := writeSyncStatus(dir, st); err != nil {
 				logger.Printf("write sync status: %v", err)
@@ -181,7 +213,7 @@ func cmdDaemon(args []string) error {
 		Transport: adapted,
 		Store:     store,
 		Self:      self,
-		Terminate: srv.TerminatePeers,
+		Terminate: terminateRevoked,
 		Logger:    logger,
 	}
 
@@ -204,6 +236,7 @@ func cmdDaemon(args []string) error {
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)
 	_ = os.Remove(statusPath)
+	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err
 }

@@ -675,9 +675,12 @@ func TestRelayRefusesNonMemberWithoutMarker(t *testing.T) {
 }
 
 // TestControlEndpointRefusesNonJoinKind: the relayed control endpoint
-// serves join only — a marked stream that turns out to be another kind
-// is refused at the target, so the marker can never smuggle a
-// terminal/service stream past membership.
+// serves join (0x01) and terminal (0x02) only — a marked stream that
+// turns out to be another kind is refused at the target, so the marker
+// can never smuggle a service stream past membership. (0x02 is the
+// M4 exception: it routes to the terminal handler, and the
+// membership check for it lives in terminal.Manager.ServeStream —
+// see TestServeStreamAdmission — not in this endpoint.)
 func TestControlEndpointRefusesNonJoinKind(t *testing.T) {
 	srv := &Server{}
 	ep := &controlRelayEndpoint{server: srv}
@@ -688,18 +691,66 @@ func TestControlEndpointRefusesNonJoinKind(t *testing.T) {
 	go func() {
 		done <- ep.ServeRelay(context.Background(), core.PeerID{}, server, server)
 	}()
-	if _, err := client.Write([]byte{0x02}); err != nil {
+	// 0x03 (service) has no endpoint yet: refused here.
+	if _, err := client.Write([]byte{0x03}); err != nil {
 		t.Fatalf("write kind: %v", err)
 	}
 	select {
 	case err := <-done:
 		if err == nil {
 			t.Fatal("expected ServeRelay to refuse a non-join kind")
-		} else if !strings.Contains(err.Error(), "no endpoint for relayed stream kind 0x02") {
+		} else if !strings.Contains(err.Error(), "no endpoint for relayed stream kind 0x03") {
 			t.Fatalf("error = %v, want a no-endpoint refusal", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("ServeRelay hung on a non-join kind")
+		t.Fatal("ServeRelay did not return for a refused kind")
+	}
+}
+
+// TestControlEndpointRoutesTerminalKind (M4): a relayed 0x02 stream
+// reaches the terminal handler with the originator as the peer —
+// the endpoint routes it, admission is the handler's job.
+func TestControlEndpointRoutesTerminalKind(t *testing.T) {
+	from := core.PeerID{}
+	for i := range from {
+		from[i] = 0x42
+	}
+	got := make(chan core.PeerID, 1)
+	srv := &Server{
+		OnTerminalStream: func(ctx context.Context, peer core.PeerID, s Stream) {
+			got <- peer
+			_ = s.Close()
+		},
+	}
+	ep := &controlRelayEndpoint{server: srv}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- ep.ServeRelay(context.Background(), from, server, server)
+	}()
+	if _, err := client.Write([]byte{0x02}); err != nil {
+		t.Fatalf("write kind: %v", err)
+	}
+	// The handler runs first (it sends to got before returning);
+	// the endpoint returns nil only after the handler returns, so
+	// wait for got first, then for the clean return.
+	select {
+	case peer := <-got:
+		if peer != from {
+			t.Fatalf("handler got peer %x, want originator %x", peer, from)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("relayed 0x02 stream never reached the terminal handler")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeRelay after a routed 0x02 stream: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeRelay did not return after the handler closed the stream")
 	}
 }
 
