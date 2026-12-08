@@ -14,6 +14,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
+	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
 
@@ -27,9 +28,18 @@ Start the daemon: listen for QUIC connections and serve the network.
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
 control dispatcher (join, roster-sync, roster-notice by op byte),
-0x05 relay goes to the relay forwarder (roster members only). Other
-stream kinds are closed: their owners (terminal 0x02, service 0x03)
-land in later iterations.
+0x03 service goes to the M5 service dispatcher (published services,
+roster members only), 0x05 relay goes to the relay forwarder (roster
+members only). Other stream kinds are closed: their owners (terminal
+0x02) land in later iterations.
+
+Unified entry (M5, I2): the daemon also serves the loopback entry —
+SOCKS5 :1080 + HTTP proxy :8080 (mihomo embedded, bound to 127.0.0.1
+only). .internal names resolve inside the network and never reach
+public DNS. If the entry fails to start (e.g. the ports are taken),
+the daemon keeps serving QUIC + roster sync and logs the failure
+loudly instead of dying: service access over QUIC still works, only
+the local entry is down.
 
 Roster sync (I2 Phase 1): a member daemon pulls the roster from the
 manager on start, every 5 minutes, and whenever the manager notifies
@@ -183,6 +193,24 @@ func cmdDaemon(args []string) error {
 		Self:      self,
 		Terminate: srv.TerminatePeers,
 		Logger:    logger,
+	}
+
+	// M5 (I2): routing engine + service dispatcher + unified entry.
+	// The engine owns the published-service registry and name
+	// resolution; the dispatcher serves inbound 0x03 service streams
+	// (direct and relayed); the entry serves SOCKS5 :1080 + HTTP
+	// :8080 on loopback only. The entry is best-effort: if its ports
+	// are taken it logs loudly and the daemon keeps serving QUIC.
+	engine := routing.NewEngine(dir, store, self, routing.NewRelayDialer(adapted, pool))
+	engine.Logger = logger
+	dispatcher := &routing.ServiceDispatcher{Engine: engine, Logger: logger}
+	srv.ServiceHandler = dispatcher.Handle
+	entry := routing.NewEntry(engine, routing.DefaultEntryConfig())
+	if err := entry.Start(); err != nil {
+		logger.Printf("unified entry (SOCKS5 :1080 / HTTP :8080) failed to start: %v (QUIC service access still works)", err)
+	} else {
+		defer entry.Stop()
+		logger.Printf("unified entry listening on 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP)")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
