@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// Wire payloads for QUIC streams (DESIGN §4). Every stream starts with one
+// kind byte (0x01 control, 0x02 terminal, 0x03 service, 0x04 file,
+// 0x05 relay), followed by uvarint-length-prefixed protobuf frames.
+// Control and join payloads reuse the NodeService messages from node.proto;
+// this file only holds messages with no Connect equivalent.
+message Handshake {
+  map<string, string> caps = 1; // G02 capability set
+  string version = 2; // software version, e.g. "0.1.0"
+  string device_name = 3;
+}
+
+// RelayFrame carries one forwarded chunk inside a 0x05 relay stream.
+// The relay reads target_peer_id, opens a stream to that peer, and
+// forwards payload bytes both ways.
+message RelayFrame {
+  bytes target_peer_id = 1;
+  bytes payload = 2;
+}
