@@ -1,0 +1,103 @@
+import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createApi } from "./api/index.js";
+import { ApiContext } from "./api/context.js";
+import { Sidebar } from "./components/Sidebar.js";
+import { Overview } from "./pages/Overview.js";
+import { Devices } from "./pages/Devices.js";
+import { Services } from "./pages/Services.js";
+import { Paths } from "./pages/Paths.js";
+import { Chip } from "./components/ui.js";
+
+const TITLES: Record<string, string> = {
+  "#/": "总览",
+  "#/devices": "设备",
+  "#/services": "服务",
+  "#/paths": "路径",
+};
+
+function routeFromHash(): string {
+  const h = window.location.hash || "#/";
+  return TITLES[h] ? h : "#/";
+}
+
+/** Page-level error boundary: a crashing page shows its own fallback and
+ *  never takes the nav down. key={route} remounts it per page. */
+class PageGuard extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="rounded-2xl border border-red-400/30 bg-red-400/5 px-5 py-6 text-sm text-red-200">
+          本页渲染失败：{this.state.error.message}。请刷新页面，或检查控制台报错。
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export function App() {
+  const handle = useMemo(() => createApi(), []);
+  const [route, setRoute] = useState(routeFromHash);
+  useEffect(() => {
+    const onHash = () => setRoute(routeFromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  return (
+    <ApiContext.Provider value={handle}>
+      <div className="flex min-h-screen bg-[#05080e] text-slate-200">
+        <Sidebar route={route} />
+        <main className="min-w-0 flex-1 px-6 py-5">
+          <header className="mb-5 flex items-center justify-between">
+            <h1 className="text-[22px] font-bold text-slate-50">
+              Nexus Go <span className="mx-1 text-slate-600">|</span>
+              <span className="text-sky-300">{TITLES[route]}</span>
+              {route === "#/paths" && (
+                <span className="ml-3 align-middle">
+                  <Chip tone="blue">QUIC 传输</Chip>
+                </span>
+              )}
+            </h1>
+            <div className="flex items-center gap-3">
+              {handle.mode === "mock" ? (
+                <Chip tone="amber">Mock 数据 · {handle.detail}</Chip>
+              ) : (
+                <Chip tone="green">实时 API · {handle.detail}</Chip>
+              )}
+              <span className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1 text-sm text-emerald-300">
+                <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                在线
+              </span>
+              <span
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-slate-400"
+                title="通知（未接线）"
+              >
+                🔔
+              </span>
+              <span
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-slate-400"
+                title="设置（未接线）"
+              >
+                ⚙
+              </span>
+            </div>
+          </header>
+          <PageGuard key={route}>
+            {route === "#/" && <Overview />}
+            {route === "#/devices" && <Devices />}
+            {route === "#/services" && <Services />}
+            {route === "#/paths" && <Paths />}
+          </PageGuard>
+          <footer className="mt-8 text-center text-xs text-slate-600">
+            Nexus Go v0.1.0 · 管理控制台（M10）· 数据只走 M3 Connect API
+          </footer>
+        </main>
+      </div>
+    </ApiContext.Provider>
+  );
+}

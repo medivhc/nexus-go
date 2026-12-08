@@ -1,0 +1,58 @@
+// Api: the single interface every page talks to. Two implementations exist
+// (mock.ts, connect.ts) and pages never know which one is wired in —
+// switching mock <-> real only changes the base URL / transport (see
+// index.ts), never the pages.
+//
+// All methods map 1:1 onto frozen proto RPCs (proto/nexus/v1/*.proto).
+// Where the proto has no RPC for a design-screen element, the gap is
+// documented in web/README.md ("proto 缺口") instead of inventing a call.
+import type {
+  Device,
+  Path,
+  Service,
+} from "../gen/nexus/v1/common_pb.js";
+import type { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
+import type { Rule } from "../gen/nexus/v1/routing_pb.js";
+
+export interface RouteExplanation {
+  destination: string;
+  reason: string;
+  /** "direct" | "relay" | "transit" | "blocked" (proto ExplainRouteResponse.via). */
+  via: string;
+  /** Measured RTT in ms. 0 means "not measured" — callers must render
+   *  "未测得", never "0 ms" (I2: ExplainRoute RTT is unmeasured). */
+  rttMs: bigint;
+}
+
+export interface DoctorReport {
+  checks: CheckEvent[];
+  checkedAtUnix: bigint;
+  summary: string;
+}
+
+export interface Api {
+  listDevices(): Promise<{ devices: Device[]; rosterVersion: bigint }>;
+  join(code: string, deviceName: string): Promise<{ devices: Device[] }>;
+  revoke(peerId: Uint8Array<ArrayBuffer>): Promise<bigint>;
+  listServices(): Promise<Service[]>;
+  publishService(service: Service): Promise<void>;
+  revokeService(name: string): Promise<void>;
+  resolve(name: string): Promise<{ service: Service | undefined; paths: Path[] }>;
+  explainRoute(dst: string): Promise<RouteExplanation>;
+  listRules(): Promise<Rule[]>;
+  /** Streams check events as they complete; resolves when the stream ends. */
+  runChecks(
+    includeRemote: boolean,
+    onEvent: (event: CheckEvent) => void,
+  ): Promise<void>;
+  getReport(): Promise<DoctorReport>;
+}
+
+export type ApiMode = "mock" | "live";
+
+export interface ApiHandle {
+  api: Api;
+  mode: ApiMode;
+  /** Live base URL, or the mock scenario name in mock mode. */
+  detail: string;
+}
