@@ -100,7 +100,12 @@ func cmdDaemon(args []string) error {
 		return err
 	}
 	self, _ := store.Self()
-	if _, err := store.Root(); err != nil {
+	// The daemon needs the root public key (roster verification), not
+	// the private half: Root() fails with ErrNotManagingDevice on a
+	// joined member device, so check RootPublic() here. (Live-test
+	// catch, 2026-12-09: the first version refused to start on any
+	// non-managing device.)
+	if _, err := store.RootPublic(); err != nil {
 		return fmt.Errorf("state holds no root key; run `nexus init <name>` or `nexus join <code>` first")
 	}
 	deviceName := deviceNameFromRoster(store, self)
