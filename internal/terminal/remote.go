@@ -105,7 +105,27 @@ type remoteAttachPump struct {
 	conn    Conn
 	nextSeq int64
 	stopped bool
+	// pending is input that arrived while no stream was up (the
+	// first dial, or a re-dial after a cut). It is flushed in order
+	// by attachOnce once the stream is established, so input sent
+	// in the dial window is not silently dropped (I2 integration
+	// catch, 2026-12-09: a piped-stdin client sends its input
+	// within milliseconds of the handshake — before the pump's
+	// first dial completes — and the old sendInput refused it with
+	// "not currently connected", which the Connect handler
+	// swallowed; interactive typing after the dial worked, so
+	// manual testing never saw it). Bounded: a client that floods
+	// a dead session gets an error instead of unbounded growth.
+	pending      [][]byte
+	pendingBytes int
+	// writeMu serialises frame writes on the current stream:
+	// sendInput's fast path, flushPending and sendResize must not
+	// interleave bytes.
+	writeMu sync.Mutex
 }
+
+// maxPendingInputBytes caps input queued while the pump has no stream.
+const maxPendingInputBytes = 64 * 1024
 
 func (p *remoteAttachPump) closeCurrent() {
 	p.mu.Lock()
@@ -121,19 +141,68 @@ func (p *remoteAttachPump) closeCurrent() {
 }
 
 func (p *remoteAttachPump) sendInput(data []byte) error {
+	// writeMu is outermost here and in flushPending/sendResize, so
+	// a fast-path write can never overtake frames a flush is
+	// sending, and queued input keeps its order.
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
 	p.mu.Lock()
 	s := p.stream
-	p.mu.Unlock()
-	if s == nil {
-		return fmt.Errorf("terminal: session %q is not currently connected (re-dial in progress); input was not sent", p.sess.rec.ID)
+	if s == nil || len(p.pending) > 0 {
+		// No stream yet (or earlier input still queued): hold it
+		// for the next attachOnce flush, in order. The queue is
+		// bounded; over it, the input is refused loudly instead
+		// of growing without bound on a dead session.
+		if p.pendingBytes+len(data) > maxPendingInputBytes {
+			p.mu.Unlock()
+			return fmt.Errorf("terminal: session %q input queue full (%d bytes pending); input was not sent", p.sess.rec.ID, p.pendingBytes)
+		}
+		p.pending = append(p.pending, append([]byte(nil), data...))
+		p.pendingBytes += len(data)
+		p.mu.Unlock()
+		return nil
 	}
+	p.mu.Unlock()
 	setFrameDeadline(s, FrameTimeout)
 	err := writeFrame(s, &wireFrame{Type: "input", Data: data})
 	clearFrameDeadline(s)
 	return err
 }
 
+// flushPending sends input queued while the stream was down, in
+// order, before forward() starts reading. It holds writeMu for the
+// whole flush so a concurrent sendInput cannot jump the queue. On a
+// write error the unsent tail goes back on the queue for the next
+// re-dial.
+func (p *remoteAttachPump) flushPending(s Stream) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.mu.Lock()
+	pending := p.pending
+	p.pending = nil
+	p.pendingBytes = 0
+	p.mu.Unlock()
+	for i, data := range pending {
+		setFrameDeadline(s, FrameTimeout)
+		err := writeFrame(s, &wireFrame{Type: "input", Data: data})
+		clearFrameDeadline(s)
+		if err != nil {
+			p.mu.Lock()
+			rest := pending[i:]
+			p.pending = append(rest, p.pending...)
+			for _, d := range rest {
+				p.pendingBytes += len(d)
+			}
+			p.mu.Unlock()
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *remoteAttachPump) sendResize(cols, rows int) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
 	p.mu.Lock()
 	s := p.stream
 	p.mu.Unlock()
@@ -248,6 +317,13 @@ func (p *remoteAttachPump) attachOnce() error {
 	p.conn = conn
 	p.stream = stream
 	p.mu.Unlock()
+	// The stream is established: flush input queued while dialing,
+	// before forward() starts reading. A flush error is an attach
+	// error — run() closes the stream and retries, and the unsent
+	// tail is back on the queue for the next attempt.
+	if err := p.flushPending(stream); err != nil {
+		return attachErr(err)
+	}
 	return nil
 }
 
@@ -291,11 +367,7 @@ func (p *remoteAttachPump) forward() error {
 		}
 		c := chunk{Stream: f.Stream, Seq: seq, Data: data}
 		p.nextSeq += int64(len(data))
-		select {
-		case p.sub.ch <- c:
-		default:
-			p.sub.dropped++
-		}
+		p.sub.send(c)
 		select {
 		case <-p.ctx.Done():
 			return nil

@@ -86,13 +86,44 @@ type subscriber struct {
 	dropped int // chunks dropped for this client (queue full); the
 	// client sees the gap in sequence numbers and re-attaches.
 	closeOnce sync.Once
+	// mu serialises send against close: a send on a closed channel
+	// panics even inside a select, so the two must be atomic with
+	// respect to each other. (Found 2026-12-09: once the test
+	// harness stopped tearing the server stream down on Dial
+	// return, the remote pump stayed live long enough for
+	// Subscription.Close to race forward's send and panic.)
+	mu     sync.Mutex
+	closed bool
+}
+
+// send offers c to this subscriber without blocking. It reports
+// false when the queue is full (dropped) or the subscriber is
+// closed; true when the chunk was queued.
+func (sub *subscriber) send(c chunk) bool {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed {
+		return false
+	}
+	select {
+	case sub.ch <- c:
+		return true
+	default:
+		sub.dropped++
+		return false
+	}
 }
 
 // close ends delivery to this subscriber. Idempotent: the remote pump,
 // TerminatePeer, and unsubscribe can all race to end the same
 // subscription, and a double close would panic.
 func (sub *subscriber) close() {
-	sub.closeOnce.Do(func() { close(sub.ch) })
+	sub.closeOnce.Do(func() {
+		sub.mu.Lock()
+		sub.closed = true
+		close(sub.ch)
+		sub.mu.Unlock()
+	})
 }
 
 func (s *session) isDead() bool {
@@ -125,11 +156,7 @@ func (s *session) append(c chunk) {
 		s.scroll = s.scroll[1:]
 	}
 	for sub := range s.subs {
-		select {
-		case sub.ch <- c:
-		default:
-			sub.dropped++
-		}
+		sub.send(c)
 	}
 	s.mu.Unlock()
 }

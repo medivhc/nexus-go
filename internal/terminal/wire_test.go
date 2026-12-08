@@ -75,6 +75,70 @@ func TestAttachSurvivesLinkCut(t *testing.T) {
 	}
 }
 
+// TestAttachInputQueuedWhileDown: input sent while the pump has no
+// stream is queued and delivered in order when the pump re-dials —
+// not dropped. Regression for the I2 integration catch (2026-12-09):
+// a piped-stdin client sends its input within milliseconds of the
+// handshake, before the pump's first dial completes, and the old
+// sendInput refused it with "not currently connected" (which the
+// Connect handler swallowed, so the bytes vanished silently).
+// Interactive typing after the dial worked, so manual testing never
+// saw it. The cut puts the pump in its re-dial backoff deterministically.
+func TestAttachInputQueuedWhileDown(t *testing.T) {
+	selfA, selfB := testPeer(1), testPeer(2)
+	devA := core.Device{PeerID: selfA, Name: "alpha"}
+	devB := core.Device{PeerID: selfB, Name: "beta"}
+	rosterA := newFakeRoster(devA, devB)
+	rosterB := newFakeRoster(devA, devB)
+
+	exB := &fakeExecutor{}
+	server := NewManager(t.TempDir(), "beta", selfB, rosterB, exB, nil)
+	if err := server.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	hub := &linkHub{server: server, peer: selfA}
+	exA := &fakeExecutor{}
+	client := testManager(t, t.TempDir(), "alpha", selfA, rosterA, exA, hub.dialer())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id, err := client.Open(ctx, "beta", "tail -f /dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := client.Attach(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	handle := exB.lastHandle()
+	if handle == nil {
+		t.Fatal("server created no session process")
+	}
+
+	// Sever the path. The pump's forward errors and it backs off
+	// 200ms before re-dialing; sleep half of that, so the pump is
+	// certainly stream-less when the input arrives.
+	hub.Cut()
+	time.Sleep(100 * time.Millisecond)
+	if err := sub.SendInput([]byte("hello\n")); err != nil {
+		t.Fatalf("SendInput while down: %v", err)
+	}
+
+	// The pump re-dials (backoff 200ms) and flushes the queue.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if handle.inputString() == "hello\n" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("remote handle input = %q, want %q", handle.inputString(), "hello\n")
+}
+
 // readChunks reads n output chunks from sub (replay first, then live)
 // and concatenates their data. It fails the test on timeout.
 func readChunks(t *testing.T, sub *Subscription, n int, timeout time.Duration) string {

@@ -218,6 +218,16 @@ func (h *linkHub) dialer() *Dialer {
 // end of a fresh pipe pair, and serves the server end on h.server.
 // The server side reads the kind byte (0x02) first, then serves —
 // mirroring relay.Server.handleStream's dispatch.
+//
+// The server side runs on context.Background(), NOT the dial ctx: in
+// production the server's ServeStream runs on the daemon's lifetime
+// context, and the dialer's context ends when Dial returns (the
+// Dialer cancels its derived context on return). Passing the dial
+// ctx through would tear serveAttach down the moment Dial returned,
+// so the server would close the stream right after "resumed" and
+// the client could never send input on it — a harness artifact,
+// not production behaviour (found while testing the input queue,
+// 2026-12-09).
 func (h *linkHub) pipeConn(ctx context.Context) (Conn, error) {
 	c, s := net.Pipe()
 	h.mu.Lock()
@@ -234,7 +244,7 @@ func (h *linkHub) pipeConn(ctx context.Context) (Conn, error) {
 			_ = s.Close()
 			return
 		}
-		h.server.ServeStream(ctx, h.peer, &memStream{s})
+		h.server.ServeStream(context.Background(), h.peer, &memStream{s})
 	}()
 	return &memConn{
 		open: func(k byte) (Stream, error) {
