@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+import "nexus/v1/common.proto";
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// NodeService: identity, roster and network membership (M2).
+// Joining with a short code is the only way into the network (SCOPE §2);
+// inside the network there are no roles, no approvals, no per-action
+// authorization.
+service NodeService {
+  // ListDevices returns the roster (R03).
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
+  // GetDevice returns one roster entry by human-readable name.
+  rpc GetDevice(GetDeviceRequest) returns (GetDeviceResponse);
+  // InitNetwork creates the network on the first device (R01) and returns
+  // a join code for the next device.
+  rpc InitNetwork(InitNetworkRequest) returns (InitNetworkResponse);
+  // Join enters the network with a short join code (R02, R62).
+  rpc Join(JoinRequest) returns (JoinResponse);
+  // Revoke removes a device from the roster (R18).
+  rpc Revoke(RevokeRequest) returns (RevokeResponse);
+  // RotateRoot rotates the root key (R75).
+  rpc RotateRoot(RotateRootRequest) returns (RotateRootResponse);
+}
+
+message ListDevicesRequest {}
+
+message ListDevicesResponse {
+  repeated Device devices = 1;
+  uint64 roster_version = 2;
+}
+
+message GetDeviceRequest {
+  string name = 1;
+}
+
+message GetDeviceResponse {
+  Device device = 1;
+}
+
+message InitNetworkRequest {
+  string device_name = 1;
+}
+
+message InitNetworkResponse {
+  Device self = 1;
+  string join_code = 2;
+}
+
+message JoinRequest {
+  string code = 1;
+  string device_name = 2;
+  repeated string addrs = 3;
+}
+
+message JoinResponse {
+  Device self = 1;
+  bytes root_public_key = 2;
+  repeated Device roster = 3;
+  uint64 roster_version = 4;
+}
+
+message RevokeRequest {
+  bytes peer_id = 1;
+}
+
+message RevokeResponse {
+  uint64 roster_version = 1;
+}
+
+message RotateRootRequest {}
+
+message RotateRootResponse {
+  bytes new_root_public_key = 1;
+  uint64 roster_version = 2;
+}

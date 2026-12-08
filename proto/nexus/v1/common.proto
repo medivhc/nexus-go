@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// Shared types for all nexus.v1 services (DESIGN §3).
+// Health is always shown together with a text label, never by colour alone.
+enum Health {
+  HEALTH_UNSPECIFIED = 0;
+  HEALTH_OK = 1;
+  HEALTH_DEGRADED = 2;
+  HEALTH_DOWN = 3;
+  HEALTH_UNKNOWN = 4;
+}
+
+// Device is one node in the network (a machine, a phone, a relay).
+// peer_id is the raw 32-byte ed25519 public key; identity == key.
+message Device {
+  bytes peer_id = 1;
+  string name = 2; // human-readable name in <name>.internal
+  repeated string addrs = 3; // candidate addresses, e.g. "10.144.144.4:4433"
+  map<string, string> caps = 4; // G02 capability set, e.g. {"multipath": "1"}
+  string version = 5; // software version, e.g. "0.1.0"
+  int64 last_seen_unix = 6;
+  bool online = 7;
+}
+
+// Service is a published service, addressed as <service>.<device>.internal.
+message Service {
+  string name = 1; // <service>.<device>.internal
+  string device = 2;
+  string proto = 3; // tcp / udp / http
+  int32 port = 4;
+  Health health = 5;
+}
+
+// Path is one usable route to a peer, with the measurements path
+// selection scores on (R108).
+message Path {
+  string id = 1;
+  string via = 2; // direct | relay | transit
+  bytes relay = 3; // set when via is relay or transit
+  int64 rtt_ms = 4;
+  double loss = 5;
+  bool metered = 6;
+  double score = 7;
+}

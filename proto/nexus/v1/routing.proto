@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// RoutingService: routing rules, route explanation and simulation (M5).
+service RoutingService {
+  // ListRules returns the routing rules in priority order.
+  rpc ListRules(ListRulesRequest) returns (ListRulesResponse);
+  // SetRule adds or replaces one rule (R150).
+  rpc SetRule(SetRuleRequest) returns (SetRuleResponse);
+  // ExplainRoute says where a destination goes and why (R41).
+  rpc ExplainRoute(ExplainRouteRequest) returns (ExplainRouteResponse);
+  // Simulate computes the impact of a rule before it is applied (R110).
+  rpc Simulate(SimulateRequest) returns (SimulateResponse);
+}
+
+// Rule: app x domain/CIDR cross rule with a four-layer priority (R150).
+message Rule {
+  string app = 1;
+  string domain = 2;
+  string cidr = 3;
+  RuleAction action = 4;
+  int32 priority = 5;
+}
+
+enum RuleAction {
+  RULE_ACTION_UNSPECIFIED = 0;
+  RULE_ACTION_DIRECT = 1;
+  RULE_ACTION_VIA = 2;
+  RULE_ACTION_BLOCK = 3;
+}
+
+message ListRulesRequest {}
+
+message ListRulesResponse {
+  repeated Rule rules = 1;
+}
+
+message SetRuleRequest {
+  Rule rule = 1;
+}
+
+message SetRuleResponse {
+  uint64 version = 1;
+}
+
+message ExplainRouteRequest {
+  string dst = 1;
+}
+
+message ExplainRouteResponse {
+  string destination = 1;
+  string reason = 2;
+  string via = 3; // direct | relay | transit | blocked
+  int64 rtt_ms = 4;
+}
+
+message SimulateRequest {
+  Rule rule = 1;
+}
+
+message SimulateResponse {
+  repeated string affected = 1;
+  string summary = 2;
+}

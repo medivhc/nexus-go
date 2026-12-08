@@ -6,7 +6,10 @@ package identity
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 )
@@ -16,6 +19,18 @@ import (
 type RootKey struct {
 	Public  ed25519.PublicKey
 	Private ed25519.PrivateKey
+}
+
+// Credentials is the TLS material M1 needs to establish QUIC connections
+// (D4). The local certificate is self-signed; its public key is the local
+// PeerID and its SAN carries the PeerID. A peer is accepted only when the
+// public key in its certificate equals the PeerID it claims.
+type Credentials interface {
+	// Certificate returns the local self-signed TLS certificate.
+	Certificate() (tls.Certificate, error)
+	// PeerIDFromCertificate extracts the PeerID bound to a peer
+	// certificate. It errors when the certificate carries no ed25519 key.
+	PeerIDFromCertificate(cert *x509.Certificate) (core.PeerID, error)
 }
 
 // Store is the identity persistence boundary.
@@ -43,10 +58,22 @@ func GenerateKey() (core.PeerID, ed25519.PrivateKey, error) {
 	return id, priv, nil
 }
 
+// RosterEntry is what a device learns by joining with a code: itself as
+// recorded in the roster, the network root public key, the roster, and its
+// version. The network contact itself happens in M6 (rendezvous); identity
+// only verifies the root signature on what comes back.
+type RosterEntry struct {
+	Self    core.Device
+	Root    ed25519.PublicKey
+	Roster  []core.Device
+	Version uint64
+}
+
 // NewJoinCode returns a short join code (6+6 characters, unambiguous
-// alphabet). The Wave 1 implementation binds the code to a root signature
-// with a short TTL; this scaffold returns the code format only.
-func NewJoinCode() (string, error) {
+// alphabet) bound to a root signature with a short TTL. The Wave 1
+// implementation fills in the binding; this scaffold returns the code
+// format only.
+func NewJoinCode(root RootKey, ttl time.Duration) (string, error) {
 	const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	b := make([]byte, 12)
 	if _, err := rand.Read(b); err != nil {

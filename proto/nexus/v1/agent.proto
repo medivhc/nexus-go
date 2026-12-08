@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// AgentService: the agent runtime as a first-class citizen (M9, G06).
+// Long tasks, progress streaming, cancel any time; MCP is a compatibility
+// layer on top. No approval step anywhere (SCOPE §1).
+service AgentService {
+  // SubmitTask starts a long task.
+  rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+  // TaskEvents streams progress events for a task.
+  rpc TaskEvents(TaskEventsRequest) returns (stream TaskEvent);
+  // CancelTask stops a task; no stray processes are left behind.
+  rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
+  // AskHuman asks the owner a structured question (R139); the answer is
+  // data, and the question may wake the owner with a push.
+  rpc AskHuman(AskHumanRequest) returns (AskHumanResponse);
+}
+
+message Task {
+  string goal = 1;
+  repeated string tools = 2; // declared tools only (tool sandbox)
+  int32 max_steps = 3;
+  int64 timeout_ms = 4;
+}
+
+message SubmitTaskRequest {
+  Task task = 1;
+}
+
+message SubmitTaskResponse {
+  string task_id = 1;
+}
+
+message TaskEvent {
+  string task_id = 1;
+  string type = 2; // started | progress | done | failed | cancelled
+  string detail = 3;
+  int64 at_unix = 4;
+}
+
+message TaskEventsRequest {
+  string task_id = 1;
+}
+
+message CancelTaskRequest {
+  string task_id = 1;
+}
+
+message CancelTaskResponse {}
+
+message AskHumanRequest {
+  string task_id = 1;
+  string question = 2;
+  repeated string options = 3;
+  string kind = 4; // confirm | single | multi | text
+}
+
+message AskHumanResponse {
+  string answer = 1;
+}

@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// TerminalService: persistent terminal sessions and structured execution
+// (M4). Sessions live in the daemon, not in the CLI process, so they
+// survive daemon and device restarts (R66, R90).
+service TerminalService {
+  // OpenSession starts a persistent session on a device.
+  rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
+  // Attach streams a session both ways: client stdin / resize in,
+  // session output out. Each attached client is isolated (R08).
+  rpc Attach(stream AttachInput) returns (stream AttachOutput);
+  // Exec runs one command and returns structured output (R09, R19).
+  rpc Exec(ExecRequest) returns (ExecResponse);
+  // Resize changes a session's terminal size.
+  rpc Resize(ResizeRequest) returns (ResizeResponse);
+}
+
+message OpenSessionRequest {
+  string device = 1;
+  string command = 2;
+}
+
+message OpenSessionResponse {
+  string session_id = 1;
+}
+
+message AttachInput {
+  string session_id = 1;
+  bytes stdin = 2;
+  int32 cols = 3;
+  int32 rows = 4;
+}
+
+message AttachOutput {
+  bytes data = 1;
+  string stream = 2; // stdout | stderr
+}
+
+message ExecRequest {
+  string device = 1;
+  repeated string argv = 2;
+  map<string, string> env = 3;
+  int64 timeout_ms = 4;
+}
+
+message ExecResponse {
+  bytes stdout = 1;
+  bytes stderr = 2;
+  int32 exit_code = 3;
+  string json = 4; // structured JSON output (R19)
+}
+
+message ResizeRequest {
+  string session_id = 1;
+  int32 cols = 2;
+  int32 rows = 3;
+}
+
+message ResizeResponse {}

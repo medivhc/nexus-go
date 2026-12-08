@@ -28,6 +28,9 @@ type Conn interface {
 	OpenStream(kind StreamKind) (quic.Stream, error)
 	AcceptStream(ctx context.Context) (quic.Stream, error)
 	SendDatagram([]byte) error
+	// ReceiveDatagram receives one datagram. UDP service forwarding
+	// (M5) needs the receive side too; the scaffold only had Send.
+	ReceiveDatagram(ctx context.Context) ([]byte, error)
 	Paths() []core.Path
 	ConnectionState() quic.ConnectionState
 	Close() error
@@ -37,6 +40,10 @@ type Conn interface {
 type Transport interface {
 	Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (Conn, error)
 	Listen(addr netip.AddrPort) error
+	// Accept returns the next inbound connection. The scaffold had
+	// Listen but no way to obtain accepted connections; added at freeze.
+	Accept(ctx context.Context) (Conn, error)
+	Close() error
 }
 
 // DialAddr dials a QUIC connection. Verified pattern (Context7 quic-go):

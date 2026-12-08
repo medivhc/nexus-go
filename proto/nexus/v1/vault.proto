@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// VaultService: encrypted secrets, synced between the owner's devices
+// (M8). Recovery codes never enter the Vault (R145).
+service VaultService {
+  // PutSecret stores a secret under a name.
+  rpc PutSecret(PutSecretRequest) returns (PutSecretResponse);
+  // GetSecret retrieves a secret by name.
+  rpc GetSecret(GetSecretRequest) returns (GetSecretResponse);
+  // ListSecrets lists secret names (never values).
+  rpc ListSecrets(ListSecretsRequest) returns (ListSecretsResponse);
+}
+
+message PutSecretRequest {
+  string name = 1;
+  bytes secret = 2;
+}
+
+message PutSecretResponse {}
+
+message GetSecretRequest {
+  string name = 1;
+}
+
+message GetSecretResponse {
+  bytes secret = 1;
+}
+
+message ListSecretsRequest {}
+
+message ListSecretsResponse {
+  repeated string names = 1;
+}

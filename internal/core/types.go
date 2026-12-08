@@ -22,10 +22,10 @@ type NodeID string
 type Health string
 
 const (
-	HealthOK        Health = "ok"
-	HealthDegraded  Health = "degraded"
-	HealthDown      Health = "down"
-	HealthUnknown   Health = "unknown"
+	HealthOK       Health = "ok"
+	HealthDegraded Health = "degraded"
+	HealthDown     Health = "down"
+	HealthUnknown  Health = "unknown"
 )
 
 // CapabilitySet is the G02 capability negotiation result:

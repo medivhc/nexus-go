@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+import "nexus/v1/common.proto";
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// DirectoryService: publish and resolve services by name (M5).
+// Services are addressed as <service>.<device>.internal (R38, R39).
+service DirectoryService {
+  // ListServices returns all published services.
+  rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
+  // PublishService publishes a local service (R37).
+  rpc PublishService(PublishServiceRequest) returns (PublishServiceResponse);
+  // RevokeService withdraws a published service (R37).
+  rpc RevokeService(RevokeServiceRequest) returns (RevokeServiceResponse);
+  // Resolve finds a service by name and returns usable paths to it.
+  rpc Resolve(ResolveRequest) returns (ResolveResponse);
+}
+
+message ListServicesRequest {}
+
+message ListServicesResponse {
+  repeated Service services = 1;
+}
+
+message PublishServiceRequest {
+  Service service = 1;
+}
+
+message PublishServiceResponse {}
+
+message RevokeServiceRequest {
+  string name = 1;
+}
+
+message RevokeServiceResponse {}
+
+message ResolveRequest {
+  string name = 1;
+}
+
+message ResolveResponse {
+  Service service = 1;
+  repeated Path paths = 2;
+}
