@@ -1,0 +1,227 @@
+package terminal
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"time"
+
+	"github.com/medivhc/nexus-go/internal/core"
+)
+
+// Subscription is one client's attachment to a session. Replay holds
+// the scrollback snapshot (from the requested offset) and must be sent
+// to the client before anything read from C; C then carries live
+// output in order. SendInput writes stdin; Resize changes the window;
+// Close detaches (the session keeps running).
+type Subscription struct {
+	ID        string
+	Replay    []chunk
+	C         <-chan chunk
+	SendInput func(p []byte) error
+	Resize    func(cols, rows int) error
+	Close     func()
+}
+
+// resolveDevice turns a device name into its roster entry. An empty
+// name means this device. The error names the device, so a typo fails
+// with something actionable instead of a bare "not found".
+func (m *Manager) resolveDevice(device core.NodeID) (core.Device, error) {
+	if device == "" || device == m.SelfName {
+		return core.Device{PeerID: m.SelfPeer, Name: m.SelfName}, nil
+	}
+	if m.Roster == nil {
+		return core.Device{}, fmt.Errorf("terminal: no roster: cannot resolve device %q", device)
+	}
+	dev, ok := m.Roster.LookupName(device)
+	if !ok {
+		return core.Device{}, fmt.Errorf("terminal: unknown device %q (see `nexus devices`)", device)
+	}
+	if m.Roster.IsRevoked(dev.PeerID) {
+		return core.Device{}, fmt.Errorf("terminal: device %q has been revoked", device)
+	}
+	return dev, nil
+}
+
+// Open starts a persistent session on device and returns its ID. A
+// session for this device spawns a local pty process; a session for
+// another device is created on that device's daemon over a 0x02 stream
+// and remembered here as a remote ref (its scrollback lives there).
+func (m *Manager) Open(ctx context.Context, device core.NodeID, command string) (string, error) {
+	dev, err := m.resolveDevice(device)
+	if err != nil {
+		return "", err
+	}
+	if dev.PeerID == m.SelfPeer {
+		return m.openLocal(ctx, command)
+	}
+	return m.openRemote(ctx, dev, command)
+}
+
+func (m *Manager) openLocal(ctx context.Context, command string) (string, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return "", fmt.Errorf("terminal: manager is closed")
+	}
+	// Past the cap, evict the oldest dead session first; if none is
+	// dead the open is refused rather than silently dropping a live
+	// session's history.
+	if len(m.sessions) >= MaxSessions {
+		evicted := false
+		for id, s := range m.sessions {
+			if s.isDead() {
+				delete(m.sessions, id)
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			m.mu.Unlock()
+			return "", fmt.Errorf("terminal: too many sessions (%d); all are live", MaxSessions)
+		}
+	}
+	m.mu.Unlock()
+
+	// The session outlives the Open call — and the RPC request that
+	// carried it. Its process must NOT be tied to the caller's
+	// context: connect-go cancels a handler's ctx when the RPC
+	// returns, and exec.CommandContext would kill the shell the
+	// moment OpenSession replied (a race that lost the first output
+	// about half the time). The session dies only when the Manager
+	// kills it (TerminatePeer / Close) or its own process exits.
+	handle, err := m.Executor.StartSession(context.WithoutCancel(ctx), command, 80, 24)
+	if err != nil {
+		return "", err
+	}
+	id := newSessionID()
+	s := &session{
+		rec: SessionRecord{
+			ID: id, Device: m.SelfName, Command: command,
+			State: core.SessionAttached, Cols: 80, Rows: 24,
+			CreatedAt: time.Now(),
+			Owner:     hex.EncodeToString(m.SelfPeer[:]),
+		},
+		subs:     map[*subscriber]struct{}{},
+		handle:   handle,
+		ownerHex: hex.EncodeToString(m.SelfPeer[:]),
+	}
+	m.mu.Lock()
+	m.sessions[id] = s
+	m.mu.Unlock()
+	m.logf("terminal: opened session %s (%q)", id, command)
+	m.saveSoon()
+	go m.pumpSession(s, handle)
+	return id, nil
+}
+
+// Attach subscribes to a session from byte offset fromSeq in its
+// scrollback. The subscription survives connection drops: for a remote
+// session the pump re-dials and resumes from the last received offset,
+// so the client sees the session's output exactly once, in order.
+func (m *Manager) Attach(ctx context.Context, id string, fromSeq int64) (*Subscription, error) {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("terminal: unknown session %q", id)
+	}
+	if s.rec.Remote {
+		return m.attachRemote(ctx, s, fromSeq)
+	}
+	return m.attachLocal(ctx, s, fromSeq)
+}
+
+func (m *Manager) attachLocal(ctx context.Context, s *session, fromSeq int64) (*Subscription, error) {
+	if s.isDead() && len(s.scroll) == 0 {
+		return nil, fmt.Errorf("terminal: session %q is dead and has no scrollback", s.rec.ID)
+	}
+	sub, replay, _ := s.subscribe(fromSeq)
+	s.mu.Lock()
+	if s.rec.State != core.SessionDead {
+		s.rec.State = core.SessionAttached
+	}
+	s.mu.Unlock()
+	return &Subscription{
+		ID:     s.rec.ID,
+		Replay: replay,
+		C:      sub.ch,
+		SendInput: func(p []byte) error {
+			s.mu.Lock()
+			h := s.handle
+			dead := s.dead
+			s.mu.Unlock()
+			if dead || h == nil {
+				return fmt.Errorf("terminal: session %q is dead (its process exited; attach still shows the scrollback)", s.rec.ID)
+			}
+			_, err := h.WriteInput(p)
+			return err
+		},
+		Resize: func(cols, rows int) error {
+			return m.Resize(ctx, s.rec.ID, cols, rows)
+		},
+		Close: func() {
+			s.unsubscribe(sub)
+			if s.subCount() == 0 {
+				s.mu.Lock()
+				if s.rec.State == core.SessionAttached {
+					s.rec.State = core.SessionDetached
+				}
+				s.mu.Unlock()
+				m.saveSoon()
+			}
+		},
+	}, nil
+}
+
+// Exec runs one command on device and returns the structured result
+// (R09/R19). Locally it runs with pipes; remotely it runs over a 0x02
+// exec exchange on the target daemon. Exec never retries and never
+// resumes: if the connection dies mid-exec the outcome is unknown and
+// the error says so.
+func (m *Manager) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	dev, err := m.resolveDevice(req.Device)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	if len(req.Argv) == 0 {
+		return ExecResult{}, fmt.Errorf("terminal: exec needs a command")
+	}
+	// A caller-supplied timeout is capped (Mn3): no path — local,
+	// remote, or via the wire — may ask for an unbounded exec.
+	req.Timeout = ClampExecTimeout(req.Timeout)
+	if dev.PeerID == m.SelfPeer {
+		return m.Executor.RunExec(ctx, req.Argv, req.Env, req.Timeout)
+	}
+	return m.execRemote(ctx, dev, req)
+}
+
+// Resize changes a session's window size. For a local session it
+// resizes the pty; for a remote session it sends a one-shot resize
+// exchange to the owning daemon.
+func (m *Manager) Resize(ctx context.Context, id string, cols, rows int) error {
+	if cols <= 0 || rows <= 0 {
+		return fmt.Errorf("terminal: resize needs positive cols/rows, got %dx%d", cols, rows)
+	}
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("terminal: unknown session %q", id)
+	}
+	if s.rec.Remote {
+		return m.resizeRemote(ctx, s, cols, rows)
+	}
+	s.mu.Lock()
+	handle := s.handle
+	s.rec.Cols = cols
+	s.rec.Rows = rows
+	s.mu.Unlock()
+	if handle != nil {
+		if err := handle.Resize(cols, rows); err != nil {
+			return err
+		}
+	}
+	m.saveSoon()
+	return nil
+}

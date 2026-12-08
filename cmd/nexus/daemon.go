@@ -11,9 +11,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
+	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
 
@@ -26,9 +28,33 @@ Start the daemon: listen for QUIC connections and serve the network.
   --listen <addr>   listen address (default :4433)
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
-join handler (new devices join with a code), 0x05 relay goes to the
-relay forwarder (roster members only). Other stream kinds are closed:
-their owners (terminal 0x02, service 0x03) land in later iterations.
+control dispatcher (join, roster-sync, roster-notice by op byte; an
+HTTP method start goes to the M3 Connect control plane instead, and
+only roster members that are not revoked reach it — a stranger that
+completes the QUIC handshake is refused before any RPC is served;
+join by op byte stays open to non-members, gated by the join code),
+0x02 terminal goes to the M4 terminal dispatcher (persistent sessions,
+roster members only, revoked peers refused before any frame is read),
+0x03 service goes to the M5 service dispatcher (published services,
+roster members only), 0x05 relay goes to the relay forwarder (roster
+members only). Other stream kinds are closed: their owners (file
+0x04) land in later iterations.
+
+Unified entry (M5, I2): the daemon also serves the loopback entry —
+SOCKS5 :1080 + HTTP proxy :8080 (mihomo embedded, bound to 127.0.0.1
+only). .internal names resolve inside the network and never reach
+public DNS. If the entry fails to start (e.g. the ports are taken),
+the daemon keeps serving QUIC + roster sync and logs the failure
+loudly instead of dying: service access over QUIC still works, only
+the local entry is down.
+
+Roster sync (I2 Phase 1): a member daemon pulls the roster from the
+manager on start, every 5 minutes, and whenever the manager notifies
+it of a change or connects to it; nexus devices --refresh pulls
+manually. On the manager the daemon also watches the roster version
+and best-effort notifies members after a change (revoke included).
+When the manager cannot be reached the last known roster is kept and
+the failure is logged, never silently treated as current.
 
 While running, the daemon writes ~/.nexus/daemon.json (pid, version,
 listen address) so nexus doctor can verify it is alive; the file is
@@ -60,12 +86,13 @@ type daemonStatus struct {
 	ControlAddr   string `json:"control_addr"`
 }
 
-func writeDaemonStatus(dir, listenAddr string) (string, error) {
+func writeDaemonStatus(dir, listenAddr, controlAddr string) (string, error) {
 	st := daemonStatus{
 		PID:           os.Getpid(),
 		Version:       version,
 		StartedAtUnix: time.Now().Unix(),
 		ListenAddr:    listenAddr,
+		ControlAddr:   controlAddr,
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
@@ -128,18 +155,124 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	statusPath, err := writeDaemonStatus(dir, addr.String())
-	if err != nil {
-		return fmt.Errorf("write daemon status: %w", err)
-	}
 
 	logger := log.New(os.Stderr, "nexus: ", log.LstdFlags)
+	adapted := relay.AdaptTransport(tr)
 	srv := &relay.Server{
-		Transport: relay.AdaptTransport(tr),
+		Transport: adapted,
 		Store:     store,
 		Verifier:  joinCodeVerifier{store},
 		Self:      self,
 		Logger:    logger,
+	}
+	pool := relay.NewPool(adapted, store, self)
+	// The control plane (Connect services over loopback + QUIC 0x01)
+	// is wired after the engine below: all four services register
+	// on one mux before ListenLoopback starts serving, so no
+	// registration races with a live server.
+
+	// Roster sync (I2 Phase 1): the syncer pulls from the recorded
+	// manager; the watcher pushes notices from the manager. The
+	// server reports manager connections and roster notices back to
+	// the syncer as pull triggers, and newly revoked peers lose their
+	// live connections through TerminatePeers.
+	// M4 (terminal): the session manager. Sessions live in the
+	// daemon (see internal/terminal/doc.go); the CLI only reaches
+	// them through the control plane. Load errors are logged, not
+	// fatal: a corrupt sessions file must not keep the daemon (and
+	// the whole network) down. The Manager refuses to overwrite a
+	// file it failed to load (Save returns an error while
+	// loadFailed), so the operator sees the error, fixes or moves
+	// the file, and restarts; nothing is silently dropped.
+	termMgr := newTerminalManager(dir, store, tr, pool, self, deviceName)
+	if err := termMgr.Load(); err != nil {
+		logger.Printf("terminal: load sessions: %v (starting with no sessions)", err)
+	}
+	srv.OnTerminalStream = func(ctx context.Context, peer core.PeerID, s relay.Stream) {
+		termMgr.ServeStream(ctx, peer, terminalStreamAdapter{s})
+	}
+	// The control plane registers the same manager below
+	// (control.NewTerminalService(termMgr)) — one Manager, one
+	// session set, whether the call arrives over loopback Connect
+	// or over a QUIC 0x02 stream.
+	//
+	// Revocation ends both the connection and the session: the
+	// relay kills live streams (TerminatePeers) and the terminal
+	// manager kills local session processes owned by the peer and
+	// marks its remote refs dead. It cannot kill a process on the
+	// revoked peer itself; that side refuses the next attach.
+	terminateRevoked := func(peers []core.PeerID) {
+		srv.TerminatePeers(peers)
+		for _, p := range peers {
+			termMgr.TerminatePeer(p)
+		}
+	}
+	syncer := &relay.Syncer{
+		Transport: adapted,
+		Store:     store,
+		Pool:      pool,
+		Self:      self,
+		Logger:    logger,
+		OnRevoked: terminateRevoked,
+		OnStatus: func(st relay.SyncStatus) {
+			if err := writeSyncStatus(dir, st); err != nil {
+				logger.Printf("write sync status: %v", err)
+			}
+		},
+	}
+	if rec, err := store.Manager(); err == nil {
+		srv.ManagerPeer = rec.Peer
+	}
+	srv.OnManagerConn = syncer.Trigger
+	srv.OnRosterNotice = func(version uint64) {
+		syncer.Trigger()
+	}
+	watcher := &relay.RosterWatcher{
+		Transport: adapted,
+		Store:     store,
+		Self:      self,
+		Terminate: terminateRevoked,
+		Logger:    logger,
+	}
+
+	// M5 (I2): routing engine + service dispatcher + unified entry.
+	// The engine owns the published-service registry and name
+	// resolution; the dispatcher serves inbound 0x03 service streams
+	// (direct and relayed); the entry serves SOCKS5 :1080 + HTTP
+	// :8080 on loopback only. The entry is best-effort: if its ports
+	// are taken it logs loudly and the daemon keeps serving QUIC.
+	engine := routing.NewEngine(dir, store, self, routing.NewRelayDialer(adapted, pool))
+	engine.Logger = logger
+	dispatcher := &routing.ServiceDispatcher{Engine: engine, Logger: logger}
+	srv.ServiceHandler = dispatcher.Handle
+	entry := routing.NewEntry(engine, routing.DefaultEntryConfig())
+	if err := entry.Start(); err != nil {
+		logger.Printf("unified entry (SOCKS5 :1080 / HTTP :8080) failed to start: %v (QUIC service access still works)", err)
+	} else {
+		defer entry.Stop()
+		logger.Printf("unified entry listening on 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP)")
+	}
+
+	// Control plane (I2 integration): one Connect handler serves the
+	// loopback listener (CLI/Web, via control.DialLocal) and, via
+	// relay.Server.ControlHTTP, QUIC 0x01 control streams from network
+	// peers. All four I2 services register here, on the mux M3 built,
+	// with the managers M4/M5 built — nothing is built twice.
+	// ListenLoopback picks a free loopback port; the actual address
+	// goes into daemon.json's control_addr.
+	ctrlSrv := control.New()
+	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
+	ctrlSrv.RegisterTerminal(control.NewTerminalService(termMgr))
+	ctrlSrv.RegisterDirectory(control.NewDirectoryService(engine))
+	ctrlSrv.RegisterRouting(control.NewRoutingService(engine))
+	controlAddr, err := ctrlSrv.ListenLoopback(":0")
+	if err != nil {
+		return fmt.Errorf("control plane loopback: %w", err)
+	}
+	srv.ControlHTTP = ctrlSrv.ServeStream
+	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr)
+	if err != nil {
+		return fmt.Errorf("write daemon status: %w", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -152,9 +285,16 @@ func cmdDaemon(args []string) error {
 		cancel()
 	}()
 
+	// The syncer pulls on start and every 5 minutes (and on trigger);
+	// the watcher only acts on the managing device (it logs once and
+	// returns elsewhere), so starting both unconditionally is safe.
+	go syncer.Run(ctx)
+	go watcher.Run(ctx)
+
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)
 	_ = os.Remove(statusPath)
+	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err
 }

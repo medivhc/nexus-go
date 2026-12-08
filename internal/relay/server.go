@@ -2,8 +2,10 @@ package relay
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -23,10 +25,17 @@ type RevocationChecker interface {
 // Server is the daemon-side dispatcher: it accepts connections, then
 // accepts streams on each and routes by the first kind byte (DESIGN §4):
 //
-//	0x01 control -> JoinHandler (join.go)
+//	0x01 control -> control dispatcher (op byte: join / roster-sync /
+//	                  roster-notice; see roster_sync.go). Since I2
+//	                  Phase 2 the dispatcher first peeks one byte:
+//	                  an HTTP method start (GET/POST) goes to
+//	                  ControlHTTP (M3 Connect over the stream),
+//	                  op bytes go to the op handlers.
+//	0x02 terminal -> OnTerminalStream, when set (M4; see below)
+//	0x03 service -> ServiceHandler when wired (M5, I2); logged and
+//	                  closed when not (I1 behaviour)
 //	0x05 relay   -> Forwarder (forward.go)
-//	other        -> logged and closed (M4/M5 own 0x02/0x03 in later
-//	                 iterations; 0x04 files land in V1.1)
+//	other        -> logged and closed (0x04 files land in V1.1)
 //
 // The transport must already be listening (Transport.Listen was called by
 // the caller, e.g. cmd/nexus daemon); Serve only runs the Accept loop.
@@ -43,10 +52,69 @@ type Server struct {
 	Logger interface {
 		Printf(format string, args ...any)
 	}
+	// ManagerPeer is the recorded network manager (zero when unknown).
+	// When a connection arrives from this peer, OnManagerConn fires:
+	// any connection from the manager is a chance to pull the roster
+	// (I2-TASK.md §1: pull "when a connection with the manager is
+	// established").
+	ManagerPeer core.PeerID
+	// OnManagerConn, when set, runs in its own goroutine whenever a
+	// connection from ManagerPeer is accepted. It must never block:
+	// the daemon wires it to the roster syncer's Trigger.
+	OnManagerConn func()
+	// OnRosterNotice, when set, runs when a roster-notice (op 0x03)
+	// arrives naming a new roster version. It runs on the stream
+	// handler's goroutine and must never block; the daemon wires it
+	// to the roster syncer's Trigger.
+	OnRosterNotice func(version uint64)
+	// ControlHTTP, when set, receives 0x01 control streams whose
+	// second byte starts an HTTP method (M3, I2 Phase 2): the Connect
+	// control plane carried over a QUIC stream, served by the same
+	// handler as the loopback listener. The daemon wires it to
+	// control.Server.ServeStream when the control plane is up and
+	// leaves it nil otherwise. It is a plain func, not a control
+	// import: control imports relay (NodeService reuses Join), so
+	// relay cannot import control back. The stream handed over
+	// already has the peeked method byte pushed back (peekedStream),
+	// so the HTTP server sees the request from its first byte.
+	// A stream arriving over the relay (controlRelayEndpoint) never
+	// reaches this hook: relayed payloads are framed, so raw HTTP
+	// cannot ride them — HTTP-over-QUIC is direct-only in I2.
+	// Admission is done by dispatchControl before this hook runs:
+	// only roster members that are not revoked reach it.
+	ControlHTTP func(stream Stream)
+	// ServiceHandler, when set, serves inbound 0x03 service streams
+	// (M5, I2). It receives the authenticated connection peer and
+	// the stream with the kind byte already consumed. The handler
+	// itself checks roster membership + revocation of the peer: on
+	// the relayed path the connection peer is the relay, not the
+	// requester, so this server cannot do that check for it — the
+	// dispatcher re-checks on the originator. When unset, service
+	// streams are logged and closed (the I1 behaviour).
+	ServiceHandler func(ctx context.Context, peer core.PeerID, stream Stream)
+	// OnTerminalStream, when set, handles an inbound 0x02 terminal
+	// stream (M4, internal/terminal.Manager.ServeStream). The peer
+	// is the authenticated QUIC peer for a direct stream, or the
+	// originator (`from`) for a relayed one. The hook owns admission:
+	// it must check roster membership and revocation before serving
+	// any frame — the relay only routes, it never admits. When unset
+	// the stream is logged and closed. It runs on the stream
+	// handler's goroutine (or the relay endpoint's, for relayed
+	// streams) and may run long: an attach lives as long as the
+	// client stays attached.
+	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
 
 	join    *JoinHandler
+	sync    *RosterSyncHandler
 	forward *Forwarder
 	once    sync.Once
+
+	// conns is the live inbound connection registry, keyed by peer:
+	// revocation propagation (I2-TASK.md §1 (b)) closes a newly
+	// revoked peer's live connections through TerminatePeers instead
+	// of waiting for them to end on their own.
+	connsMu sync.Mutex
+	conns   map[core.PeerID]map[Conn]struct{}
 }
 
 func (s *Server) logf(format string, args ...any) {
@@ -58,15 +126,18 @@ func (s *Server) logf(format string, args ...any) {
 func (s *Server) init() {
 	s.once.Do(func() {
 		s.join = &JoinHandler{Store: s.Store, Verifier: s.Verifier, Logger: s.Logger}
+		s.sync = &RosterSyncHandler{Store: s.Store, Logger: s.Logger}
+		s.conns = map[core.PeerID]map[Conn]struct{}{}
 		// Local delivery for relay streams addressed to this node. An
 		// explicit Endpoint (tests, M4/M5 later) wins; otherwise the
-		// built-in join endpoint serves relayed joins (kind 0x01) and
-		// refuses other kinds. Without this default, joining via a
-		// relay could never complete: terminate() would refuse every
-		// relayed join for "no local relay endpoint".
+		// built-in control endpoint serves relayed 0x01 streams (join,
+		// roster-sync, roster-notice) and refuses other kinds.
+		// Without this default, joining via a relay could never
+		// complete: terminate() would refuse every relayed join for
+		// "no local relay endpoint".
 		endpoint := s.Endpoint
 		if endpoint == nil {
-			endpoint = &joinRelayEndpoint{join: s.join, Logger: s.Logger}
+			endpoint = &controlRelayEndpoint{server: s, Logger: s.Logger}
 		}
 		s.forward = &Forwarder{
 			Self:      s.Self,
@@ -122,10 +193,22 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 	// revoked peer is also absent from the roster, so the Forwarder's
 	// membership check would refuse it anyway; this closes the door
 	// one step earlier, at the connection.)
-	if peer, err := conn.PeerID(); err == nil {
+	peer, err := conn.PeerID()
+	if err == nil {
 		if rc, ok := s.Store.(RevocationChecker); ok && rc.IsRevoked(peer) {
 			s.logf("connection from revoked peer %x refused", peer)
 			return
+		}
+		// Live-connection registry for revocation propagation: a
+		// peer revoked later is cut off here, not just refused next
+		// time it dials (TerminatePeers).
+		s.trackConn(peer, conn)
+		defer s.untrackConn(peer, conn)
+		// A connection from the manager is a pull opportunity
+		// (I2-TASK.md §1): the syncer re-checks the roster version
+		// on it. Async, so a slow pull never stalls this loop.
+		if peer == s.ManagerPeer && s.ManagerPeer != (core.PeerID{}) && s.OnManagerConn != nil {
+			go s.OnManagerConn()
 		}
 	}
 	for {
@@ -134,6 +217,59 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 			return
 		}
 		go s.handleStream(ctx, conn, stream)
+	}
+}
+
+// trackConn registers a live inbound connection for later termination.
+func (s *Server) trackConn(peer core.PeerID, conn Conn) {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.conns == nil {
+		s.conns = map[core.PeerID]map[Conn]struct{}{}
+	}
+	set, ok := s.conns[peer]
+	if !ok {
+		set = map[Conn]struct{}{}
+		s.conns[peer] = set
+	}
+	set[conn] = struct{}{}
+}
+
+// untrackConn removes a connection from the registry when its handler
+// returns.
+func (s *Server) untrackConn(peer core.PeerID, conn Conn) {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if set, ok := s.conns[peer]; ok {
+		delete(set, conn)
+		if len(set) == 0 {
+			delete(s.conns, peer)
+		}
+	}
+}
+
+// TerminatePeers closes every live inbound connection from the given
+// peers (revocation propagation, I2-TASK.md §1 (b)). Closing the
+// connection ends the AcceptStream loop and any stream on it —
+// including a relay pump riding on it, whose other leg the pump then
+// tears down. Peers with no live connection are a no-op. Best-effort:
+// a connection that arrives after this call is refused by handleConn's
+// IsRevoked check instead.
+func (s *Server) TerminatePeers(peers []core.PeerID) {
+	s.connsMu.Lock()
+	var toClose []Conn
+	for _, p := range peers {
+		for c := range s.conns[p] {
+			toClose = append(toClose, c)
+		}
+		delete(s.conns, p)
+	}
+	s.connsMu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	if len(toClose) > 0 {
+		s.logf("terminated %d live connection(s) from revoked peer(s)", len(toClose))
 	}
 }
 
@@ -149,9 +285,38 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 	}
 	switch transport.StreamKind(kind) {
 	case transport.StreamControl:
-		if err := s.join.Handle(ctx, conn, stream); err != nil {
+		peer, err := conn.PeerID()
+		if err != nil {
+			s.logf("control stream: unauthenticated peer: %v", err)
+			return
+		}
+		if err := s.dispatchControl(ctx, peer, stream); err != nil {
 			s.logf("control stream: %v", err)
 		}
+	case transport.StreamService:
+		// M5 (I2): 0x03 service streams go to the service
+		// dispatcher when one is wired; otherwise they are closed
+		// (the I1 behaviour). Membership + revocation of the peer
+		// is checked by the dispatcher (defence in depth: the
+		// relayed path re-checks on the originator).
+		if s.ServiceHandler == nil {
+			peer, _ := conn.PeerID()
+			s.logf("service stream from %x: no service handler, closing", peer)
+			return
+		}
+		peer, err := conn.PeerID()
+		if err != nil {
+			s.logf("service stream: unauthenticated peer: %v", err)
+			return
+		}
+		s.ServiceHandler(ctx, peer, stream)
+	case transport.StreamTerminal:
+		peer, err := conn.PeerID()
+		if err != nil {
+			s.logf("terminal stream: unauthenticated peer: %v", err)
+			return
+		}
+		s.handleTerminalStream(ctx, peer, stream)
 	case transport.StreamRelay:
 		if err := s.forward.Handle(ctx, conn, stream); err != nil {
 			s.logf("relay stream: %v", err)
@@ -160,4 +325,162 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 		peer, _ := conn.PeerID()
 		s.logf("unknown stream kind 0x%02x from %x: closing", kind, peer)
 	}
+}
+
+// isAdmittedMember reports whether peer may use the privileged
+// control plane: a roster member that is not revoked. Revoked peers
+// are absent from the roster, so the revocation check is defence in
+// depth (and covers stores whose roster still lists a peer the
+// revocation list already names).
+func isAdmittedMember(store identity.Store, peer core.PeerID) bool {
+	if !isRosterMember(store, peer) {
+		return false
+	}
+	if rc, ok := store.(RevocationChecker); ok && rc.IsRevoked(peer) {
+		return false
+	}
+	return true
+}
+
+// dispatchControl is the 0x01 fork (M3, I2 Phase 2): after the kind
+// byte, peek one more byte. An ASCII uppercase letter starts an HTTP
+// method (Connect uses POST, and GET for idempotent unary calls), so
+// the stream is an HTTP exchange and goes to ControlHTTP with the byte
+// pushed back; 0x01/0x02/0x03 are the op bytes and go to the existing
+// op dispatcher, also with the byte pushed back. Any other byte falls
+// through to the op dispatcher, which rejects it as an unknown op —
+// the pre-M3 behaviour for garbage on a control stream is preserved.
+// No new kind byte is added and DESIGN §4's stream table is untouched.
+//
+// Admission timing (see also roster_sync.go and routing/service.go):
+// the HTTP branch is checked here, after the one-byte peek and before
+// any HTTP parsing — the check needs no frame, and refusing is a plain
+// stream close (no refusal frame is written, so no read-then-refuse
+// deadlock is possible). The op branch is NOT checked here: join
+// (0x01) must stay open to non-members (the join code is its gate),
+// and roster-sync (0x02) reads its request frame first, then checks
+// membership, because a refusal frame must follow the client's
+// already-written request on a synchronous transport.
+func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream Stream) error {
+	s.init()
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	b, err := ReadKind(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		return fmt.Errorf("relay: read control op: %w", err)
+	}
+	ps := &peekedStream{Stream: stream, prefix: []byte{b}}
+	if b >= 'A' && b <= 'Z' {
+		// B1: the Connect control plane (Revoke / RotateRoot /
+		// Exec on any device) is members-only. The QUIC handshake
+		// proves only that the peer holds *some* ed25519 key, so
+		// a stranger that passes it must still be refused here,
+		// before ControlHTTP parses anything. Loopback CLI traffic
+		// never reaches this branch (it uses ListenLoopback).
+		if !isAdmittedMember(s.Store, peer) {
+			s.logf("HTTP control stream from non-member/revoked peer %x: refusing", peer)
+			return fmt.Errorf("relay: HTTP control stream from non-member peer %x", peer)
+		}
+		if s.ControlHTTP == nil {
+			return fmt.Errorf("relay: HTTP control stream from %x but no ControlHTTP handler is configured", peer)
+		}
+		s.ControlHTTP(ps)
+		return nil
+	}
+	return s.handleControlOp(ctx, peer, ps)
+}
+
+// handleTerminalStream routes one 0x02 terminal stream to the M4
+// handler (OnTerminalStream). It is also the relayed path's entry
+// point: the control relay endpoint calls it with the originator
+// (`from`) as the peer. Admission lives in the handler
+// (terminal.Manager.ServeStream checks roster membership and
+// revocation); this function only routes, and refuses when no handler
+// is wired — an unwired daemon must not silently swallow terminal
+// streams.
+func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, stream Stream) {
+	if s.OnTerminalStream == nil {
+		s.logf("terminal stream from %x: no terminal handler, closing", peer)
+		return
+	}
+	s.OnTerminalStream(ctx, peer, stream)
+}
+
+// handleControlOp routes one 0x01 control stream by its op byte (see
+// roster_sync.go for the op table): join (0x01) to the JoinHandler,
+// roster-sync (0x02) to the RosterSyncHandler, roster-notice (0x03) to
+// the notice callback. The op byte is read here, so the join handler's
+// own layout (Handshake first) is unchanged, and the relayed control
+// endpoint routes through this same function with the originator peer.
+func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream Stream) error {
+	s.init()
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	op, err := ReadKind(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		return fmt.Errorf("relay: read control op: %w", err)
+	}
+	switch op {
+	case controlOpJoin:
+		return s.join.HandleAs(ctx, peer, stream)
+	case controlOpRosterSync:
+		return s.sync.HandleAs(ctx, peer, stream)
+	case controlOpRosterNotice:
+		return s.handleRosterNotice(peer, stream)
+	default:
+		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
+		return fmt.Errorf("relay: unknown control op 0x%02x", op)
+	}
+}
+
+// handleRosterNotice reads one roster-notice (op 0x03): an 8-byte
+// big-endian roster version. The notice only says "pull now"; the
+// version is informational (the pull re-checks it). The callback must
+// never block — it runs on this stream handler's goroutine.
+//
+// Admission: a notice is a pull trigger, not a join, so only roster
+// members may send one. The check runs BEFORE the version is read:
+// unlike roster-sync, no refusal frame is written here — the stream
+// is just closed — so refusing early cannot deadlock a client that
+// already wrote its 8 bytes on a synchronous transport.
+func (s *Server) handleRosterNotice(peer core.PeerID, stream Stream) error {
+	if !isAdmittedMember(s.Store, peer) {
+		s.logf("roster notice from non-member/revoked peer %x: refusing", peer)
+		return fmt.Errorf("relay: roster notice from non-member peer %x", peer)
+	}
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	var b [8]byte
+	_, err := io.ReadFull(stream, b[:])
+	clearReadDeadline(stream)
+	if err != nil {
+		return fmt.Errorf("relay: read roster notice: %w", err)
+	}
+	version := binary.BigEndian.Uint64(b[:])
+	if s.OnRosterNotice != nil {
+		s.OnRosterNotice(version)
+	}
+	return nil
+}
+
+// serveRelayedService dispatches a relayed 0x03 service stream (M5,
+// I2): the Forwarder terminated the relayed stream at the control
+// endpoint, which read the kind byte and hands the stream here with
+// the originator peer. The Phase 1 security invariant applies: a
+// relayed stream from a non-member is only ever forwarded here for a
+// join — service streams require roster membership, checked here on
+// the originator (the connection peer at this point is the relay).
+// Revocation is re-checked by the service dispatcher itself; this
+// gate is membership only, matching the control endpoint's contract
+// ("must check roster membership of `from` before serving any other
+// kind").
+func (s *Server) serveRelayedService(ctx context.Context, from core.PeerID, stream Stream) error {
+	if s.ServiceHandler == nil {
+		return fmt.Errorf("relay: no service handler for relayed service stream from %x", from)
+	}
+	if !isRosterMember(s.Store, from) {
+		s.logf("relayed service stream from non-member %x: refusing", from)
+		return fmt.Errorf("relay: relayed service stream from non-member %x", from)
+	}
+	s.ServiceHandler(ctx, from, stream)
+	return nil
 }

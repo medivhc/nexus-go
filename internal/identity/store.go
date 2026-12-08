@@ -25,10 +25,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 )
@@ -306,6 +308,81 @@ func (s *FileStore) IsRevoked(peer core.PeerID) bool {
 		return false
 	}
 	return rf.isRevoked(peer)
+}
+
+// ErrNoManager is returned by Manager when no manager has been recorded
+// yet (this device joined with a binary older than the roster sync, or
+// has never joined). The roster syncer treats it as "nothing to pull
+// from" and reports it; re-joining records the manager.
+var ErrNoManager = errors.New("identity: no manager recorded for this network; re-join to record it")
+
+// ManagerRecord is the persisted identity of the network manager: the
+// device the roster syncer pulls from (I2 Phase 1). PeerIDs and
+// addresses are not secrets (the roster itself lists them), so
+// manager.json is 0644 like roster.json.
+type ManagerRecord struct {
+	Peer  core.PeerID
+	Addrs []netip.AddrPort
+}
+
+// managerFile is the on-disk form of the manager record.
+type managerFile struct {
+	PeerID      string   `json:"peer_id"` // hex-encoded PeerID
+	Addrs       []string `json:"addrs"`
+	UpdatedUnix int64    `json:"updated_unix"`
+}
+
+// SetManager records the managing device (called by `nexus join` once the
+// join succeeds). The addresses are the last-known ones; the syncer
+// prefers the manager's current addresses from the local roster and
+// falls back to these.
+func (s *FileStore) SetManager(peer core.PeerID, addrs []netip.AddrPort) error {
+	if peer == (core.PeerID{}) {
+		return errors.New("identity: cannot record a zero manager PeerID")
+	}
+	strs := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		strs = append(strs, a.String())
+	}
+	f := &managerFile{
+		PeerID:      hex.EncodeToString(peer[:]),
+		Addrs:       strs,
+		UpdatedUnix: time.Now().Unix(),
+	}
+	data, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeFileAtomic(filepath.Join(s.dir, "manager.json"), data, 0o644)
+}
+
+// Manager returns the recorded managing device.
+func (s *FileStore) Manager() (ManagerRecord, error) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "manager.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ManagerRecord{}, ErrNoManager
+		}
+		return ManagerRecord{}, fmt.Errorf("identity: cannot read manager record: %w", err)
+	}
+	var f managerFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return ManagerRecord{}, fmt.Errorf("identity: manager record is corrupt: %w", err)
+	}
+	b, err := hex.DecodeString(f.PeerID)
+	if err != nil || len(b) != 32 {
+		return ManagerRecord{}, errors.New("identity: manager record has a bad peer id")
+	}
+	var rec ManagerRecord
+	copy(rec.Peer[:], b)
+	for _, a := range f.Addrs {
+		if ap, err := netip.ParseAddrPort(a); err == nil {
+			rec.Addrs = append(rec.Addrs, ap)
+		}
+	}
+	return rec, nil
 }
 
 // Revoked lists the revoked PeerIDs.

@@ -1,0 +1,844 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"sync"
+	"time"
+
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
+	"google.golang.org/protobuf/proto"
+)
+
+// Roster sync (I2 Phase 1, I2-TASK.md §1): the manager is the version
+// authority; members pull the roster from it.
+//
+// Wire: a 0x01 control stream carries one op byte after the kind byte
+// (see controlOp* below), then op-specific frames. Join (op 0x01) keeps
+// its existing layout, only prefixed by the op byte; the join handler
+// itself is unchanged (its first read is still the Handshake).
+//
+//	op 0x01 join         client -> Handshake, JoinRequest; manager ->
+//	                      status frame (JoinResponse or error)
+//	op 0x02 roster-sync  client -> 9-byte request frame
+//	                      [req 0x00=query | 0x01=pull]
+//	                      [8-byte big-endian client roster version]
+//	                      manager -> status frame:
+//	                      query: 8-byte big-endian manager version
+//	                      pull:  uvarint len + JoinResponse protobuf
+//	                             (roster, roster_version, root public
+//	                             key) + uvarint revoked-count +
+//	                             revoked-count x 32-byte PeerIDs
+//	op 0x03 roster-notice manager -> 8-byte big-endian new version, then
+//	                      close. The receiver pulls. A notice is a
+//	                      hint, not a delivery guarantee: the member's
+//	                      5-minute periodic pull is the convergence
+//	                      backstop.
+//
+// The pull response carries the revocation list alongside the roster
+// because JoinResponse has no revoked field: without it a member could
+// not tell "revoked" from "absent from the roster", and IsRevoked would
+// stay false for a revoked peer even after syncing.
+//
+// Trust boundary (unchanged from I1): roster entries carry no per-device
+// root signature (I4 item). Distribution trusts the manager's
+// authenticated QUIC channel. What the client does check: the pulled
+// root public key must match the one already stored (a roster from a
+// different network is refused), and a pulled version older than the
+// local version is refused, never written.
+//
+// Push shape (I2-TASK.md §1 allows pull-only if push cannot be done):
+// push IS implemented, as a dial-out notice from the manager
+// (RosterWatcher), not as a message on a standing connection — I1 has
+// no member→manager standing connection, so "currently connected
+// members" is empty in steady state and pushing on it would reach
+// nobody. A persistent bidirectional control channel is I4 work.
+const (
+	// controlOpJoin is the op byte for a join exchange on a 0x01 stream.
+	controlOpJoin byte = 0x01
+	// controlOpRosterSync is the op byte for a roster-sync exchange.
+	controlOpRosterSync byte = 0x02
+	// controlOpRosterNotice is the op byte for a "new roster version
+	// available" notice.
+	controlOpRosterNotice byte = 0x03
+)
+
+// syncReqKind distinguishes the two roster-sync requests.
+const (
+	// syncReqQuery asks only for the manager's roster version.
+	syncReqQuery byte = 0x00
+	// syncReqPull asks for the full roster (devices + version + root +
+	// revoked list).
+	syncReqPull byte = 0x01
+)
+
+// RosterSyncInterval is the member syncer's periodic pull cadence
+// (I2-TASK.md §1: 5 minutes). Basis: revocation convergence within 5
+// minutes without any push; shorter would dial the manager constantly
+// for a roster that changes rarely, longer would leave a revoked device
+// trusted for longer. The manager's best-effort notice (op 0x03) makes
+// the common case converge in seconds.
+const RosterSyncInterval = 5 * time.Minute
+
+// RosterWatchInterval is how often the manager's RosterWatcher polls
+// the local roster version for changes (CLI revoke runs in a separate
+// process, so the daemon can only notice it by polling). Basis: a
+// notice delayed by at most ~10s plus dial time; the poll is one small
+// file read, so 10s costs nothing.
+const RosterWatchInterval = 10 * time.Second
+
+// RosterNotifyDialTimeout bounds one manager→member notice dial.
+const RosterNotifyDialTimeout = 5 * time.Second
+
+// syncAttemptTimeout bounds one sync attempt (query or pull, dial
+// included) from the syncer's side.
+const syncAttemptTimeout = 30 * time.Second
+
+// relayJoinMarker is the establishment-frame payload a joiner sends
+// when it joins through a relay (see forward.go): one byte, 0x01. It
+// marks the stream as a first-join attempt so the first relay hop can
+// admit a requester that is not (yet) a roster member. The marker is
+// consumed at the first hop — the forwarder overwrites the payload
+// with the 32-byte originator stamp before forwarding — and it grants
+// passage only, never admission: the manager's JoinHandler still
+// decides on the join code. A marker on a non-join stream buys nothing:
+// the terminating endpoint serves join (0x01) to anyone but must check
+// roster membership before serving any other kind (see the control
+// endpoint's doc; today it refuses every non-0x01 kind outright).
+const relayJoinMarker byte = 0x01
+
+// RevocationLister is the optional Store extension listing revoked
+// PeerIDs. identity.FileStore implements it (Revoked).
+type RevocationLister interface {
+	Revoked() ([]core.PeerID, error)
+}
+
+// RosterApplier is the Store extension a roster sync writes through.
+// identity.FileStore implements it (ApplySyncedRoster).
+type RosterApplier interface {
+	ApplySyncedRoster(entry identity.RosterEntry, revoked []core.PeerID) error
+}
+
+// ManagerSource is the Store extension recording the network manager.
+// identity.FileStore implements it (Manager/SetManager).
+type ManagerSource interface {
+	Manager() (identity.ManagerRecord, error)
+}
+
+// writeControlOp writes one op byte after the stream kind byte.
+func writeControlOp(w io.Writer, op byte) error {
+	_, err := w.Write([]byte{op})
+	return err
+}
+
+// --- manager side: serve roster-sync requests ---
+
+// RosterSyncHandler serves op 0x02 roster-sync exchanges on the manager
+// (DESIGN M6, I2-TASK.md §1). Only the managing device serves them: the
+// check is "this store holds the root private key" (Store.Root
+// succeeds), so a member's daemon refuses sync requests instead of
+// serving its stale roster as if it were authoritative. The requester
+// must also be a roster member — a stranger must not be able to
+// enumerate the roster, and a revoked peer is refused here because it
+// is no longer a member.
+type RosterSyncHandler struct {
+	Store identity.Store
+	// Logger, if non-nil, receives one line per refused sync.
+	Logger interface {
+		Printf(format string, args ...any)
+	}
+}
+
+func (h *RosterSyncHandler) logf(format string, args ...any) {
+	if h.Logger != nil {
+		h.Logger.Printf(format, args...)
+	}
+}
+
+// Handle runs one sync exchange on stream, with the peer taken from the
+// QUIC connection. HandleAs takes the peer directly (relayed path: the
+// connection's peer is the relay, the requester is the originator).
+func (h *RosterSyncHandler) Handle(ctx context.Context, conn Conn, stream Stream) error {
+	peer, err := conn.PeerID()
+	if err != nil {
+		return fmt.Errorf("roster-sync: unauthenticated peer: %w", err)
+	}
+	return h.HandleAs(ctx, peer, stream)
+}
+
+// HandleAs is Handle with the peer identity supplied directly.
+//
+// Admission timing (deliberate, not an oversight): the request frame
+// is read BEFORE the membership/manager checks below. The exchange
+// is client-writes-request -> server-writes-status; refusing before
+// the read would deadlock a client that already wrote its request on
+// a synchronous transport (a net.Pipe in tests, a QUIC stream with a
+// full buffer in production), because the server's refusal frame
+// would block until the client reads — and the client is blocked
+// writing. The frame is bounded (16 MiB max, 30s deadline) and no
+// service is touched before admission passes, so reading first costs
+// nothing. Contrast: 0x02 terminal checks before its first frame —
+// its client reads the refusal without having to send a request
+// first (on a real QUIC stream the request is buffered anyway; a
+// write-then-read client on a zero-buffer net.Pipe would deadlock
+// there, which the terminal admission test notes as a test artefact,
+// not a protocol bug) — 0x03 service reads its header first for the
+// same net.Pipe reason as here, 0x01 HTTP is checked after a
+// one-byte peek but before any HTTP parsing (dispatchControl), and
+// roster-notice (op 0x03) is checked before its 8-byte version is
+// read because it writes no refusal frame at all — closing the
+// stream is the refusal.
+func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Stream) error {
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	req, err := ReadRawFrame(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		return fmt.Errorf("roster-sync: read request: %w", err)
+	}
+	if len(req) != 9 || (req[0] != syncReqQuery && req[0] != syncReqPull) {
+		return h.fail(stream, peer, errors.New("roster-sync: malformed request (want 9 bytes: kind + 8-byte version)"))
+	}
+
+	// Manager-only: a member serves nothing but a refusal.
+	if _, err := h.Store.Root(); err != nil {
+		return h.fail(stream, peer, errors.New("roster-sync: this device is not the manager"))
+	}
+	if !isRosterMember(h.Store, peer) {
+		return h.fail(stream, peer, errors.New("roster-sync: requester is not a roster member"))
+	}
+
+	roster, err := h.Store.Roster()
+	if err != nil {
+		return h.fail(stream, peer, fmt.Errorf("roster-sync: read roster: %w", err))
+	}
+	version := rosterVersion(h.Store, roster)
+
+	if req[0] == syncReqQuery {
+		var body [8]byte
+		binary.BigEndian.PutUint64(body[:], version)
+		return h.answer(stream, peer, body[:])
+	}
+
+	// Pull: the response is the JoinResponse the joiner already gets
+	// (roster + version + root), plus the revocation list the proto
+	// cannot carry.
+	self, ok := findRoster(h.Store, peer)
+	if !ok {
+		return h.fail(stream, peer, errors.New("roster-sync: requester is not in the roster"))
+	}
+	root, err := h.Store.Root()
+	if err != nil {
+		return h.fail(stream, peer, fmt.Errorf("roster-sync: read root: %w", err))
+	}
+	resp := &nexusv1.JoinResponse{
+		Self:          deviceToProto(self),
+		RootPublicKey: []byte(root.Public),
+		Roster:        devicesToProto(roster),
+		RosterVersion: version,
+	}
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		return h.fail(stream, peer, fmt.Errorf("roster-sync: marshal response: %w", err))
+	}
+	var revoked []core.PeerID
+	if rl, ok := h.Store.(RevocationLister); ok {
+		revoked, _ = rl.Revoked() // a list read failure degrades to
+		// "no revocations known", never to refusing the sync
+	}
+	var body bytes.Buffer
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(respBytes)))
+	body.Write(lenBuf[:n])
+	body.Write(respBytes)
+	n = binary.PutUvarint(lenBuf[:], uint64(len(revoked)))
+	body.Write(lenBuf[:n])
+	for _, p := range revoked {
+		body.Write(p[:])
+	}
+	return h.answer(stream, peer, body.Bytes())
+}
+
+// fail refuses the sync with a reason frame (bounded write, as in the
+// join handler).
+func (h *RosterSyncHandler) fail(stream Stream, peer core.PeerID, err error) error {
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
+	_ = WriteStatusFrame(stream, false, []byte(err.Error()))
+	clearWriteDeadline(stream)
+	h.logf("roster-sync refused peer=%x: %v", peer, err)
+	return err
+}
+
+// answer sends an ok status frame with body (bounded write).
+func (h *RosterSyncHandler) answer(stream Stream, peer core.PeerID, body []byte) error {
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
+	err := WriteStatusFrame(stream, true, body)
+	clearWriteDeadline(stream)
+	if err != nil {
+		return fmt.Errorf("roster-sync: write response: %w", err)
+	}
+	return nil
+}
+
+// --- member side: fetch from the manager ---
+
+// RosterFetch is one pulled roster: the entry to persist (Self is this
+// device as the manager records it) plus the manager's revocation list.
+type RosterFetch struct {
+	Version uint64
+	Entry   identity.RosterEntry
+	Revoked []core.PeerID
+}
+
+// dialManagerForSync dials the manager for a sync exchange: direct
+// first, then via the relay pool when a direct dial fails and a pool is
+// available (same fallback shape as the join path).
+func dialManagerForSync(ctx context.Context, tr Transport, pool *PoolImpl, peer core.PeerID, addrs []netip.AddrPort) (Conn, error) {
+	conn, err := tr.Dial(ctx, peer, addrs)
+	if err == nil {
+		return conn, nil
+	}
+	directErr := err
+	if pool == nil {
+		return nil, fmt.Errorf("roster-sync: dial manager: %w", directErr)
+	}
+	relayConn, _, err := pool.DialViaAny(ctx, peer)
+	if err != nil {
+		return nil, fmt.Errorf("roster-sync: dial manager: direct failed (%v) and relay fallback failed (%w)", directErr, err)
+	}
+	return relayConn, nil
+}
+
+// openSyncStream opens a 0x01 stream and writes the sync op byte. The
+// caller writes the request frame and reads the status frame.
+func openSyncStream(conn Conn) (Stream, error) {
+	stream, err := conn.OpenStream(transport.StreamControl)
+	if err != nil {
+		return nil, fmt.Errorf("roster-sync: open control stream: %w", err)
+	}
+	if err := WriteKind(stream, byte(transport.StreamControl)); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("roster-sync: write stream kind: %w", err)
+	}
+	if err := writeControlOp(stream, controlOpRosterSync); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("roster-sync: write control op: %w", err)
+	}
+	return stream, nil
+}
+
+// FetchManagerVersion asks the manager for its roster version (the
+// cheap query that precedes a pull).
+func FetchManagerVersion(ctx context.Context, tr Transport, pool *PoolImpl, peer core.PeerID, addrs []netip.AddrPort) (uint64, error) {
+	conn, err := dialManagerForSync(ctx, tr, pool, peer, addrs)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	stream, err := openSyncStream(conn)
+	if err != nil {
+		return 0, err
+	}
+	defer stream.Close()
+	var req [9]byte
+	req[0] = syncReqQuery
+	if err := WriteRawFrame(stream, req[:]); err != nil {
+		return 0, fmt.Errorf("roster-sync: write query: %w", err)
+	}
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	body, err := ReadStatusFrame(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		return 0, fmt.Errorf("roster-sync: manager refused query: %w", err)
+	}
+	if len(body) != 8 {
+		return 0, fmt.Errorf("roster-sync: bad version response (%d bytes, want 8)", len(body))
+	}
+	return binary.BigEndian.Uint64(body), nil
+}
+
+// FetchManagerRoster pulls the full roster from the manager.
+func FetchManagerRoster(ctx context.Context, tr Transport, pool *PoolImpl, peer core.PeerID, addrs []netip.AddrPort, self core.PeerID) (*RosterFetch, error) {
+	conn, err := dialManagerForSync(ctx, tr, pool, peer, addrs)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	stream, err := openSyncStream(conn)
+	if err != nil {
+		return nil, err
+	}
+	defer stream.Close()
+	var req [9]byte
+	req[0] = syncReqPull
+	if err := WriteRawFrame(stream, req[:]); err != nil {
+		return nil, fmt.Errorf("roster-sync: write pull request: %w", err)
+	}
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	body, err := ReadStatusFrame(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		return nil, fmt.Errorf("roster-sync: manager refused pull: %w", err)
+	}
+	return parsePullResponse(body, self, peer)
+}
+
+// parsePullResponse decodes a pull body: uvarint len + JoinResponse +
+// uvarint revoked-count + revoked-count x 32-byte PeerIDs.
+func parsePullResponse(body []byte, self, manager core.PeerID) (*RosterFetch, error) {
+	r := bytes.NewReader(body)
+	respLen, err := binary.ReadUvarint(r)
+	if err != nil {
+		return nil, fmt.Errorf("roster-sync: bad pull response (length): %w", err)
+	}
+	if respLen > uint64(len(body)) {
+		return nil, fmt.Errorf("roster-sync: bad pull response (roster length %d exceeds body)", respLen)
+	}
+	respBytes := make([]byte, respLen)
+	if _, err := io.ReadFull(r, respBytes); err != nil {
+		return nil, fmt.Errorf("roster-sync: bad pull response (roster): %w", err)
+	}
+	var resp nexusv1.JoinResponse
+	if err := proto.Unmarshal(respBytes, &resp); err != nil {
+		return nil, fmt.Errorf("roster-sync: bad pull response (roster proto): %w", err)
+	}
+	count, err := binary.ReadUvarint(r)
+	if err != nil {
+		return nil, fmt.Errorf("roster-sync: bad pull response (revoked count): %w", err)
+	}
+	// Bound the count by the bytes actually left: each revoked entry
+	// is 32 bytes, so more entries than fit cannot be real. Without
+	// this, a huge count from a damaged/malicious manager response
+	// would panic (make with an out-of-range cap) or OOM the daemon.
+	// Nothing is pre-allocated by count: entries are appended as
+	// they are read.
+	if count > uint64(r.Len())/32 {
+		return nil, fmt.Errorf("roster-sync: bad pull response (revoked count %d exceeds %d remaining bytes)", count, r.Len())
+	}
+	revoked := make([]core.PeerID, 0, min(count, uint64(r.Len())/32))
+	for i := uint64(0); i < count; i++ {
+		var p core.PeerID
+		if _, err := io.ReadFull(r, p[:]); err != nil {
+			return nil, fmt.Errorf("roster-sync: bad pull response (revoked entry %d): %w", i, err)
+		}
+		revoked = append(revoked, p)
+	}
+	entry, err := toRosterEntry(&resp, self, manager)
+	if err != nil {
+		return nil, fmt.Errorf("roster-sync: bad pull response: %w", err)
+	}
+	entry.Manager = manager
+	return &RosterFetch{Version: resp.GetRosterVersion(), Entry: *entry, Revoked: revoked}, nil
+}
+
+// --- one-shot refresh (CLI + syncer share it) ---
+
+// SyncResult is the outcome of one refresh attempt.
+type SyncResult struct {
+	// Current is true when the local roster was already at the
+	// manager's version (query only, no pull).
+	Current bool
+	// Version is the manager's roster version after the attempt.
+	Version uint64
+	// Devices is the device count of the roster now held locally.
+	Devices int
+	// NewlyRevoked lists peers the fetched revocation list names that
+	// the local list did not (empty when Current, or when nothing new
+	// was revoked). The caller terminates live connections from them.
+	NewlyRevoked []core.PeerID
+}
+
+// resolveManagerAddrs returns the manager's current addresses: the
+// local roster's entry for the manager first (it tracks the manager
+// re-joining with new addresses), the persisted record's addresses as
+// fallback.
+func resolveManagerAddrs(store identity.Store, rec identity.ManagerRecord) []netip.AddrPort {
+	if roster, err := store.Roster(); err == nil {
+		for _, d := range roster {
+			if d.PeerID == rec.Peer && len(d.Addrs) > 0 {
+				return append([]netip.AddrPort(nil), d.Addrs...)
+			}
+		}
+	}
+	return append([]netip.AddrPort(nil), rec.Addrs...)
+}
+
+// RefreshOnce performs one roster refresh against the manager recorded
+// in the store: version query, then a pull only when the manager is
+// newer, then apply. A failure returns an error and leaves the local
+// roster untouched — the caller keeps the last known roster and reports
+// the failure, it never silently pretends the sync happened.
+//
+// The caller supplies a transport (relay.Transport), the store (which
+// must implement ManagerSource to name the manager and RosterApplier
+// to persist the pull), an optional relay pool for fallback, and the
+// local PeerID.
+func RefreshOnce(ctx context.Context, tr Transport, store identity.Store, pool *PoolImpl, self core.PeerID) (SyncResult, error) {
+	ms, ok := store.(ManagerSource)
+	if !ok {
+		return SyncResult{}, errors.New("roster-sync: this store records no manager (re-join to record it)")
+	}
+	rec, err := ms.Manager()
+	if err != nil {
+		return SyncResult{}, fmt.Errorf("roster-sync: no manager recorded: %w", err)
+	}
+	addrs := resolveManagerAddrs(store, rec)
+	if len(addrs) == 0 {
+		return SyncResult{}, fmt.Errorf("roster-sync: manager %x has no addresses to dial", rec.Peer)
+	}
+	ctx, cancel := context.WithTimeout(ctx, syncAttemptTimeout)
+	defer cancel()
+
+	mgrVersion, err := FetchManagerVersion(ctx, tr, pool, rec.Peer, addrs)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	roster, err := store.Roster()
+	if err != nil {
+		return SyncResult{}, fmt.Errorf("roster-sync: read local roster: %w", err)
+	}
+	localVersion := rosterVersion(store, roster)
+	if mgrVersion <= localVersion {
+		return SyncResult{Current: true, Version: localVersion, Devices: len(roster)}, nil
+	}
+
+	fetch, err := FetchManagerRoster(ctx, tr, pool, rec.Peer, addrs, self)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	applier, ok := store.(RosterApplier)
+	if !ok {
+		return SyncResult{}, errors.New("roster-sync: this store cannot apply a synced roster")
+	}
+	oldRevoked := revokedSet(store)
+	if err := applier.ApplySyncedRoster(fetch.Entry, fetch.Revoked); err != nil {
+		return SyncResult{}, fmt.Errorf("roster-sync: apply pulled roster: %w", err)
+	}
+	var newly []core.PeerID
+	for _, p := range fetch.Revoked {
+		if !oldRevoked[p] {
+			newly = append(newly, p)
+		}
+	}
+	return SyncResult{Version: fetch.Version, Devices: len(fetch.Entry.Roster), NewlyRevoked: newly}, nil
+}
+
+// revokedSet reads the store's revocation list when it exposes one;
+// a store without the list reports an empty set (the caller then treats
+// every fetched revocation as new, which only ever over-terminates).
+func revokedSet(store identity.Store) map[core.PeerID]bool {
+	out := map[core.PeerID]bool{}
+	if rl, ok := store.(RevocationLister); ok {
+		if list, err := rl.Revoked(); err == nil {
+			for _, p := range list {
+				out[p] = true
+			}
+		}
+	}
+	return out
+}
+
+// --- sync status (daemon -> sync.json -> `nexus devices`) ---
+
+// SyncStatus is the syncer's last-attempt record, written to
+// ~/.nexus/sync.json by the daemon (via OnStatus) so `nexus devices`
+// can show roster freshness without an IPC channel to the daemon.
+// ManagerHex is the hex PeerID of the manager that was contacted (empty
+// when no manager is recorded).
+type SyncStatus struct {
+	Version      uint64 `json:"version"`
+	LastSyncUnix int64  `json:"last_sync_unix"`
+	LastError    string `json:"last_error,omitempty"`
+	ManagerHex   string `json:"manager_peer_id,omitempty"`
+}
+
+// --- member daemon syncer ---
+
+// Syncer pulls the roster from the manager on start, every Interval,
+// and whenever Trigger is called (manual refresh, roster notice, or a
+// connection from the manager). It never fails the daemon: a failed
+// attempt is logged, recorded in the status, and retried next time;
+// the last known roster stays in place.
+type Syncer struct {
+	Transport Transport
+	Store     identity.Store
+	Pool      *PoolImpl
+	Self      core.PeerID
+	// Interval is the periodic cadence; zero means RosterSyncInterval.
+	Interval time.Duration
+	// Logger, if non-nil, receives one line per attempt outcome.
+	Logger interface {
+		Printf(format string, args ...any)
+	}
+	// OnRevoked, when set, is called after a successful pull that
+	// newly revokes peers, so the daemon can terminate their live
+	// connections (I2-TASK.md §1 (b)). It runs on the syncer's
+	// goroutine and must not block long.
+	OnRevoked func(peers []core.PeerID)
+	// OnStatus, when set, is called after every attempt with the new
+	// status (the daemon persists it to sync.json).
+	OnStatus func(SyncStatus)
+
+	mu        sync.Mutex
+	status    SyncStatus
+	triggerCh chan struct{}
+	once      sync.Once
+}
+
+func (s *Syncer) logf(format string, args ...any) {
+	if s.Logger != nil {
+		s.Logger.Printf(format, args...)
+	}
+}
+
+func (s *Syncer) interval() time.Duration {
+	if s.Interval > 0 {
+		return s.Interval
+	}
+	return RosterSyncInterval
+}
+
+func (s *Syncer) init() {
+	s.once.Do(func() {
+		s.triggerCh = make(chan struct{}, 1)
+	})
+}
+
+// Status returns the last-attempt record.
+func (s *Syncer) Status() SyncStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status
+}
+
+// Trigger requests an immediate pull. It never blocks: concurrent
+// triggers coalesce into one pending pull.
+func (s *Syncer) Trigger() {
+	s.init()
+	select {
+	case s.triggerCh <- struct{}{}:
+	default:
+	}
+}
+
+// Run pulls immediately, then every Interval and on every Trigger,
+// until ctx ends. A manager with no recorded identity makes every
+// attempt fail fast with the recorded error; Run keeps polling (a
+// later re-join records the manager and the next attempt succeeds).
+func (s *Syncer) Run(ctx context.Context) {
+	s.init()
+	s.syncOnce(ctx)
+	ticker := time.NewTicker(s.interval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.syncOnce(ctx)
+		case <-s.triggerCh:
+			s.syncOnce(ctx)
+		}
+	}
+}
+
+// SyncOnce runs one refresh attempt and records the outcome.
+func (s *Syncer) SyncOnce(ctx context.Context) {
+	s.init()
+	s.syncOnce(ctx)
+}
+
+func (s *Syncer) syncOnce(ctx context.Context) {
+	res, err := RefreshOnce(ctx, s.Transport, s.Store, s.Pool, s.Self)
+	s.mu.Lock()
+	if err != nil {
+		s.status.LastError = err.Error()
+		s.logf("roster sync failed (keeping last known roster): %v", err)
+	} else {
+		s.status.Version = res.Version
+		s.status.LastSyncUnix = time.Now().Unix()
+		s.status.LastError = ""
+		if ms, ok := s.Store.(ManagerSource); ok {
+			if rec, rerr := ms.Manager(); rerr == nil {
+				s.status.ManagerHex = hex.EncodeToString(rec.Peer[:])
+			}
+		}
+		if res.Current {
+			s.logf("roster sync: already current at version %d", res.Version)
+		} else {
+			s.logf("roster sync: pulled version %d (%d devices)", res.Version, res.Devices)
+		}
+	}
+	st := s.status
+	s.mu.Unlock()
+	if s.OnStatus != nil {
+		s.OnStatus(st)
+	}
+	if err == nil && len(res.NewlyRevoked) > 0 && s.OnRevoked != nil {
+		s.OnRevoked(res.NewlyRevoked)
+	}
+}
+
+// --- manager-side watcher: push notices + terminate revoked ---
+
+// RosterWatcher runs on the managing device only (Run returns
+// immediately elsewhere). It polls the local roster version; when the
+// version changes it (a) terminates live connections from newly
+// revoked peers and (b) best-effort dials every other member with a
+// roster-notice (op 0x03) so members pull promptly instead of waiting
+// for their next periodic pull. The version poll is the only way the
+// daemon learns about `nexus revoke`, which edits the roster file from
+// a separate process.
+//
+// A notice is a hint, not a guarantee: a member that is offline, or
+// whose dial fails, still converges on its next periodic pull.
+type RosterWatcher struct {
+	Transport Transport
+	Store     identity.Store
+	Self      core.PeerID
+	// Terminate, when set, closes live connections from the given
+	// peers (the daemon wires Server.TerminatePeers).
+	Terminate func(peers []core.PeerID)
+	// PollInterval is the version-poll cadence; zero means
+	// RosterWatchInterval.
+	PollInterval time.Duration
+	// DialTimeout bounds one notice dial; zero means
+	// RosterNotifyDialTimeout.
+	DialTimeout time.Duration
+	// Logger, if non-nil, receives one line per version change and
+	// per failed notice.
+	Logger interface {
+		Printf(format string, args ...any)
+	}
+}
+
+func (w *RosterWatcher) logf(format string, args ...any) {
+	if w.Logger != nil {
+		w.Logger.Printf(format, args...)
+	}
+}
+
+func (w *RosterWatcher) pollInterval() time.Duration {
+	if w.PollInterval > 0 {
+		return w.PollInterval
+	}
+	return RosterWatchInterval
+}
+
+func (w *RosterWatcher) dialTimeout() time.Duration {
+	if w.DialTimeout > 0 {
+		return w.DialTimeout
+	}
+	return RosterNotifyDialTimeout
+}
+
+// Run watches until ctx ends. On a non-managing device it logs once and
+// returns: only the manager has a roster to push.
+func (w *RosterWatcher) Run(ctx context.Context) {
+	if _, err := w.Store.Root(); err != nil {
+		w.logf("roster watcher idle: this device is not the manager")
+		return
+	}
+	ticker := time.NewTicker(w.pollInterval())
+	defer ticker.Stop()
+	lastVersion, lastRevoked := w.snapshot()
+	w.logf("roster watcher started: baseline version %d", lastVersion)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		version, revoked := w.snapshot()
+		if version == lastVersion {
+			continue
+		}
+		w.logf("roster changed: version %d -> %d", lastVersion, version)
+		var newly []core.PeerID
+		for p := range revoked {
+			if !lastRevoked[p] {
+				newly = append(newly, p)
+			}
+		}
+		if len(newly) > 0 && w.Terminate != nil {
+			w.Terminate(newly)
+		}
+		lastVersion, lastRevoked = version, revoked
+		w.notifyAll(ctx, version)
+	}
+}
+
+// snapshot reads the current roster version and revocation set.
+func (w *RosterWatcher) snapshot() (uint64, map[core.PeerID]bool) {
+	roster, err := w.Store.Roster()
+	if err != nil {
+		return 0, map[core.PeerID]bool{}
+	}
+	return rosterVersion(w.Store, roster), revokedSet(w.Store)
+}
+
+// notifyAll dials every roster member except self and sends the
+// version notice, concurrently. Each dial is bounded and best-effort:
+// a failure is logged, never fatal, never retried here — the member's
+// periodic pull is the backstop.
+func (w *RosterWatcher) notifyAll(ctx context.Context, version uint64) {
+	roster, err := w.Store.Roster()
+	if err != nil {
+		w.logf("roster notice: cannot read roster: %v", err)
+		return
+	}
+	var wg sync.WaitGroup
+	for _, d := range roster {
+		if d.PeerID == w.Self || len(d.Addrs) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func(dev core.Device) {
+			defer wg.Done()
+			w.notifyOne(ctx, dev, version)
+		}(d)
+	}
+	wg.Wait()
+}
+
+func (w *RosterWatcher) notifyOne(ctx context.Context, dev core.Device, version uint64) {
+	dctx, cancel := context.WithTimeout(ctx, w.dialTimeout())
+	defer cancel()
+	conn, err := w.Transport.Dial(dctx, dev.PeerID, dev.Addrs)
+	if err != nil {
+		w.logf("roster notice to %x failed (dial): %v", dev.PeerID, err)
+		return
+	}
+	defer conn.Close()
+	stream, err := conn.OpenStream(transport.StreamControl)
+	if err != nil {
+		w.logf("roster notice to %x failed (open stream): %v", dev.PeerID, err)
+		return
+	}
+	defer stream.Close()
+	if err := WriteKind(stream, byte(transport.StreamControl)); err != nil {
+		w.logf("roster notice to %x failed (write kind): %v", dev.PeerID, err)
+		return
+	}
+	if err := writeControlOp(stream, controlOpRosterNotice); err != nil {
+		w.logf("roster notice to %x failed (write op): %v", dev.PeerID, err)
+		return
+	}
+	var body [8]byte
+	binary.BigEndian.PutUint64(body[:], version)
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
+	_, err = stream.Write(body[:])
+	clearWriteDeadline(stream)
+	if err != nil {
+		w.logf("roster notice to %x failed (write version): %v", dev.PeerID, err)
+		return
+	}
+}

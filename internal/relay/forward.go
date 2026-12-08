@@ -38,13 +38,35 @@ type Endpoint interface {
 // sends it empty, and each relay stamps in the originator it resolved
 // (a 32-byte PeerID) before forwarding, so the terminating node learns
 // who the stream is from — its QUIC peer is only the previous hop. An
-// empty payload means the immediate peer is the originator. The payload
-// is believed only after the membership checks pass (a non-member's
-// frame is refused first), so a non-member cannot forge an originator.
+// empty payload means the immediate peer is the originator. Since the
+// I2 review-1 fix (Mj1) a 32-byte stamp is believed ONLY from a
+// relay-capable immediate peer (roster caps relay=1): a non-relay
+// member's stamp is ignored and the originator is forced to the
+// authenticated peer.
+//
+// Honest boundary — Mj1 is still OPEN, the gate does not discriminate
+// in production today: DefaultCaps() gives EVERY member relay=1, so
+// a forged stamp from any member is still believed. The gate is real
+// logic (TestForwarderIgnoresForgedOriginatorFromMember proves it
+// with synthetic caps), but it only bites once roster caps actually
+// differentiate relay capability. Until the I4 verifiable-stamp
+// protocol lands, a member CAN impersonate another member over a
+// relay, and TerminatePeer attribution can be evaded that way. A
+// literal "always force originator = requester" would break multi-hop
+// relaying and first-join-via-relay (on the second hop the immediate
+// peer IS the relay), so the gate stays as the least-bad interim
+// shape — not as a fix.
 //
 // Admission (R129): the requester AND the target must both be roster
 // members. A non-member request is refused (status frame + log line) and
 // the stream is closed; nothing is forwarded.
+//
+// Exception (I2 Phase 1, first join via relay): a non-member requester
+// carrying the join marker (establishment payload [0x01]) is forwarded
+// when the target is a member. The marker grants passage only: the
+// terminating endpoint serves the join exchange, and the manager's
+// JoinHandler still decides admission on the join code. See Handle for
+// the invariant later endpoints (M4/M5) must uphold.
 //
 // A stream addressed to this node terminates at Endpoint. Any other target
 // is dialed (one hop); the downstream leg is established (its own ack)
@@ -97,31 +119,72 @@ func (f *Forwarder) Handle(ctx context.Context, conn Conn, stream Stream) error 
 	copy(target[:], fr.GetTargetPeerId())
 
 	if !isRosterMember(f.Store, requester) {
-		return f.refuse(stream, requester, "requester is not a roster member")
+		// First-join exception (I2 Phase 1): a requester that is not
+		// (yet) a roster member may still relay a JOIN attempt to a
+		// roster member, when the establishment frame carries the
+		// join marker (relayJoinMarker, one byte 0x01). The marker
+		// is consumed at this first hop — the originator stamp below
+		// overwrites the payload — and it grants passage only, never
+		// admission: the terminating endpoint serves join (0x01) to
+		// anyone, but the manager's JoinHandler still decides on the
+		// join code, and a non-manager target refuses for lack of a
+		// root key. Without the marker a non-member is refused as
+		// before.
+		//
+		// Security invariant for later iterations (M4/M5): the
+		// endpoint that terminates a relayed stream MUST check roster
+		// membership of `from` before serving any non-join kind
+		// (0x02 terminal, 0x03 service, ...). The marker lets the
+		// stream reach the target; it must never become a free pass
+		// to a non-join handler. Today the control endpoint refuses
+		// every non-0x01 kind outright, so the invariant holds by
+		// construction.
+		if len(fr.GetPayload()) != 1 || fr.GetPayload()[0] != relayJoinMarker {
+			return f.refuse(stream, requester, "requester is not a roster member")
+		}
+		f.logf("relayed join attempt from non-member %x to %x", requester, target)
 	}
 	if !isRosterMember(f.Store, target) {
 		return f.refuse(stream, requester, "target is not a roster member")
 	}
 
 	// Originator: the device this relayed stream ultimately comes from.
-	// The next hop's QUIC peer is this relay, not the originator, so the
-	// originator travels in the establishment frame's payload: a 32-byte
-	// payload names it, an empty (or other-length) payload means the
-	// immediate peer is the originator. This is a convention on the
-	// existing payload field, not a frame-format change — dialVia writes
-	// an empty payload, and the first relay stamps the originator in.
+	// The rule is "only a relay may stamp": a 32-byte payload is
+	// believed ONLY when the authenticated immediate peer is itself a
+	// relay (its roster entry carries caps relay=1) — i.e. this frame
+	// was stamped by a previous hop forwarding someone else's stream,
+	// which is how a multi-hop originator reaches the terminating
+	// node (and how a first join via relay reaches the manager with
+	// the joiner's identity, not the relay's). In every other case
+	// the originator is forced to the authenticated immediate peer
+	// (requester) and a client-supplied 32-byte stamp is ignored: a
+	// member could otherwise stamp another member's PeerID and have
+	// the terminating node attribute the stream to that member
+	// (session Owner, TerminatePeer, roster-sync caller identity).
+	// "No gates after entry" (SCOPE §2) means no roles/approvals
+	// inside the network — it does not mean members may impersonate
+	// each other.
 	//
-	// Trust boundary: the payload is believed only because the
-	// membership checks above already passed — a frame from a
-	// non-member is refused before its payload is ever read as an
-	// identity, so a non-member cannot forge another device's
-	// originator. A member could claim another member's identity in
-	// the stamp, but members are trusted inside the network (SCOPE
-	// §2: no gates after entry), and the relay's attestation is
-	// trusted exactly as far as the relay itself is.
+	// Residual trust (honest boundary): a relay-capable member
+	// stamping a false originator is still believed, because a relay
+	// is trusted to attest the originator it forwards — that is the
+	// relay trust model itself. Telling a relay's stamp from a
+	// relay-capable member's forgery needs a verifiable stamp in the
+	// RelayFrame protocol (I4 item). In production today there are
+	// no non-relay members at all (DefaultCaps gives every member
+	// relay=1), so this rule closes the hole for nobody yet — it is
+	// interim shape, kept so multi-hop relaying and
+	// first-join-via-relay keep working until the I4 protocol
+	// arrives. A literal "always force originator = requester"
+	// would break both: on the second hop the immediate peer IS the
+	// relay, so the manager would roster the relay as the joiner.
 	originator := requester
 	if len(fr.GetPayload()) == 32 {
-		copy(originator[:], fr.GetPayload())
+		if dev, ok := findRoster(f.Store, requester); ok && dev.Caps["relay"] == "1" {
+			copy(originator[:], fr.GetPayload())
+		} else {
+			f.logf("relay: ignoring originator stamp from non-relay requester %x", requester)
+		}
 	}
 	// Stamp the resolved originator into the frame the next hop sees,
 	// so it can resolve the same identity (a re-marshal of the frame

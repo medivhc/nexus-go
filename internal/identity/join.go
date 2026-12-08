@@ -283,6 +283,7 @@ func (s *FileStore) Join(code string) (RosterEntry, error) {
 		Root:    ed25519.PublicKey(rootPub),
 		Roster:  roster,
 		Version: version,
+		Manager: s.selfID, // a local join runs on the managing device itself
 	}, nil
 }
 
@@ -306,6 +307,9 @@ func Join(code string) (RosterEntry, error) {
 // trusts the rendezvous channel (M6 delivers the entry over the
 // manager's authenticated QUIC connection). If the frozen RosterEntry
 // later gains signatures, verify them here before persisting.
+//
+// Revocations already recorded locally are preserved: a join must never
+// un-revoke a peer this device already knows is revoked.
 func (s *FileStore) ApplyJoinResult(entry RosterEntry) error {
 	if len(entry.Root) != ed25519.PublicKeySize {
 		return errors.New("identity: join result has no root public key")
@@ -315,6 +319,68 @@ func (s *FileStore) ApplyJoinResult(entry RosterEntry) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	old, err := s.loadRosterLocked()
+	if err != nil {
+		return err
+	}
+	return s.applyRosterLocked(entry, old.Revoked)
+}
+
+// ApplySyncedRoster persists a roster pulled from the manager by the
+// roster syncer (I2 Phase 1). It is ApplyJoinResult plus two sync-only
+// rules:
+//
+//   - No rollback: a manager version older than the local version is
+//     refused, not written. A manager whose state was restored from an
+//     old backup must not drag members backwards; an operator fixes
+//     that on the manager instead.
+//   - Revocation merge: the revocation list stored is the union of the
+//     manager's list and whatever this device already recorded.
+//     Revocation is permanent — there is no un-revoke operation — so
+//     the union can only grow, never shrink, either side's knowledge.
+//
+// The root check is the same as ApplyJoinResult: the synced root public
+// key must match the one already stored (or be stored, when this device
+// has none yet); a roster from a different network is refused. Per-entry
+// root signatures are still absent (I4 item), so the synced roster is
+// trusted exactly as far as the manager's authenticated QUIC channel.
+func (s *FileStore) ApplySyncedRoster(entry RosterEntry, revoked []core.PeerID) error {
+	if len(entry.Root) != ed25519.PublicKeySize {
+		return errors.New("identity: synced roster has no root public key")
+	}
+	if entry.Self.PeerID != s.selfID {
+		return errors.New("identity: synced roster is for a different device")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, err := s.loadRosterLocked()
+	if err != nil {
+		return err
+	}
+	if entry.Version < old.Version {
+		return fmt.Errorf("identity: synced roster version %d is older than local version %d; refusing to roll back", entry.Version, old.Version)
+	}
+	merged := append([]string(nil), old.Revoked...)
+	seen := make(map[string]bool, len(merged))
+	for _, h := range merged {
+		seen[h] = true
+	}
+	for _, p := range revoked {
+		h := hex.EncodeToString(p[:])
+		if !seen[h] {
+			seen[h] = true
+			merged = append(merged, h)
+		}
+	}
+	return s.applyRosterLocked(entry, merged)
+}
+
+// applyRosterLocked is the shared persist step of ApplyJoinResult and
+// ApplySyncedRoster (caller holds s.mu): store the root public key
+// (refusing a different network's root), then replace the roster with
+// entry's devices and version, keep revoked exactly as given, and append
+// the local self entry when the received roster lacks it.
+func (s *FileStore) applyRosterLocked(entry RosterEntry, revoked []string) error {
 	existing, err := s.loadRootLocked()
 	switch {
 	case err == nil && len(existing.Private) != 0:
@@ -339,7 +405,11 @@ func (s *FileStore) ApplyJoinResult(entry RosterEntry) error {
 	default:
 		return err
 	}
-	rf := &rosterFile{Version: entry.Version, Devices: append([]core.Device(nil), entry.Roster...)}
+	rf := &rosterFile{
+		Version: entry.Version,
+		Devices: append([]core.Device(nil), entry.Roster...),
+		Revoked: append([]string(nil), revoked...),
+	}
 	found := false
 	for _, d := range rf.Devices {
 		if d.PeerID == s.selfID {
@@ -348,10 +418,6 @@ func (s *FileStore) ApplyJoinResult(entry RosterEntry) error {
 	}
 	if !found {
 		rf.Devices = append(rf.Devices, entry.Self)
-	}
-	// Preserve any revocations already recorded locally.
-	if old, err := s.loadRosterLocked(); err == nil {
-		rf.Revoked = old.Revoked
 	}
 	return s.saveRosterLocked(rf)
 }

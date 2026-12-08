@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -73,8 +74,130 @@ func TestRelayToNonRosterTargetRefused(t *testing.T) {
 	}
 }
 
-// TestForwarderRefusalLogged checks the R129 log line directly against a
-// Forwarder wired to a capturing logger (no server involved).
+// captureEndpoint records the originator (`from`) the Forwarder
+// terminated a relayed stream with.
+type captureEndpoint struct {
+	ch chan core.PeerID
+}
+
+func (e *captureEndpoint) ServeRelay(ctx context.Context, from core.PeerID, r io.Reader, w io.Writer) error {
+	select {
+	case e.ch <- from:
+	default:
+	}
+	return nil
+}
+
+// TestForwarderIgnoresForgedOriginatorFromMember (Mj1): a member that
+// is NOT a relay stamps another member's PeerID into the
+// establishment frame — the Forwarder must resolve the originator to
+// the authenticated requester, not the stamp.
+//
+// NOTE (honest boundary, review-2 N1): this test proves the gate
+// logic with synthetic caps only — setupRelayNet gives the forger
+// empty Caps, which never happens in production (DefaultCaps gives
+// every member relay=1). In production today any member's forged
+// stamp is still believed; Mj1 stays open until the I4
+// verifiable-stamp protocol lands. Do not read this test as proof
+// that impersonation is closed.
+func TestForwarderIgnoresForgedOriginatorFromMember(t *testing.T) {
+	n := setupRelayNet(t)
+	relay2ID := n.devs["relay2"].PeerID
+	// The forger is the target device: a roster member with no relay
+	// capability (Caps is empty in setupRelayNet).
+	forger := n.devs["target"]
+	forged := n.devs["requester"].PeerID
+
+	store := rosterStore(t, n.relay2.self, n.relay2.priv, n.root,
+		n.devs["requester"], n.devs["relay1"], n.devs["relay2"], n.devs["target"])
+	ep := &captureEndpoint{ch: make(chan core.PeerID, 1)}
+	fwd := &Forwarder{Self: n.devs["relay2"].PeerID, Store: store, Endpoint: ep}
+	conn := newFakeConn(n.devs["relay2"].PeerID, forger.PeerID)
+
+	clientEnd, serverEnd := net.Pipe()
+	defer clientEnd.Close()
+	defer serverEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- fwd.Handle(context.Background(), conn, &fakeStream{Conn: serverEnd}) }()
+
+	// Establishment frame: target is the relay itself (terminate
+	// here), payload is the forged 32-byte stamp.
+	if err := WriteFrame(clientEnd, &nexusv1.RelayFrame{
+		TargetPeerId: append([]byte(nil), relay2ID[:]...),
+		Payload:      append([]byte(nil), forged[:]...),
+	}); err != nil {
+		t.Fatalf("write establishment frame: %v", err)
+	}
+	// The terminate path acks before serving the endpoint.
+	if _, err := ReadStatusFrame(clientEnd); err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	select {
+	case from := <-ep.ch:
+		if from != forger.PeerID {
+			t.Fatalf("endpoint got originator %x, want the authenticated requester %x (forged stamp %x must be ignored)", from, forger.PeerID, forged)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("endpoint never served the relayed stream")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle did not return")
+	}
+}
+
+// TestForwarderTrustsStampFromRelay (Mj1 boundary): the same 32-byte
+// stamp IS believed when the immediate peer is a relay — that is how
+// a multi-hop originator (and a first join via relay) reaches the
+// terminating node. The requester here is relay-capable.
+func TestForwarderTrustsStampFromRelay(t *testing.T) {
+	n := setupRelayNet(t)
+	relay2ID := n.devs["relay2"].PeerID
+	relayer := n.devs["requester"] // Caps relay=1 in setupRelayNet
+	stamped := n.devs["target"].PeerID
+
+	store := rosterStore(t, n.relay2.self, n.relay2.priv, n.root,
+		n.devs["requester"], n.devs["relay1"], n.devs["relay2"], n.devs["target"])
+	ep := &captureEndpoint{ch: make(chan core.PeerID, 1)}
+	fwd := &Forwarder{Self: n.devs["relay2"].PeerID, Store: store, Endpoint: ep}
+	conn := newFakeConn(n.devs["relay2"].PeerID, relayer.PeerID)
+
+	clientEnd, serverEnd := net.Pipe()
+	defer clientEnd.Close()
+	defer serverEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- fwd.Handle(context.Background(), conn, &fakeStream{Conn: serverEnd}) }()
+
+	if err := WriteFrame(clientEnd, &nexusv1.RelayFrame{
+		TargetPeerId: append([]byte(nil), relay2ID[:]...),
+		Payload:      append([]byte(nil), stamped[:]...),
+	}); err != nil {
+		t.Fatalf("write establishment frame: %v", err)
+	}
+	if _, err := ReadStatusFrame(clientEnd); err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	select {
+	case from := <-ep.ch:
+		if from != stamped {
+			t.Fatalf("endpoint got originator %x, want the relay-stamped %x", from, stamped)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("endpoint never served the relayed stream")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle did not return")
+	}
+}
 func TestForwarderRefusalLogged(t *testing.T) {
 	hub := newFakeHub()
 	root := newRootKey(t)

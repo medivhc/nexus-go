@@ -549,14 +549,14 @@ func TestJoinResponseValidation(t *testing.T) {
 		},
 		RosterVersion: 1,
 	}
-	if _, err := toRosterEntry(resp, id); err == nil {
+	if _, err := toRosterEntry(resp, id, core.PeerID{}); err == nil {
 		t.Fatal("expected malformed roster entry to be rejected")
 	}
 	// Self identity differing from ours must be rejected.
 	other, _, _ := identity.GenerateKey()
 	resp.Roster = []*nexusv1.Device{{PeerId: append([]byte(nil), id[:]...), Name: "laptop"}}
 	resp.Self = &nexusv1.Device{PeerId: append([]byte(nil), other[:]...), Name: "laptop"}
-	if _, err := toRosterEntry(resp, id); err == nil {
+	if _, err := toRosterEntry(resp, id, core.PeerID{}); err == nil {
 		t.Fatal("expected self-identity mismatch to be rejected")
 	}
 }

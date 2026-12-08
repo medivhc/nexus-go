@@ -1,35 +1,75 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/relay"
+	"github.com/medivhc/nexus-go/internal/transport"
 )
 
 func init() { Register("devices", cmdDevices) }
 
+const devicesUsage = `usage: nexus devices [--refresh]
+
+List the devices in this network's roster: name, PeerID (first 8 hex
+characters), online status, and software version. The roster version
+is shown on the first line, with the roster's freshness (local cache
+or just pulled, and when the daemon last synced).
+
+  --refresh   pull the roster from the manager first (version query,
+              then a pull only when the manager is newer), then list.
+              The manager is the one recorded at join time. When the
+              manager cannot be reached the local roster is still
+              listed, but the command fails: the refresh genuinely did
+              not happen, and the failure is reported, not hidden.
+
+The roster is the list of who is in the network (R129); inside the
+network every member is fully trusted, so there are no roles or
+approvals to show here.
+`
+
 func cmdDevices(args []string) error {
-	for _, a := range args {
-		if a == "--help" || a == "-h" {
-			fmt.Println("usage: nexus devices")
-			fmt.Println()
-			fmt.Println("List the devices in this network's roster: name, PeerID")
-			fmt.Println("(first 8 hex characters), online status, and software")
-			fmt.Println("version. The roster version is shown on the first line.")
-			fmt.Println()
-			fmt.Println("The roster is the list of who is in the network (R129);")
-			fmt.Println("inside the network every member is fully trusted, so")
-			fmt.Println("there are no roles or approvals to show here.")
-			return nil
-		}
+	if hasHelp(args) {
+		fmt.Print(devicesUsage)
+		return nil
 	}
-	if len(args) != 0 {
-		return fmt.Errorf("usage: nexus devices [--help]")
+	// --refresh is a bare boolean flag; parseMixedArgs expects every
+	// flag to carry a value, so strip it before parsing.
+	refresh := false
+	rest := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--refresh" {
+			refresh = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	pos, flags, err := parseMixedArgs(rest)
+	if err != nil {
+		return err
+	}
+	if err := checkFlags(flags); err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: nexus devices [--refresh]")
 	}
 	s, err := identity.DefaultStore()
 	if err != nil {
 		return err
+	}
+	dir, err := identity.DefaultDir()
+	if err != nil {
+		return err
+	}
+	justRefreshed := false
+	var refreshErr error
+	if refresh {
+		justRefreshed, refreshErr = refreshRoster(s)
 	}
 	version, err := s.RosterVersion()
 	if err != nil {
@@ -39,24 +79,78 @@ func cmdDevices(args []string) error {
 	if err != nil {
 		return err
 	}
+	st, stErr := readSyncStatus(dir)
+	if stErr != nil {
+		fmt.Printf("warning: %v\n", stErr)
+	}
 	fmt.Printf("roster version %d — %d device(s)\n", version, len(devices))
+	fmt.Println(freshnessLine(st, justRefreshed))
+	if rec, err := s.Manager(); err == nil {
+		fmt.Printf("manager: %s\n", hex.EncodeToString(rec.Peer[:])[:8])
+	}
 	if len(devices) == 0 {
 		fmt.Println("no devices yet: create a network first (nexus join <code> or init as manager)")
-		return nil
-	}
-	fmt.Printf("%-20s %-10s %-7s %s\n", "NAME", "PEERID", "ONLINE", "VERSION")
-	for _, d := range devices {
-		online := "no"
-		if d.Online {
-			online = "yes"
+	} else {
+		fmt.Printf("%-20s %-10s %-7s %s\n", "NAME", "PEERID", "ONLINE", "VERSION")
+		for _, d := range devices {
+			online := "no"
+			if d.Online {
+				online = "yes"
+			}
+			fmt.Printf("%-20s %-10s %-7s %s\n",
+				truncateName(string(d.Name), 20),
+				hex.EncodeToString(d.PeerID[:])[:8],
+				online,
+				d.Version)
 		}
-		fmt.Printf("%-20s %-10s %-7s %s\n",
-			truncateName(string(d.Name), 20),
-			hex.EncodeToString(d.PeerID[:])[:8],
-			online,
-			d.Version)
+	}
+	// The refresh failure is reported after the listing: the stale
+	// roster is still useful to see, but the command must fail so a
+	// caller cannot mistake it for a fresh one. A refresh that
+	// succeeded but found the roster already current is not a failure.
+	if refreshErr != nil {
+		return fmt.Errorf("refresh failed (keeping last known roster version %d): %w", version, refreshErr)
 	}
 	return nil
+}
+
+// refreshRoster runs one roster pull in this process (the CLI has no IPC
+// to the daemon yet; the M3 control plane is I2 Phase 2). It reports
+// whether the pull happened; the caller still lists the local roster on
+// failure. The sync status file is updated on success so the freshness
+// line reflects this pull.
+func refreshRoster(s *identity.FileStore) (bool, error) {
+	self, _ := s.Self()
+	deviceName := deviceNameFromRoster(s, self)
+	tr, err := transport.New(transport.Options{
+		Credentials: s.Credentials(),
+		DeviceName:  deviceName,
+	})
+	if err != nil {
+		return false, fmt.Errorf("build transport: %w", err)
+	}
+	defer tr.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	adapted := relay.AdaptTransport(tr)
+	res, err := relay.RefreshOnce(ctx, adapted, s, relay.NewPool(adapted, s, self), self)
+	if err != nil {
+		return false, err
+	}
+	dir, err := identity.DefaultDir()
+	if err == nil {
+		st := relay.SyncStatus{Version: res.Version, LastSyncUnix: time.Now().Unix()}
+		if rec, rerr := s.Manager(); rerr == nil {
+			st.ManagerHex = hex.EncodeToString(rec.Peer[:])
+		}
+		_ = writeSyncStatus(dir, st)
+	}
+	if res.Current {
+		fmt.Printf("roster already current at version %d\n", res.Version)
+	} else {
+		fmt.Printf("refreshed roster to version %d (%d devices)\n", res.Version, res.Devices)
+	}
+	return true, nil
 }
 
 func truncateName(s string, n int) string {

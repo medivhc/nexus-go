@@ -244,6 +244,9 @@ type memStore struct {
 	roster  []core.Device
 	version uint64
 	revoked map[core.PeerID]bool
+	// manager is the recorded managing device (SetManager/Manager).
+	manager    identity.ManagerRecord
+	hasManager bool
 }
 
 func newMemStore(self core.PeerID, priv ed25519.PrivateKey, root identity.RootKey) *memStore {
@@ -253,7 +256,7 @@ func newMemStore(self core.PeerID, priv ed25519.PrivateKey, root identity.RootKe
 func (s *memStore) Self() (core.PeerID, ed25519.PrivateKey) { return s.self, s.priv }
 
 func (s *memStore) Root() (identity.RootKey, error) {
-	if !s.hasRoot {
+	if !s.hasRoot || len(s.root.Private) == 0 {
 		return identity.RootKey{}, identity.ErrNotManagingDevice
 	}
 	return s.root, nil
@@ -307,6 +310,72 @@ func (s *memStore) IsRevoked(peer core.PeerID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.revoked[peer]
+}
+
+// Revoked lists the revoked PeerIDs (the RevocationLister extension
+// the sync handler ships with the roster).
+func (s *memStore) Revoked() ([]core.PeerID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]core.PeerID, 0, len(s.revoked))
+	for p := range s.revoked {
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// SetManager records the managing device (mirrors
+// FileStore.SetManager).
+func (s *memStore) SetManager(peer core.PeerID, addrs []netip.AddrPort) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.manager = identity.ManagerRecord{Peer: peer, Addrs: append([]netip.AddrPort(nil), addrs...)}
+	s.hasManager = true
+	return nil
+}
+
+// Manager returns the recorded managing device (mirrors
+// FileStore.Manager).
+func (s *memStore) Manager() (identity.ManagerRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasManager {
+		return identity.ManagerRecord{}, identity.ErrNoManager
+	}
+	return s.manager, nil
+}
+
+// ApplySyncedRoster mirrors FileStore.ApplySyncedRoster: same root,
+// no version rollback, revocations merged (union).
+func (s *memStore) ApplySyncedRoster(entry identity.RosterEntry, revoked []core.PeerID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry.Self.PeerID != s.self {
+		return errors.New("memStore: synced roster is for a different device")
+	}
+	if s.hasRoot && string(s.root.Public) != string(entry.Root) {
+		return errors.New("memStore: synced roster is from a different network")
+	}
+	if entry.Version < s.version {
+		return fmt.Errorf("memStore: synced roster version %d is older than local version %d; refusing to roll back", entry.Version, s.version)
+	}
+	s.root.Public = append(ed25519.PublicKey(nil), entry.Root...)
+	s.hasRoot = true
+	s.roster = append([]core.Device(nil), entry.Roster...)
+	found := false
+	for _, d := range s.roster {
+		if d.PeerID == s.self {
+			found = true
+		}
+	}
+	if !found {
+		s.roster = append(s.roster, entry.Self)
+	}
+	for _, p := range revoked {
+		s.revoked[p] = true
+	}
+	s.version = entry.Version
+	return nil
 }
 
 func (s *memStore) RosterVersion() (uint64, error) {

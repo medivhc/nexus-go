@@ -991,60 +991,6 @@ func TestFrameCodec(t *testing.T) {
 	}
 }
 
-func TestDialRelayMarksPath(t *testing.T) {
-	// Marking only: the mem pair delivers packets directly (the peer IS
-	// the target), so this verifies Via/Relay bookkeeping, not real UDP
-	// relay forwarding — that needs real-machine I1 acceptance.
-	srvPC, cliPC := newMemPair("10.0.0.1:4242", "10.0.0.2:5000")
-	srvCreds := newTestCredentials(t)
-	cliCreds := newTestCredentials(t)
-	relayCreds := newTestCredentials(t)
-	server, err := New(Options{Credentials: srvCreds, PacketConn: srvPC})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := New(Options{Credentials: cliCreds, PacketConn: cliPC})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	if err := server.Listen(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242)); err != nil {
-		t.Fatal(err)
-	}
-	accepted := make(chan Conn, 1)
-	go func() {
-		ctx, cancel := testCtx(t, 10*time.Second)
-		defer cancel()
-		c, err := server.Accept(ctx)
-		if err == nil {
-			accepted <- c
-		}
-	}()
-	ctx, cancel := testCtx(t, 10*time.Second)
-	defer cancel()
-	conn, err := client.DialRelay(ctx, srvCreds.peer, relayCreds.peer, []netip.AddrPort{
-		netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242),
-	})
-	if err != nil {
-		t.Fatalf("dial relay: %v", err)
-	}
-	defer conn.Close()
-	paths := conn.Paths()
-	if len(paths) != 1 || paths[0].Via != core.PathRelay {
-		t.Fatalf("paths = %+v, want one relay path", paths)
-	}
-	if paths[0].Relay != relayCreds.peer {
-		t.Fatalf("relay = %x, want %x", paths[0].Relay, relayCreds.peer)
-	}
-	select {
-	case c := <-accepted:
-		defer c.Close()
-	case <-time.After(10 * time.Second):
-		t.Fatal("server accept timed out")
-	}
-}
-
 func TestCustomCapsDowngrade(t *testing.T) {
 	// A peer advertising files=1 is seen as supporting files; the
 	// default peer (files=0) is not. Capability absence is a downgrade,

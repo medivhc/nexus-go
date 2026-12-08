@@ -1,0 +1,540 @@
+package terminal
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/medivhc/nexus-go/internal/core"
+)
+
+// Remote exchanges: this daemon as a client of another daemon's
+// Manager, over one 0x02 stream per exchange. Every exchange starts
+// with the kind byte 0x02 (the caller writes it; OpenStream does not),
+// then length-prefixed JSON frames (see wire.go).
+
+// openTerminalStream dials peer and opens a 0x02 stream on it, writing
+// the kind byte. The caller owns closing the stream and the connection.
+func (m *Manager) openTerminalStream(ctx context.Context, dev core.Device) (Conn, Stream, error) {
+	if m.Dialer == nil {
+		return nil, nil, fmt.Errorf("terminal: no dialer: cannot reach device %q", dev.Name)
+	}
+	conn, err := m.Dialer.Dial(ctx, dev.PeerID, dev.Addrs)
+	if err != nil {
+		return nil, nil, err
+	}
+	stream, err := conn.OpenStream(0x02)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("terminal: open terminal stream to %q: %w", dev.Name, err)
+	}
+	if _, err := stream.Write([]byte{0x02}); err != nil {
+		_ = stream.Close()
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("terminal: write stream kind to %q: %w", dev.Name, err)
+	}
+	return conn, stream, nil
+}
+
+// readFirstFrame reads the first response frame of an exchange with a
+// deadline, translating an err frame into a Go error carrying the
+// remote's reason.
+func readFirstFrame(stream Stream) (*wireFrame, error) {
+	setFrameDeadline(stream, FrameTimeout)
+	defer clearFrameDeadline(stream)
+	f, err := readFrame(stream)
+	if err != nil {
+		return nil, err
+	}
+	if f.Type == "err" {
+		return nil, fmt.Errorf("terminal: remote refused: %s", f.Msg)
+	}
+	return f, nil
+}
+
+func (m *Manager) openRemote(ctx context.Context, dev core.Device, command string) (string, error) {
+	conn, stream, err := m.openTerminalStream(ctx, dev)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	setFrameDeadline(stream, FrameTimeout)
+	if err := writeFrame(stream, &wireFrame{Type: "open", Command: command, Cols: 80, Rows: 24}); err != nil {
+		return "", fmt.Errorf("terminal: send open to %q: %w", dev.Name, err)
+	}
+	f, err := readFirstFrame(stream)
+	if err != nil {
+		return "", err
+	}
+	if f.Type != "opened" || f.ID == "" {
+		return "", fmt.Errorf("terminal: unexpected reply to open from %q: %q", dev.Name, f.Type)
+	}
+	s := &session{
+		rec: SessionRecord{
+			ID: f.ID, Device: dev.Name, Command: command,
+			State: core.SessionAttached, Cols: 80, Rows: 24,
+			Remote: true, Owner: hex.EncodeToString(m.SelfPeer[:]),
+		},
+		subs:     map[*subscriber]struct{}{},
+		ownerHex: hex.EncodeToString(m.SelfPeer[:]),
+	}
+	m.mu.Lock()
+	m.sessions[f.ID] = s
+	m.mu.Unlock()
+	m.logf("terminal: opened remote session %s on %q", f.ID, dev.Name)
+	m.saveSoon()
+	return f.ID, nil
+}
+
+// remoteAttachPump is the read side of one remote attach: it owns the
+// current 0x02 stream, re-dials on failure, and forwards output
+// chunks to sub.ch in order, exactly once. nextSeq is the offset the
+// next chunk must start at; a chunk that straddles it is trimmed.
+type remoteAttachPump struct {
+	mgr     *Manager
+	sess    *session
+	dev     core.Device
+	sub     *subscriber
+	ctx     context.Context
+	mu      sync.Mutex
+	stream  Stream
+	conn    Conn
+	nextSeq int64
+	stopped bool
+	// pending is input that arrived while no stream was up (the
+	// first dial, or a re-dial after a cut). It is flushed in order
+	// by attachOnce once the stream is established, so input sent
+	// in the dial window is not silently dropped (I2 integration
+	// catch, 2026-12-09: a piped-stdin client sends its input
+	// within milliseconds of the handshake — before the pump's
+	// first dial completes — and the old sendInput refused it with
+	// "not currently connected", which the Connect handler
+	// swallowed; interactive typing after the dial worked, so
+	// manual testing never saw it). Bounded: a client that floods
+	// a dead session gets an error instead of unbounded growth.
+	pending      [][]byte
+	pendingBytes int
+	// writeMu serialises frame writes on the current stream:
+	// sendInput's fast path, flushPending and sendResize must not
+	// interleave bytes.
+	writeMu sync.Mutex
+}
+
+// maxPendingInputBytes caps input queued while the pump has no stream.
+const maxPendingInputBytes = 64 * 1024
+
+func (p *remoteAttachPump) closeCurrent() {
+	p.mu.Lock()
+	if p.stream != nil {
+		_ = p.stream.Close()
+		p.stream = nil
+	}
+	if p.conn != nil {
+		_ = p.conn.Close()
+		p.conn = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *remoteAttachPump) sendInput(data []byte) error {
+	// writeMu is outermost here and in flushPending/sendResize, so
+	// a fast-path write can never overtake frames a flush is
+	// sending, and queued input keeps its order.
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.mu.Lock()
+	// A stopped pump will never deliver anything again (its run()
+	// has returned: session ended, unknown session, or detach), so
+	// input must fail loudly instead of queueing onto a dead pump
+	// and reporting success. This is distinct from "no stream yet"
+	// below, where the pump is alive and re-dialing.
+	if p.stopped {
+		p.mu.Unlock()
+		return fmt.Errorf("terminal: session %q attach has ended; input was not sent", p.sess.rec.ID)
+	}
+	s := p.stream
+	if s == nil || len(p.pending) > 0 {
+		// No stream yet (or earlier input still queued): hold it
+		// for the next attachOnce flush, in order. The queue is
+		// bounded; over it, the input is refused loudly instead
+		// of growing without bound on a dead session.
+		if p.pendingBytes+len(data) > maxPendingInputBytes {
+			p.mu.Unlock()
+			return fmt.Errorf("terminal: session %q input queue full (%d bytes pending); input was not sent", p.sess.rec.ID, p.pendingBytes)
+		}
+		p.pending = append(p.pending, append([]byte(nil), data...))
+		p.pendingBytes += len(data)
+		p.mu.Unlock()
+		return nil
+	}
+	p.mu.Unlock()
+	setFrameDeadline(s, FrameTimeout)
+	err := writeFrame(s, &wireFrame{Type: "input", Data: data})
+	clearFrameDeadline(s)
+	return err
+}
+
+// flushPending sends input queued while the stream was down, in
+// order, before forward() starts reading. It holds writeMu for the
+// whole flush so a concurrent sendInput cannot jump the queue. On a
+// write error the unsent tail goes back on the queue for the next
+// re-dial.
+func (p *remoteAttachPump) flushPending(s Stream) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.mu.Lock()
+	pending := p.pending
+	p.pending = nil
+	p.pendingBytes = 0
+	p.mu.Unlock()
+	for i, data := range pending {
+		setFrameDeadline(s, FrameTimeout)
+		err := writeFrame(s, &wireFrame{Type: "input", Data: data})
+		clearFrameDeadline(s)
+		if err != nil {
+			p.mu.Lock()
+			rest := pending[i:]
+			p.pending = append(rest, p.pending...)
+			for _, d := range rest {
+				p.pendingBytes += len(d)
+			}
+			p.mu.Unlock()
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *remoteAttachPump) sendResize(cols, rows int) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	p.mu.Lock()
+	s := p.stream
+	p.mu.Unlock()
+	if s == nil {
+		return fmt.Errorf("terminal: session %q is not currently connected (re-dial in progress); resize was not sent", p.sess.rec.ID)
+	}
+	setFrameDeadline(s, FrameTimeout)
+	err := writeFrame(s, &wireFrame{Type: "resize", Cols: cols, Rows: rows})
+	clearFrameDeadline(s)
+	return err
+}
+
+// run loops: attach, forward, and on any stream error re-dial and
+// resume from nextSeq. It ends when ctx ends or the subscription is
+// closed; then it closes the subscriber channel.
+func (p *remoteAttachPump) run() {
+	// stopped is set before the subscriber channel closes, so a
+	// SendInput racing the detach sees the pump as stopped (and
+	// fails) rather than queueing onto a dead pump. Defers run LIFO,
+	// so this is declared last to execute first, ahead of
+	// closeCurrent and sub.close.
+	defer p.sub.close()
+	defer p.closeCurrent()
+	defer func() {
+		p.mu.Lock()
+		p.stopped = true
+		p.mu.Unlock()
+	}()
+	backoff := 200 * time.Millisecond
+	for {
+		if err := p.attachOnce(); err != nil {
+			if p.ctx.Err() != nil {
+				return
+			}
+			// The session may have died remotely (unknown session)
+			// or the network may be down: keep retrying while the
+			// client is attached — the session's fate is decided by
+			// the remote daemon, and a transient drop must not kill
+			// the attach. But an explicit "unknown session" refusal
+			// is terminal: the session is gone.
+			if errors.Is(err, errUnknownSession) {
+				return
+			}
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 5*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = 200 * time.Millisecond
+		if err := p.forward(); err != nil {
+			if p.ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, errSessionEnded) {
+				return
+			}
+			p.closeCurrent()
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 5*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		return
+	}
+}
+
+var errUnknownSession = errors.New("terminal: unknown session on remote daemon")
+
+// errSessionEnded marks a remote session that will never produce output
+// again (its process exited, or its owner was revoked). The pump stops
+// re-dialing on it: resuming a dead session would replay its scrollback
+// forever.
+var errSessionEnded = errors.New("terminal: session ended on remote daemon")
+
+// attachOnce dials and attaches, returning the first error (or nil when
+// the resumed frame arrives and the stream is ready to forward).
+func (p *remoteAttachPump) attachOnce() error {
+	conn, stream, err := p.mgr.openTerminalStream(p.ctx, p.dev)
+	if err != nil {
+		return err
+	}
+	setFrameDeadline(stream, FrameTimeout)
+	attachErr := func(err error) error {
+		_ = stream.Close()
+		_ = conn.Close()
+		return err
+	}
+	if err := writeFrame(stream, &wireFrame{Type: "attach", ID: p.sess.rec.ID, From: p.nextSeq}); err != nil {
+		return attachErr(fmt.Errorf("terminal: send attach: %w", err))
+	}
+	f, err := readFrame(stream)
+	clearFrameDeadline(stream)
+	if err != nil {
+		return attachErr(err)
+	}
+	if f.Type == "err" {
+		if f.Msg == "unknown session" {
+			return attachErr(errUnknownSession)
+		}
+		return attachErr(fmt.Errorf("terminal: remote refused attach: %s", f.Msg))
+	}
+	if f.Type != "resumed" {
+		return attachErr(fmt.Errorf("terminal: unexpected reply to attach: %q", f.Type))
+	}
+	// The server replays from f.From (the oldest byte it still holds);
+	// never go backwards: if we already have bytes past f.From, the
+	// trimming in forward() drops the overlap.
+	if f.From > p.nextSeq {
+		p.nextSeq = f.From
+	}
+	p.mu.Lock()
+	p.conn = conn
+	p.stream = stream
+	p.mu.Unlock()
+	// The stream is established: flush input queued while dialing,
+	// before forward() starts reading. A flush error is an attach
+	// error — run() closes the stream and retries, and the unsent
+	// tail is back on the queue for the next attempt.
+	if err := p.flushPending(stream); err != nil {
+		return attachErr(err)
+	}
+	return nil
+}
+
+// forward reads out frames from the current stream until it errors or
+// the context ends, trimming overlap and dropping (not blocking) when
+// the local subscriber is slow.
+func (p *remoteAttachPump) forward() error {
+	p.mu.Lock()
+	stream := p.stream
+	p.mu.Unlock()
+	for {
+		f, err := readFrame(stream)
+		if err != nil {
+			if p.ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if f.Type != "out" {
+			if f.Type == "end" {
+				return errSessionEnded
+			}
+			continue
+		}
+		data := f.Data
+		seq := f.Seq
+		// Trim the already-received prefix of a straddling chunk.
+		if seq < p.nextSeq {
+			skip := p.nextSeq - seq
+			if skip >= int64(len(data)) {
+				continue
+			}
+			data = data[skip:]
+			seq = p.nextSeq
+		}
+		// A gap means the server evicted scrollback we had not
+		// received (or the local queue dropped chunks): record it by
+		// jumping forward; the client sees the jump in Seq.
+		if seq > p.nextSeq {
+			p.nextSeq = seq
+		}
+		c := chunk{Stream: f.Stream, Seq: seq, Data: data}
+		p.nextSeq += int64(len(data))
+		p.sub.send(c)
+		select {
+		case <-p.ctx.Done():
+			return nil
+		default:
+		}
+	}
+}
+
+func (m *Manager) attachRemote(ctx context.Context, s *session, fromSeq int64) (*Subscription, error) {
+	dev, err := m.resolveDevice(s.rec.Device)
+	if err != nil {
+		return nil, err
+	}
+	sub := &subscriber{ch: make(chan chunk, SubscriberQueueCap)}
+	s.mu.Lock()
+	if s.subs == nil {
+		s.subs = map[*subscriber]struct{}{}
+	}
+	s.subs[sub] = struct{}{}
+	if s.rec.State != core.SessionDead {
+		s.rec.State = core.SessionAttached
+	}
+	s.mu.Unlock()
+	// The pump owns its own cancellable context, derived from the
+	// attach call's context: when the caller detaches, cancel ends
+	// the pump and closes the channel.
+	pctx, cancel := context.WithCancel(ctx)
+	pump := &remoteAttachPump{mgr: m, sess: s, dev: dev, sub: sub, ctx: pctx, nextSeq: fromSeq}
+	go pump.run()
+	return &Subscription{
+		ID:        s.rec.ID,
+		Replay:    nil, // replay arrives on C, in order, from the server
+		C:         sub.ch,
+		SendInput: pump.sendInput,
+		Resize:    pump.sendResize,
+		Close: func() {
+			cancel()
+			// Close the current stream/conn now, not only via
+			// ctx cancellation: forward() blocks in a readFrame
+			// with no deadline, and nothing else closes the
+			// stream — without this the pump goroutine and the
+			// whole QUIC connection leak on every detach.
+			// closeCurrent is locked and idempotent (run()'s
+			// defer calls it too).
+			pump.closeCurrent()
+			s.unsubscribe(sub)
+			if s.subCount() == 0 {
+				s.mu.Lock()
+				if s.rec.State == core.SessionAttached {
+					s.rec.State = core.SessionDetached
+				}
+				s.mu.Unlock()
+				m.saveSoon()
+			}
+		},
+	}, nil
+}
+
+func (m *Manager) execRemote(ctx context.Context, dev core.Device, req ExecRequest) (ExecResult, error) {
+	conn, stream, err := m.openTerminalStream(ctx, dev)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	timeoutMs := req.Timeout.Milliseconds()
+	if req.Timeout <= 0 {
+		timeoutMs = DefaultExecTimeout.Milliseconds()
+	}
+	setFrameDeadline(stream, FrameTimeout)
+	if err := writeFrame(stream, &wireFrame{Type: "exec", Argv: req.Argv, Env: req.Env, TimeoutMs: timeoutMs}); err != nil {
+		return ExecResult{}, fmt.Errorf("terminal: send exec to %q: %w", dev.Name, err)
+	}
+	clearFrameDeadline(stream)
+	// The exec may run up to its timeout; bound the whole exchange a
+	// little past it so a silent peer cannot hold this call forever.
+	deadline := time.Duration(timeoutMs)*time.Millisecond + 10*time.Second
+	_ = stream.SetReadDeadline(time.Now().Add(deadline))
+	res := ExecResult{ExitCode: -1}
+	for {
+		f, err := readFrame(stream)
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return ExecResult{}, fmt.Errorf("terminal: connection to %q lost during exec (the command may or may not have run; outcome unknown): %w", dev.Name, err)
+			}
+			return ExecResult{}, fmt.Errorf("terminal: exec exchange with %q failed (outcome unknown): %w", dev.Name, err)
+		}
+		switch f.Type {
+		case "err":
+			return ExecResult{}, fmt.Errorf("terminal: remote refused exec: %s", f.Msg)
+		case "out":
+			switch f.Stream {
+			case "stderr":
+				res.Stderr = appendCapped(res.Stderr, f.Data)
+				if len(res.Stderr) >= MaxExecOutputBytes {
+					res.Truncated = true
+				}
+			default:
+				res.Stdout = appendCapped(res.Stdout, f.Data)
+				if len(res.Stdout) >= MaxExecOutputBytes {
+					res.Truncated = true
+				}
+			}
+		case "res":
+			res.ExitCode = f.Code
+			res.Timeout = f.Timeout
+			res.Truncated = res.Truncated || f.Truncated
+			return res, nil
+		}
+	}
+}
+
+// appendCapped appends at most up to MaxExecOutputBytes, keeping the head.
+func appendCapped(dst, src []byte) []byte {
+	if len(dst) >= MaxExecOutputBytes {
+		return dst
+	}
+	room := MaxExecOutputBytes - len(dst)
+	if len(src) > room {
+		src = src[:room]
+	}
+	return append(dst, src...)
+}
+
+func (m *Manager) resizeRemote(ctx context.Context, s *session, cols, rows int) error {
+	dev, err := m.resolveDevice(s.rec.Device)
+	if err != nil {
+		return err
+	}
+	conn, stream, err := m.openTerminalStream(ctx, dev)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	setFrameDeadline(stream, FrameTimeout)
+	if err := writeFrame(stream, &wireFrame{Type: "resize", ID: s.rec.ID, Cols: cols, Rows: rows}); err != nil {
+		return fmt.Errorf("terminal: send resize to %q: %w", dev.Name, err)
+	}
+	f, err := readFirstFrame(stream)
+	if err != nil {
+		return err
+	}
+	if f.Type != "ok" {
+		return fmt.Errorf("terminal: unexpected reply to resize from %q: %q", dev.Name, f.Type)
+	}
+	s.mu.Lock()
+	s.rec.Cols = cols
+	s.rec.Rows = rows
+	s.mu.Unlock()
+	m.saveSoon()
+	return nil
+}

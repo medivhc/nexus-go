@@ -57,11 +57,16 @@ func cmdInvite(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read root key: %w", err)
 	}
+	self, _ := store.Self()
 	fmt.Println("join code issued")
 	fmt.Printf("  join code: %s  (valid for 10 minutes, single-use)\n", code)
 	fmt.Printf("  manager:   %s\n", manager)
+	fmt.Printf("  manager peer id: %s\n", hex.EncodeToString(self[:]))
 	fmt.Printf("  root fingerprint (root public key): %s\n", hex.EncodeToString(root.Public))
 	fmt.Println("  next: on the new device, run:")
 	fmt.Printf("        nexus join %s --via %s\n", code, manager)
+	fmt.Println("  when the new device cannot reach the manager directly, it can")
+	fmt.Println("  join through any relay member instead (I2 Phase 1):")
+	fmt.Printf("        nexus join %s --via-relay <relay-address> --expect-peer %s\n", code, hex.EncodeToString(self[:]))
 	return nil
 }
