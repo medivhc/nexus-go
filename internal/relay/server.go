@@ -26,7 +26,11 @@ type RevocationChecker interface {
 // accepts streams on each and routes by the first kind byte (DESIGN §4):
 //
 //	0x01 control -> control dispatcher (op byte: join / roster-sync /
-//	                  roster-notice; see roster_sync.go)
+//	                  roster-notice; see roster_sync.go). Since I2
+//	                  Phase 2 the dispatcher first peeks one byte:
+//	                  an HTTP method start (GET/POST) goes to
+//	                  ControlHTTP (M3 Connect over the stream),
+//	                  op bytes go to the op handlers.
 //	0x05 relay   -> Forwarder (forward.go)
 //	other        -> logged and closed (M4/M5 own 0x02/0x03 in later
 //	                 iterations; 0x04 files land in V1.1)
@@ -61,6 +65,20 @@ type Server struct {
 	// handler's goroutine and must never block; the daemon wires it
 	// to the roster syncer's Trigger.
 	OnRosterNotice func(version uint64)
+	// ControlHTTP, when set, receives 0x01 control streams whose
+	// second byte starts an HTTP method (M3, I2 Phase 2): the Connect
+	// control plane carried over a QUIC stream, served by the same
+	// handler as the loopback listener. The daemon wires it to
+	// control.Server.ServeStream when the control plane is up and
+	// leaves it nil otherwise. It is a plain func, not a control
+	// import: control imports relay (NodeService reuses Join), so
+	// relay cannot import control back. The stream handed over
+	// already has the peeked method byte pushed back (peekedStream),
+	// so the HTTP server sees the request from its first byte.
+	// A stream arriving over the relay (controlRelayEndpoint) never
+	// reaches this hook: relayed payloads are framed, so raw HTTP
+	// cannot ride them — HTTP-over-QUIC is direct-only in I2.
+	ControlHTTP func(stream Stream)
 
 	join    *JoinHandler
 	sync    *RosterSyncHandler
@@ -248,7 +266,7 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 			s.logf("control stream: unauthenticated peer: %v", err)
 			return
 		}
-		if err := s.handleControlOp(ctx, peer, stream); err != nil {
+		if err := s.dispatchControl(ctx, peer, stream); err != nil {
 			s.logf("control stream: %v", err)
 		}
 	case transport.StreamRelay:
@@ -259,6 +277,40 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 		peer, _ := conn.PeerID()
 		s.logf("unknown stream kind 0x%02x from %x: closing", kind, peer)
 	}
+}
+
+// dispatchControl is the 0x01 fork (M3, I2 Phase 2): after the kind
+// byte, peek one more byte. An ASCII uppercase letter starts an HTTP
+// method (Connect uses POST, and GET for idempotent unary calls), so
+// the stream is an HTTP exchange and goes to ControlHTTP with the byte
+// pushed back; 0x01/0x02/0x03 are the op bytes and go to the existing
+// op dispatcher, also with the byte pushed back. Any other byte falls
+// through to the op dispatcher, which rejects it as an unknown op —
+// the pre-M3 behaviour for garbage on a control stream is preserved.
+// No new kind byte is added and DESIGN §4's stream table is untouched.
+//
+// Trust note: the peer was already authenticated by the QUIC handshake
+// (handleConn ran before any stream was accepted), so an HTTP stream
+// here is from a network member — the same trust the op handlers
+// already rely on. Membership (roster) checks, if a method ever needs
+// them, belong in the service handler, not here.
+func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream Stream) error {
+	s.init()
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	b, err := ReadKind(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		return fmt.Errorf("relay: read control op: %w", err)
+	}
+	ps := &peekedStream{Stream: stream, prefix: []byte{b}}
+	if b >= 'A' && b <= 'Z' {
+		if s.ControlHTTP == nil {
+			return fmt.Errorf("relay: HTTP control stream from %x but no ControlHTTP handler is configured", peer)
+		}
+		s.ControlHTTP(ps)
+		return nil
+	}
+	return s.handleControlOp(ctx, peer, ps)
 }
 
 // handleControlOp routes one 0x01 control stream by its op byte (see

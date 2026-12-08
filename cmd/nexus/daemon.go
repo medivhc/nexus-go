@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
@@ -26,7 +27,8 @@ Start the daemon: listen for QUIC connections and serve the network.
   --listen <addr>   listen address (default :4433)
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
-control dispatcher (join, roster-sync, roster-notice by op byte),
+control dispatcher (join, roster-sync, roster-notice by op byte; an
+HTTP method start goes to the M3 Connect control plane instead),
 0x05 relay goes to the relay forwarder (roster members only). Other
 stream kinds are closed: their owners (terminal 0x02, service 0x03)
 land in later iterations.
@@ -69,12 +71,13 @@ type daemonStatus struct {
 	ControlAddr   string `json:"control_addr"`
 }
 
-func writeDaemonStatus(dir, listenAddr string) (string, error) {
+func writeDaemonStatus(dir, listenAddr, controlAddr string) (string, error) {
 	st := daemonStatus{
 		PID:           os.Getpid(),
 		Version:       version,
 		StartedAtUnix: time.Now().Unix(),
 		ListenAddr:    listenAddr,
+		ControlAddr:   controlAddr,
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
@@ -137,10 +140,6 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	statusPath, err := writeDaemonStatus(dir, addr.String())
-	if err != nil {
-		return fmt.Errorf("write daemon status: %w", err)
-	}
 
 	logger := log.New(os.Stderr, "nexus: ", log.LstdFlags)
 	adapted := relay.AdaptTransport(tr)
@@ -151,12 +150,32 @@ func cmdDaemon(args []string) error {
 		Self:      self,
 		Logger:    logger,
 	}
+	pool := relay.NewPool(adapted, store, self)
+	// M3 control plane (I2 Phase 2): the same Connect handler serves
+	// the loopback listener (CLI/Web, via control.DialLocal) and, via
+	// relay.Server.ControlHTTP, QUIC 0x01 control streams from network
+	// peers. NodeService is registered here; TerminalService (M4) and
+	// Directory/RoutingService (M5) register on these same Register
+	// methods at integration — this block is the only daemon.go
+	// surface they touch. ListenLoopback picks a free loopback port;
+	// the actual address goes into daemon.json's control_addr.
+	ctrlSrv := control.New()
+	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
+	controlAddr, err := ctrlSrv.ListenLoopback(":0")
+	if err != nil {
+		return fmt.Errorf("control plane loopback: %w", err)
+	}
+	srv.ControlHTTP = ctrlSrv.ServeStream
+	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr)
+	if err != nil {
+		return fmt.Errorf("write daemon status: %w", err)
+	}
+
 	// Roster sync (I2 Phase 1): the syncer pulls from the recorded
 	// manager; the watcher pushes notices from the manager. The
 	// server reports manager connections and roster notices back to
 	// the syncer as pull triggers, and newly revoked peers lose their
 	// live connections through TerminatePeers.
-	pool := relay.NewPool(adapted, store, self)
 	syncer := &relay.Syncer{
 		Transport: adapted,
 		Store:     store,
