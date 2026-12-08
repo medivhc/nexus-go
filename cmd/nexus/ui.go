@@ -24,17 +24,18 @@
 // The token is user-facing output, not a log: the full URL is printed
 // to stdout so the user can click or copy it, but the token never
 // appears in daemon.log, in any error message, or in any log line —
-// errors and notes use the redacted URL (token replaced by ***).
+// there is no redaction step because the URL is never written
+// anywhere except the user's terminal.
 //
 // Browser opening is best-effort: on a headless machine (no
 // xdg-open/open, or the opener fails) ui still succeeds and prints
 // the URL. --no-browser skips the opener entirely.
 //
 // The console page itself is M10's delivery (web/ + daemon serving):
-// until that lands, the control plane answers the console URL with
-// 404 and ui says so plainly instead of pretending the page exists —
-// the URL + token are still the entry point, and opening it is what
-// M10 will serve.
+// the daemon serves it at the console URL, and ui probes that URL
+// before printing it. If the probe does not return 200 — a stale
+// daemon from before M10, or a transient failure — ui says so plainly
+// instead of pretending the page exists.
 package main
 
 import (
@@ -92,7 +93,9 @@ could not be started or no loopback token was found.
 var uiPollInterval = 200 * time.Millisecond
 var uiPollTimeout = 10 * time.Second
 
-// uiStartDaemon starts the daemon detached. Overridable in tests.
+// uiStartDaemon starts the daemon detached and returns the new
+// process's pid, so ensureDaemonRunning can tell a daemon it started
+// from one somebody else started. Overridable in tests.
 var uiStartDaemon = startDaemonDetached
 
 // uiOpenBrowser opens the URL in the user's browser (best-effort).
@@ -157,7 +160,7 @@ func runUI(args []string) error {
 	}
 	fmt.Printf("console: %s\n", consoleURL)
 	if !served {
-		fmt.Println("note: this daemon does not serve the console page yet (M10 serving pending) — the URL above is the entry point once it lands")
+		fmt.Println("note: this daemon does not serve the console page yet — restart it with a newer nexus build")
 	}
 
 	// 4. Open the browser, best-effort. Failure is a note, not an
@@ -184,24 +187,6 @@ func consoleURL(addr, token string) string {
 	return u.String()
 }
 
-// redactConsoleURL replaces the token value in a console URL with
-// ***. Use it for any URL that goes into a log or an error message —
-// the full URL is only ever printed to the user's terminal. The
-// replacement is a plain string swap (not a query re-encode, which
-// would percent-encode the asterisks) so the rest of the URL is
-// byte-identical.
-func redactConsoleURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	token := u.Query().Get(control.LoopbackTokenQueryParam)
-	if token == "" {
-		return raw
-	}
-	return strings.Replace(raw, token, "***", 1)
-}
-
 // probeConsole reports whether the console URL serves a page (HTTP
 // 200). Any error or non-200 is "not served yet" — never fatal, and
 // the probe never logs the URL (it carries the token).
@@ -217,7 +202,12 @@ func probeConsole(consoleURL string) bool {
 
 // ensureDaemonRunning returns (started, controlAddr, err): it
 // reuses the running daemon when its control plane answers, and
-// starts one on listen (then waits for it) otherwise.
+// starts one on listen (then waits for it) otherwise. started is
+// true only when the daemon now running is the process this call
+// spawned (pid match against daemon.json): when two `nexus ui`
+// race, the loser spawns a process that fails to bind and then
+// reuses the winner's daemon — that is "already running", not
+// "started".
 func ensureDaemonRunning(listen string) (bool, string, error) {
 	if addr, err := control.ReadControlAddr(); err == nil {
 		if probeControlAddr(addr) == nil {
@@ -227,14 +217,21 @@ func ensureDaemonRunning(listen string) (bool, string, error) {
 		// a crashed daemon. Fall through and start a fresh one;
 		// it rewrites daemon.json.
 	}
-	if err := uiStartDaemon(listen); err != nil {
+	pid, err := uiStartDaemon(listen)
+	if err != nil {
 		return false, "", fmt.Errorf("could not start the daemon: %w (start it by hand with `nexus daemon` and re-run `nexus ui`)", err)
 	}
 	deadline := time.Now().Add(uiPollTimeout)
 	for time.Now().Before(deadline) {
 		if addr, err := control.ReadControlAddr(); err == nil {
 			if probeControlAddr(addr) == nil {
-				return true, addr, nil
+				if runningPid, err := control.ReadDaemonPid(); err == nil && runningPid == pid {
+					return true, addr, nil
+				}
+				// The control plane answers but the pid is
+				// somebody else's (or unreadable): we did not
+				// start this daemon, we are reusing it.
+				return false, addr, nil
 			}
 		}
 		time.Sleep(uiPollInterval)
@@ -257,25 +254,26 @@ func probeControlAddr(addr string) error {
 // startDaemonDetached starts this binary's daemon subcommand as a
 // detached background process (new session, so it survives nexus ui
 // exiting), with stdin from /dev/null and stdout/stderr appended to
-// <state-dir>/daemon.log. It returns once the process is spawned;
-// readiness is the caller's poll, not this function.
-func startDaemonDetached(listen string) error {
+// <state-dir>/daemon.log. It returns the new process's pid once the
+// process is spawned; readiness is the caller's poll, not this
+// function.
+func startDaemonDetached(listen string) (int, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("locate nexus binary: %w", err)
+		return 0, fmt.Errorf("locate nexus binary: %w", err)
 	}
 	dir, err := identity.DefaultDir()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	logFile, err := os.OpenFile(daemonLogPath(dir), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		return fmt.Errorf("open daemon log: %w", err)
+		return 0, fmt.Errorf("open daemon log: %w", err)
 	}
 	defer logFile.Close()
 	devNull, err := os.Open(os.DevNull)
 	if err != nil {
-		return fmt.Errorf("open /dev/null: %w", err)
+		return 0, fmt.Errorf("open /dev/null: %w", err)
 	}
 	defer devNull.Close()
 	cmd := exec.Command(exe, "daemon", "--listen", listen)
@@ -286,9 +284,9 @@ func startDaemonDetached(listen string) error {
 	// The child keeps its own copies of the log fds; the parent
 	// closes its copies after Start returns.
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start daemon process: %w", err)
+		return 0, fmt.Errorf("start daemon process: %w", err)
 	}
-	return nil
+	return cmd.Process.Pid, nil
 }
 
 // daemonLogPath is the file a ui-started daemon logs to.

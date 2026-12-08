@@ -15,12 +15,20 @@ package control
 import (
 	"context"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
 	"github.com/medivhc/nexus-go/internal/doctor"
 )
+
+// doctorReportCacheTTL bounds how long a completed report is served
+// without re-running the checks. The checks are cheap except the
+// peer-dial sweep (up to 3s per online peer), so a minute of caching
+// keeps the console's first visit to one run while staying fresh
+// enough for a diagnosis card.
+const doctorReportCacheTTL = 60 * time.Second
 
 // DoctorService implements nexusv1connect.DoctorServiceHandler over a
 // doctor.Runner. The Runner is built by the daemon from the same store
@@ -29,8 +37,14 @@ import (
 type DoctorService struct {
 	runner *doctor.Runner
 
-	mu     sync.Mutex
-	report *doctor.Report // latest completed run, nil until the first
+	mu sync.Mutex
+	// report is the latest completed run, nil until the first.
+	report *doctor.Report
+	// inflight is non-nil while a GetReport-triggered run is in
+	// progress; it is closed when that run completes and its report
+	// is cached. Concurrent GetReport callers wait on it instead of
+	// starting their own run (single-flight).
+	inflight chan struct{}
 }
 
 // NewDoctorService builds the handler M3 registers. The runner must be
@@ -85,20 +99,54 @@ func (s *DoctorService) RunChecks(ctx context.Context, req *connect.Request[nexu
 }
 
 // GetReport returns the latest completed report. When no run has
-// completed yet (daemon just started, no RunChecks call), it runs the
-// full check set once and caches that — an empty report would make the
+// completed yet (daemon just started, no RunChecks call), it runs
+// the full check set once and caches that — an empty report would make the
 // console's diagnosis card look broken for no reason.
+//
+// The cache is time-bounded (doctorReportCacheTTL, keyed on the
+// report's CheckedAt): a fresh report is returned as-is, so the
+// console's three pages share one first-visit run. Concurrent
+// GetReport calls while a run is in flight share that one run
+// (single-flight): late callers wait for the leader to finish and
+// read the same cached report; a waiter whose context is cancelled
+// returns its context error instead of waiting forever.
 func (s *DoctorService) GetReport(ctx context.Context, req *connect.Request[nexusv1.GetReportRequest]) (*connect.Response[nexusv1.GetReportResponse], error) {
-	s.mu.Lock()
-	report := s.report
-	s.mu.Unlock()
-	if report == nil {
+	for {
+		s.mu.Lock()
+		if s.report != nil && time.Since(s.report.CheckedAt) < doctorReportCacheTTL {
+			report := s.report
+			s.mu.Unlock()
+			return reportResponse(report), nil
+		}
+		if s.inflight != nil {
+			done := s.inflight
+			s.mu.Unlock()
+			select {
+			case <-done:
+				// The leader cached its report; loop and read it.
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		// No fresh report and no run in flight: this caller is the
+		// leader. The run itself happens without holding mu.
+		done := make(chan struct{})
+		s.inflight = done
+		s.mu.Unlock()
+
 		r := s.runner.Run(ctx, nil)
 		s.mu.Lock()
 		s.report = &r
+		s.inflight = nil
+		close(done)
 		s.mu.Unlock()
-		report = &r
+		return reportResponse(&r), nil
 	}
+}
+
+// reportResponse converts a completed report to its proto form.
+func reportResponse(report *doctor.Report) *connect.Response[nexusv1.GetReportResponse] {
 	checks := make([]*nexusv1.CheckEvent, 0, len(report.Checks))
 	for _, c := range report.Checks {
 		checks = append(checks, checkToProto(c))
@@ -107,5 +155,5 @@ func (s *DoctorService) GetReport(ctx context.Context, req *connect.Request[nexu
 		Checks:        checks,
 		CheckedAtUnix: report.CheckedAt.Unix(),
 		Summary:       report.Summary,
-	}), nil
+	})
 }

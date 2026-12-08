@@ -150,25 +150,72 @@ func DialLocalWithToken(token string) (*Client, error) {
 // commands that need the raw address (doctor probes, nexus ui) can
 // share the same read instead of re-parsing the file.
 func ReadControlAddr() (string, error) {
-	dir, err := identity.DefaultDir()
+	st, err := readDaemonStatusFile()
 	if err != nil {
-		return "", fmt.Errorf("control: cannot locate state directory: %w", err)
-	}
-	raw, err := os.ReadFile(filepath.Join(dir, "daemon.json"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("control: daemon is not running (no daemon.json in %s; start it with `nexus daemon`)", dir)
-		}
-		return "", fmt.Errorf("control: cannot read daemon.json: %w", err)
-	}
-	var st struct {
-		ControlAddr string `json:"control_addr"`
-	}
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return "", fmt.Errorf("control: daemon.json is malformed: %w", err)
+		return "", err
 	}
 	if st.ControlAddr == "" {
 		return "", fmt.Errorf("control: daemon.json has no control_addr (the daemon predates the control plane; restart it with `nexus daemon`)")
 	}
 	return st.ControlAddr, nil
+}
+
+// ReadDaemonListenAddr returns the QUIC listen address from daemon.json
+// (the listen_addr the running daemon wrote, e.g. ":14433"). It is the
+// same file ReadControlAddr reads; commands that print the manager
+// address (nexus invite) use it so a non-default --listen port is
+// reported correctly instead of the :4433 default.
+func ReadDaemonListenAddr() (string, error) {
+	st, err := readDaemonStatusFile()
+	if err != nil {
+		return "", err
+	}
+	if st.ListenAddr == "" {
+		return "", fmt.Errorf("control: daemon.json has no listen_addr (the daemon predates the status file; restart it with `nexus daemon`)")
+	}
+	return st.ListenAddr, nil
+}
+
+// ReadDaemonPid returns the pid from daemon.json (the pid the running
+// daemon wrote). nexus ui uses it to tell a daemon it started itself
+// from one somebody else started.
+func ReadDaemonPid() (int, error) {
+	st, err := readDaemonStatusFile()
+	if err != nil {
+		return 0, err
+	}
+	if st.PID == 0 {
+		return 0, fmt.Errorf("control: daemon.json has no pid (the daemon predates the status file; restart it with `nexus daemon`)")
+	}
+	return st.PID, nil
+}
+
+// daemonStatusFile mirrors the daemon.json fields cmd/nexus/daemon.go
+// writes (daemonStatus there). Only the fields control-plane readers
+// need are listed here.
+type daemonStatusFile struct {
+	PID         int    `json:"pid"`
+	ListenAddr  string `json:"listen_addr"`
+	ControlAddr string `json:"control_addr"`
+}
+
+// readDaemonStatusFile parses daemon.json once for the ReadDaemon*
+// accessors above, so the file format lives in one place.
+func readDaemonStatusFile() (*daemonStatusFile, error) {
+	dir, err := identity.DefaultDir()
+	if err != nil {
+		return nil, fmt.Errorf("control: cannot locate state directory: %w", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "daemon.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("control: daemon is not running (no daemon.json in %s; start it with `nexus daemon`)", dir)
+		}
+		return nil, fmt.Errorf("control: cannot read daemon.json: %w", err)
+	}
+	var st daemonStatusFile
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("control: daemon.json is malformed: %w", err)
+	}
+	return &st, nil
 }

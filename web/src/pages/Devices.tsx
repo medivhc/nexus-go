@@ -100,8 +100,9 @@ export function Devices() {
                   <span className="flex shrink-0 gap-2">
                     {d.online ? (
                       <>
-                        <GhostButton onClick={() => setDoctorOpen(true)} title="运行全网体检（含到本设备的拨测）">
-                          远程诊断
+                        {/* 远程诊断按 P4 裁决延期 I4：MVP 置灰，不接本地体检。 */}
+                        <GhostButton disabled title="远程诊断（I4）：远端设备诊断待 I4 落地">
+                          远程诊断（I4）
                         </GhostButton>
                         <GhostButton disabled title="升级通道未提供（不在 MVP）">
                           升级
@@ -152,7 +153,7 @@ export function Devices() {
 
       {joinOpen && <JoinDeviceModal onClose={() => setJoinOpen(false)} onDone={() => devicesLoad.retry()} />}
       {inviteOpen && <InviteCodeModal onClose={() => setInviteOpen(false)} />}
-      {doctorOpen && <DoctorModal title="远程诊断（一键体检）" onClose={() => setDoctorOpen(false)} />}
+      {doctorOpen && <DoctorModal onClose={() => setDoctorOpen(false)} />}
       {revokeTarget && (
         <ConfirmModal
           title={`吊销 ${revokeTarget.name}`}

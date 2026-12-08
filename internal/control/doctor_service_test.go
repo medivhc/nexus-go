@@ -8,7 +8,10 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
@@ -270,4 +273,242 @@ func TestDoctorServiceOverQUICNeedsNoToken(t *testing.T) {
 		t.Fatalf("ControlHTTP called %d times, want 1", httpCalls)
 	}
 	_ = stream.Close()
+}
+
+// addOnlinePeer signs a roster device into the store so the peer-dial
+// check has something to dial. The device is online with one address.
+func addOnlinePeer(t *testing.T, store *identity.FileStore, name string) {
+	t.Helper()
+	root, err := store.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev := core.Device{
+		PeerID:  id,
+		Name:    core.NodeID(name),
+		Version: "0.1.0",
+		Addrs:   []netip.AddrPort{netip.MustParseAddrPort("10.144.144.66:4433")},
+		Caps:    core.CapabilitySet{"relay": "1"},
+		Online:  true,
+	}
+	sig, err := identity.SignDevice(root, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddDevice(dev, sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// slowCountingTransport counts Dial calls and fails each one after a
+// delay, so concurrent GetReport callers overlap in a single run.
+type slowCountingTransport struct {
+	dials atomic.Int32
+	delay time.Duration
+}
+
+func (c *slowCountingTransport) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (transport.Conn, error) {
+	c.dials.Add(1)
+	select {
+	case <-time.After(c.delay):
+		return nil, errors.New("boom")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *slowCountingTransport) Listen(addr netip.AddrPort) error { return nil }
+func (c *slowCountingTransport) Accept(ctx context.Context) (transport.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *slowCountingTransport) Close() error { return nil }
+
+// TestDoctorServiceGetReportSingleFlight: N concurrent GetReport calls
+// share one Runner run (same checked_at, one dial), and a repeat call
+// inside the 60s cache window does not re-run at all.
+func TestDoctorServiceGetReportSingleFlight(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := newManagerStore(t, dir, "mgrnode")
+	addOnlinePeer(t, store, "nu-sh-1217")
+	tr := &slowCountingTransport{delay: 500 * time.Millisecond}
+	runner, err := doctor.NewRunner(doctor.Options{
+		HomeDir:   dir,
+		Store:     store,
+		Transport: tr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := testDoctorServer(t, runner)
+
+	const callers = 8
+	type result struct {
+		checkedAt int64
+		err       error
+	}
+	results := make([]result, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp, err := client.GetReport(context.Background(), connect.NewRequest(&nexusv1.GetReportRequest{}))
+			if err != nil {
+				results[i].err = err
+				return
+			}
+			results[i].checkedAt = resp.Msg.GetCheckedAtUnix()
+		}(i)
+	}
+	wg.Wait()
+	for i, r := range results {
+		if r.err != nil {
+			t.Fatalf("GetReport #%d: %v", i, r.err)
+		}
+		if r.checkedAt != results[0].checkedAt {
+			t.Fatalf("GetReport #%d checked_at = %d, want %d (same single-flight run)", i, r.checkedAt, results[0].checkedAt)
+		}
+	}
+	if got := tr.dials.Load(); got != 1 {
+		t.Fatalf("concurrent GetReport dialled %d times, want 1 (one shared run)", got)
+	}
+
+	// Repeat inside the 60s window: served from cache, no new run.
+	resp, err := client.GetReport(context.Background(), connect.NewRequest(&nexusv1.GetReportRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg.GetCheckedAtUnix() != results[0].checkedAt {
+		t.Fatalf("cached GetReport checked_at = %d, want %d", resp.Msg.GetCheckedAtUnix(), results[0].checkedAt)
+	}
+	if got := tr.dials.Load(); got != 1 {
+		t.Fatalf("cached GetReport dialled %d times, want 1 (no re-run inside 60s)", got)
+	}
+}
+
+// gatedCountingTransport blocks Dial until release is closed, so a
+// test can hold a run in flight while a second caller waits on it.
+type gatedCountingTransport struct {
+	dials   atomic.Int32
+	release chan struct{}
+}
+
+func (c *gatedCountingTransport) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (transport.Conn, error) {
+	c.dials.Add(1)
+	select {
+	case <-c.release:
+		return nil, errors.New("boom")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *gatedCountingTransport) Listen(addr netip.AddrPort) error { return nil }
+func (c *gatedCountingTransport) Accept(ctx context.Context) (transport.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+func (c *gatedCountingTransport) Close() error { return nil }
+
+// TestDoctorServiceGetReportWaiterCancelled: a waiter whose context is
+// cancelled while a run is in flight gets its context error instead
+// of waiting forever; the leader still completes and caches.
+func TestDoctorServiceGetReportWaiterCancelled(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := newManagerStore(t, dir, "mgrnode")
+	addOnlinePeer(t, store, "nu-sh-1217")
+	tr := &gatedCountingTransport{release: make(chan struct{})}
+	runner, err := doctor.NewRunner(doctor.Options{
+		HomeDir:   dir,
+		Store:     store,
+		Transport: tr,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := testDoctorServer(t, runner)
+
+	leaderDone := make(chan struct {
+		checkedAt int64
+		err       error
+	}, 1)
+	go func() {
+		resp, err := client.GetReport(context.Background(), connect.NewRequest(&nexusv1.GetReportRequest{}))
+		if err != nil {
+			leaderDone <- struct {
+				checkedAt int64
+				err       error
+			}{0, err}
+			return
+		}
+		leaderDone <- struct {
+			checkedAt int64
+			err       error
+		}{resp.Msg.GetCheckedAtUnix(), nil}
+	}()
+	// Let the leader's run start and block in Dial.
+	time.Sleep(200 * time.Millisecond)
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = client.GetReport(waitCtx, connect.NewRequest(&nexusv1.GetReportRequest{}))
+	if err == nil {
+		t.Fatal("waiter with a cancelled context got no error, want a context error")
+	}
+
+	close(tr.release)
+	leader := <-leaderDone
+	if leader.err != nil {
+		t.Fatalf("leader GetReport: %v", leader.err)
+	}
+	if got := tr.dials.Load(); got != 1 {
+		t.Fatalf("leader + waiter dialled %d times, want 1", got)
+	}
+	// The leader's report is cached: a fresh call reuses it.
+	resp, err := client.GetReport(context.Background(), connect.NewRequest(&nexusv1.GetReportRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg.GetCheckedAtUnix() != leader.checkedAt {
+		t.Fatalf("cached GetReport checked_at = %d, want %d", resp.Msg.GetCheckedAtUnix(), leader.checkedAt)
+	}
+	if got := tr.dials.Load(); got != 1 {
+		t.Fatalf("cached GetReport dialled %d times, want 1", got)
+	}
+}
+
+// TestDoctorServiceGetReportCacheExpires: a cached report older than
+// the 60s TTL is re-run instead of served.
+func TestDoctorServiceGetReportCacheExpires(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := newManagerStore(t, dir, "mgrnode")
+	addOnlinePeer(t, store, "nu-sh-1217")
+	stale := time.Now().Add(-61 * time.Second)
+	tr := &countingTransport{}
+	runner, err := doctor.NewRunner(doctor.Options{
+		HomeDir:   dir,
+		Store:     store,
+		Transport: tr,
+		Now:       func() time.Time { return stale },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := testDoctorServer(t, runner)
+
+	// Every report this runner stamps is already older than the TTL,
+	// so each call must re-run instead of serving the cache. (The
+	// frozen clock stamps both runs identically, so dials — not
+	// checked_at — prove the re-run.)
+	for i := 0; i < 2; i++ {
+		if _, err := client.GetReport(context.Background(), connect.NewRequest(&nexusv1.GetReportRequest{})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tr.dials != 2 {
+		t.Fatalf("two GetReport calls with a stale cache dialled %d times, want 2 (one run each)", tr.dials)
+	}
 }

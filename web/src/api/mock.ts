@@ -139,40 +139,45 @@ const DEFAULT_RELAYS: MockRelay[] = [
   { name: "racknerd-1e8245e", rttMs: null, online: true, lastProbeAgoSec: 8 },
 ];
 
-/** Per-destination canned ExplainRoute answers (design-screen values). */
+/** Per-destination canned ExplainRoute answers (design-screen values).
+ *  Keys are the REAL `.internal` names the console queries (device
+ *  latency fan-out and the vias fan-out both send `<name>.internal`):
+ *  a bare name must never hit a canned RTT here, because the real
+ *  engine treats a bare name as a public name and never probes it
+ *  (see explainRoute below). */
 const EXPLAINS: Record<string, RouteExplanation> = {
-  "code-server": {
-    destination: "code-server",
+  "code-server.xc-pc-linux.internal": {
+    destination: "code-server.xc-pc-linux.internal",
     reason: "规则直连优先",
     via: "direct",
     rttMs: 12n,
   },
-  "xc-pc-linux": {
-    destination: "xc-pc-linux",
+  "xc-pc-linux.internal": {
+    destination: "xc-pc-linux.internal",
     reason: "同一网络直连",
     via: "direct",
     rttMs: 12n,
   },
-  "NU-SH-1217": {
-    destination: "NU-SH-1217",
+  "NU-SH-1217.internal": {
+    destination: "NU-SH-1217.internal",
     reason: "规则直连优先",
     via: "direct",
     rttMs: 18n,
   },
-  "手机": {
-    destination: "手机",
+  "手机.internal": {
+    destination: "手机.internal",
     reason: "规则直连优先",
     via: "direct",
     rttMs: 24n,
   },
-  "MacBook Pro": {
-    destination: "MacBook Pro",
+  "MacBook Pro.internal": {
+    destination: "MacBook Pro.internal",
     reason: "直连延迟波动，经中继更稳",
     via: "relay",
     rttMs: 142n,
   },
-  "sg-relay-01": {
-    destination: "sg-relay-01",
+  "sg-relay-01.internal": {
+    destination: "sg-relay-01.internal",
     reason: "中继节点",
     via: "relay",
     rttMs: 142n,
@@ -322,14 +327,26 @@ export class MockApi implements Api {
   async explainRoute(dst: string): Promise<RouteExplanation> {
     await this.lag();
     const key = dst.trim();
-    const hit = EXPLAINS[key] ?? EXPLAINS[key.split(".")[0]];
-    if (!hit || this.empty) {
-      throw new ConnectError(
-        `无法解释去向 ${dst}：不在名册或服务中`,
-        Code.NotFound,
-      );
+    const hit = EXPLAINS[key];
+    if (hit && !this.empty) {
+      return { ...hit };
     }
-    return { ...hit };
+    // No canned `.internal` answer. Mirror the real engine contract
+    // (internal/routing/engine.go Explain): a bare name is a public
+    // name — default direct exit, never probed, RTT 0. An unknown
+    // `.internal` name is NotFound, as before.
+    if (!key.endsWith(".internal")) {
+      return {
+        destination: key,
+        reason: "公网名：默认直连出口",
+        via: "direct",
+        rttMs: 0n,
+      };
+    }
+    throw new ConnectError(
+      `无法解释去向 ${dst}：不在名册或服务中`,
+      Code.NotFound,
+    );
   }
 
   async listRules(): Promise<Rule[]> {
