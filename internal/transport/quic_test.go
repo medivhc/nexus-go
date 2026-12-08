@@ -933,3 +933,24 @@ func mustCert(t *testing.T, c *testCredentials) tls.Certificate {
 	}
 	return cert
 }
+
+func TestAttemptTimeoutFor(t *testing.T) {
+	// Regression (live test 2026-12-09): the dial budget must be split
+	// across candidate addresses; one unreachable address must not be
+	// able to consume the whole budget and starve the reachable one.
+	cases := []struct {
+		remaining time.Duration
+		left      int
+		want      time.Duration
+	}{
+		{3 * time.Second, 8, 375 * time.Millisecond},
+		{3 * time.Second, 1, 3 * time.Second},
+		{30 * time.Second, 8, 3750 * time.Millisecond},
+		{1 * time.Second, 3, 333333333 * time.Nanosecond},
+	}
+	for _, tc := range cases {
+		if got := attemptTimeoutFor(tc.remaining, tc.left); got != tc.want {
+			t.Errorf("attemptTimeoutFor(%v, %d) = %v, want %v", tc.remaining, tc.left, got, tc.want)
+		}
+	}
+}
