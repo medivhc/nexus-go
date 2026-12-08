@@ -29,9 +29,10 @@ import (
 // it carries the join marker (see Forwarder.Handle). This endpoint
 // serves join (op 0x01) to anyone — admission is decided by the
 // manager's JoinHandler on the code — but it must check roster
-// membership of `from` before serving any other kind. Today it refuses
-// every non-0x01 kind outright (terminal 0x02 and service 0x03 over
-// relay arrive with M4/M5 and their own endpoints), so the invariant
+// membership of `from` before serving any other kind. Since I2 Phase
+// 2 it also serves service streams (kind 0x03, via
+// Server.serveRelayedService, which checks membership); terminal
+// (0x02) still arrives with M4 and its own endpoint, so the invariant
 // holds by construction; any future kind added here must carry its own
 // membership check.
 type controlRelayEndpoint struct {
@@ -76,11 +77,19 @@ func (e *controlRelayEndpoint) ServeRelay(ctx context.Context, from core.PeerID,
 	if err != nil {
 		return fmt.Errorf("relay: read kind of relayed stream from %x: %w", from, err)
 	}
-	if kind != 0x01 {
+	switch kind {
+	case 0x01:
+		return e.server.handleControlOp(ctx, from, s)
+	case 0x03:
+		// M5 (I2): relayed service stream. Membership of `from`
+		// is checked inside serveRelayedService (the Phase 1
+		// invariant: only join streams may arrive from a
+		// non-member); the service dispatcher re-checks revocation.
+		return e.server.serveRelayedService(ctx, from, s)
+	default:
 		e.logf("relayed stream kind 0x%02x from %x: no endpoint for it, closing", kind, from)
 		return fmt.Errorf("relay: no endpoint for relayed stream kind 0x%02x", kind)
 	}
-	return e.server.handleControlOp(ctx, from, s)
 }
 
 // relayEndpointStream combines the Endpoint's reader and writer into the

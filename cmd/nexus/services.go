@@ -1,0 +1,173 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
+	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
+	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/routing"
+)
+
+func init() {
+	Register("services", cmdServices)
+	Register("publish", cmdPublish)
+}
+
+const servicesUsage = `usage: nexus services
+
+List the services published on this device: name, protocol, port and
+health. The daemon only knows its own published services in I2 —
+there is no network-wide service discovery yet (R123), so services
+published on other devices are listed by those devices, not here.
+`
+
+const publishUsage = `usage: nexus publish <name> <port> [--proto tcp|udp|http]
+
+Publish a service running on this device so other devices in the
+network can reach it by name: <name>.<this-device>.internal.
+
+  <name>    service name, short (code-server) or full
+            (code-server.xc-pc-linux.internal)
+  <port>    local port the service listens on
+  --proto   tcp (default), udp or http
+
+Only services listening on this device may be published here (R37).
+The daemon checks the name belongs to this device; a port that is not
+listening yet is still published, but listed with health "unknown"
+until it answers.
+`
+
+func cmdServices(args []string) error {
+	if hasHelp(args) {
+		fmt.Print(servicesUsage)
+		return nil
+	}
+	pos, flags, err := parseMixedArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := checkFlags(flags); err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: nexus services")
+	}
+	base, err := controlBaseURL()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := nexusv1connect.NewDirectoryServiceClient(controlHTTPClient(), base)
+	resp, err := client.ListServices(ctx, connect.NewRequest(&nexusv1.ListServicesRequest{}))
+	if err != nil {
+		return fmt.Errorf("list services: %w", err)
+	}
+	svcs := resp.Msg.GetServices()
+	if len(svcs) == 0 {
+		fmt.Println("no services published on this device (publish one with `nexus publish <name> <port>`)")
+		return nil
+	}
+	fmt.Printf("%-42s %-6s %-6s %s\n", "NAME", "PROTO", "PORT", "HEALTH")
+	for _, s := range svcs {
+		fmt.Printf("%-42s %-6s %-6d %s\n", s.GetName(), s.GetProto(), s.GetPort(), healthLabel(s.GetHealth()))
+	}
+	return nil
+}
+
+// healthLabel renders a proto Health with a text label (never colour
+// alone, per the proto contract).
+func healthLabel(h nexusv1.Health) string {
+	switch h {
+	case nexusv1.Health_HEALTH_OK:
+		return "ok"
+	case nexusv1.Health_HEALTH_DEGRADED:
+		return "degraded"
+	case nexusv1.Health_HEALTH_DOWN:
+		return "down"
+	default:
+		return "unknown"
+	}
+}
+
+func cmdPublish(args []string) error {
+	if hasHelp(args) {
+		fmt.Print(publishUsage)
+		return nil
+	}
+	pos, flags, err := parseMixedArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := checkFlags(flags, "proto"); err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return fmt.Errorf("usage: nexus publish <name> <port> [--proto tcp|udp|http]")
+	}
+	name, portStr := pos[0], pos[1]
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("bad port %q: want 1-65535", portStr)
+	}
+	proto := flags["proto"]
+	if proto == "" {
+		proto = "tcp"
+	}
+	if proto != "tcp" && proto != "udp" && proto != "http" {
+		return fmt.Errorf("bad --proto %q: want tcp, udp or http", proto)
+	}
+	// The full .internal name needs this device's roster name. The
+	// CLI reads the local store directly for that (same as `nexus
+	// devices`); the publish itself still goes through the daemon's
+	// Connect API.
+	store, err := identity.DefaultStore()
+	if err != nil {
+		return err
+	}
+	selfName := ""
+	if self, _ := store.Self(); true {
+		if roster, rerr := store.Roster(); rerr == nil {
+			for _, d := range roster {
+				if d.PeerID == self {
+					selfName = string(d.Name)
+				}
+			}
+		}
+	}
+	if selfName == "" {
+		return fmt.Errorf("this device has no name in the roster yet; run `nexus init <name>` or `nexus join <code>` first")
+	}
+	fullName := name
+	if parsed, ok := routing.ParseInternalName(name); ok {
+		if parsed.Service == "" {
+			return fmt.Errorf("bad name %q: it names a device, not a service", name)
+		}
+		fullName = parsed.Full
+	} else if strings.Contains(name, ".") {
+		return fmt.Errorf("bad name %q: want a service name like code-server, or a full <service>.<device>.internal name", name)
+	} else {
+		fullName = strings.ToLower(name) + "." + strings.ToLower(selfName) + ".internal"
+	}
+	base, err := controlBaseURL()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client := nexusv1connect.NewDirectoryServiceClient(controlHTTPClient(), base)
+	_, err = client.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
+		Service: &nexusv1.Service{Name: fullName, Device: selfName, Proto: proto, Port: int32(port)},
+	}))
+	if err != nil {
+		return fmt.Errorf("publish service: %w", err)
+	}
+	fmt.Printf("published %s (%s :%d)\n", fullName, proto, port)
+	return nil
+}

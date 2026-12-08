@@ -31,9 +31,11 @@ type RevocationChecker interface {
 //	                  an HTTP method start (GET/POST) goes to
 //	                  ControlHTTP (M3 Connect over the stream),
 //	                  op bytes go to the op handlers.
+//	0x03 service -> ServiceHandler when wired (M5, I2); logged and
+//	                  closed when not (I1 behaviour)
 //	0x05 relay   -> Forwarder (forward.go)
-//	other        -> logged and closed (M4/M5 own 0x02/0x03 in later
-//	                 iterations; 0x04 files land in V1.1)
+//	other        -> logged and closed (M4 owns 0x02 in I2; 0x04 files
+//	                  land in V1.1)
 //
 // The transport must already be listening (Transport.Listen was called by
 // the caller, e.g. cmd/nexus daemon); Serve only runs the Accept loop.
@@ -79,6 +81,15 @@ type Server struct {
 	// reaches this hook: relayed payloads are framed, so raw HTTP
 	// cannot ride them — HTTP-over-QUIC is direct-only in I2.
 	ControlHTTP func(stream Stream)
+	// ServiceHandler, when set, serves inbound 0x03 service streams
+	// (M5, I2). It receives the authenticated connection peer and
+	// the stream with the kind byte already consumed. The handler
+	// itself checks roster membership + revocation of the peer: on
+	// the relayed path the connection peer is the relay, not the
+	// requester, so this server cannot do that check for it — the
+	// dispatcher re-checks on the originator. When unset, service
+	// streams are logged and closed (the I1 behaviour).
+	ServiceHandler func(ctx context.Context, peer core.PeerID, stream Stream)
 
 	join    *JoinHandler
 	sync    *RosterSyncHandler
@@ -269,6 +280,23 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 		if err := s.dispatchControl(ctx, peer, stream); err != nil {
 			s.logf("control stream: %v", err)
 		}
+	case transport.StreamService:
+		// M5 (I2): 0x03 service streams go to the service
+		// dispatcher when one is wired; otherwise they are closed
+		// (the I1 behaviour). Membership + revocation of the peer
+		// is checked by the dispatcher (defence in depth: the
+		// relayed path re-checks on the originator).
+		if s.ServiceHandler == nil {
+			peer, _ := conn.PeerID()
+			s.logf("service stream from %x: no service handler, closing", peer)
+			return
+		}
+		peer, err := conn.PeerID()
+		if err != nil {
+			s.logf("service stream: unauthenticated peer: %v", err)
+			return
+		}
+		s.ServiceHandler(ctx, peer, stream)
 	case transport.StreamRelay:
 		if err := s.forward.Handle(ctx, conn, stream); err != nil {
 			s.logf("relay stream: %v", err)
@@ -356,5 +384,28 @@ func (s *Server) handleRosterNotice(stream Stream) error {
 	if s.OnRosterNotice != nil {
 		s.OnRosterNotice(version)
 	}
+	return nil
+}
+
+// serveRelayedService dispatches a relayed 0x03 service stream (M5,
+// I2): the Forwarder terminated the relayed stream at the control
+// endpoint, which read the kind byte and hands the stream here with
+// the originator peer. The Phase 1 security invariant applies: a
+// relayed stream from a non-member is only ever forwarded here for a
+// join — service streams require roster membership, checked here on
+// the originator (the connection peer at this point is the relay).
+// Revocation is re-checked by the service dispatcher itself; this
+// gate is membership only, matching the control endpoint's contract
+// ("must check roster membership of `from` before serving any other
+// kind").
+func (s *Server) serveRelayedService(ctx context.Context, from core.PeerID, stream Stream) error {
+	if s.ServiceHandler == nil {
+		return fmt.Errorf("relay: no service handler for relayed service stream from %x", from)
+	}
+	if !isRosterMember(s.Store, from) {
+		s.logf("relayed service stream from non-member %x: refusing", from)
+		return fmt.Errorf("relay: relayed service stream from non-member %x", from)
+	}
+	s.ServiceHandler(ctx, from, stream)
 	return nil
 }
