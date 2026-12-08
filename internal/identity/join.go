@@ -1,0 +1,326 @@
+// Join codes: how a code binds a new device to the network (DESIGN M2,
+// SCOPE §2, R62/R02).
+//
+// A 12-character code cannot carry a signature, so the code itself is only
+// a short random credential. The binding lives on the managing device:
+//
+//   - IssueJoinCode generates the code (NewJoinCode), stores only its
+//     SHA-256 hash plus expiry in joincodes.json, and hands the code to
+//     the user (typed, or scanned as a QR code — same credential, R79).
+//   - VerifyJoinCode, called by the managing device when a joiner
+//     presents the code (over the M6 rendezvous), checks the hash, the
+//     expiry, and that the code has not been used or revoked, then marks
+//     it used. A code is single-use: once verified, it can never admit a
+//     second device.
+//   - The joiner then receives the roster (RosterEntry) over the
+//     rendezvous and persists it with ApplyJoinResult.
+//
+// Security rests on three properties: the code is random (31-symbol
+// alphabet, ~59 bits of entropy), it lives only a short time (caller
+// picks the TTL; minutes, not days), and the managing device — not the
+// code — decides admission. A leaked joincodes.json yields hashes, not
+// codes. The network leg itself (M6) must run over the manager's
+// authenticated channel; identity never writes network code.
+package identity
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/medivhc/nexus-go/internal/core"
+)
+
+// Join-code errors. Each is a sentinel so callers can distinguish "the
+// code expired, issue a new one" from "the code was never issued".
+var (
+	// ErrJoinCodeInvalid is returned when the code fails the format check.
+	ErrJoinCodeInvalid = errors.New("identity: join code has the wrong format (want XXXXXX-XXXXXX)")
+	// ErrJoinCodeNotFound is returned when no issued code matches.
+	ErrJoinCodeNotFound = errors.New("identity: join code was never issued (or this device is not the manager)")
+	// ErrJoinCodeExpired is returned when the code is past its TTL.
+	ErrJoinCodeExpired = errors.New("identity: join code expired; issue a new one")
+	// ErrJoinCodeUsed is returned when a single-use code is presented again.
+	ErrJoinCodeUsed = errors.New("identity: join code was already used")
+	// ErrJoinCodeRevoked is returned when the code was revoked.
+	ErrJoinCodeRevoked = errors.New("identity: join code was revoked")
+)
+
+// joinCodeRecord is one issued code, stored by hash only. Expiry is in
+// Unix milliseconds: join-code TTLs are short (seconds to minutes) and
+// second granularity would let a just-expired code verify.
+type joinCodeRecord struct {
+	Hash          string `json:"hash"` // sha256 hex of the code
+	ExpiresUnixMs int64  `json:"expires_unix_ms"`
+	Used          bool   `json:"used"`
+	Revoked       bool   `json:"revoked"`
+}
+
+type joinCodeFile struct {
+	Codes []joinCodeRecord `json:"codes"`
+}
+
+// ValidateJoinCodeFormat checks the 6+6 shape and alphabet without
+// consulting any store. The joining device runs this before spending a
+// rendezvous round-trip on a mistyped code.
+func ValidateJoinCodeFormat(code string) error {
+	const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+	if len(code) != 13 || code[6] != '-' {
+		return ErrJoinCodeInvalid
+	}
+	for i, c := range code {
+		if i == 6 {
+			continue
+		}
+		if !strings.ContainsRune(alphabet, c) {
+			return ErrJoinCodeInvalid
+		}
+	}
+	return nil
+}
+
+func joinCodeHash(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return hex.EncodeToString(sum[:])
+}
+
+// IssueJoinCode generates a fresh single-use join code with the given TTL
+// and records its hash on the managing device. Only the managing device
+// can issue codes (it must hold the root private key).
+func (s *FileStore) IssueJoinCode(ttl time.Duration) (string, error) {
+	root, err := s.Root()
+	if err != nil {
+		return "", err
+	}
+	code, err := NewJoinCode(root, ttl)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.loadJoinCodesLocked()
+	if err != nil {
+		return "", err
+	}
+	// Opportunistic prune: drop records expired more than an hour ago so
+	// the file does not grow without bound.
+	now := time.Now()
+	kept := f.Codes[:0]
+	for _, r := range f.Codes {
+		if r.ExpiresUnixMs < now.Add(-time.Hour).UnixMilli() {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	f.Codes = kept
+	f.Codes = append(f.Codes, joinCodeRecord{
+		Hash:          joinCodeHash(code),
+		ExpiresUnixMs: now.Add(ttl).UnixMilli(),
+	})
+	if err := s.saveJoinCodesLocked(f); err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+// VerifyJoinCode checks a presented code against the manager's issuance
+// records and, on success, marks it used so it can never admit a second
+// device. This runs on the managing device, called by the M6 rendezvous
+// when a joiner presents its code.
+func (s *FileStore) VerifyJoinCode(code string) error {
+	if err := ValidateJoinCodeFormat(code); err != nil {
+		return err
+	}
+	if _, err := s.Root(); err != nil {
+		return err // only the manager can verify: it holds the records
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.loadJoinCodesLocked()
+	if err != nil {
+		return err
+	}
+	h := joinCodeHash(code)
+	for i := range f.Codes {
+		if f.Codes[i].Hash != h {
+			continue
+		}
+		r := &f.Codes[i]
+		switch {
+		case r.Revoked:
+			return ErrJoinCodeRevoked
+		case r.Used:
+			return ErrJoinCodeUsed
+		case time.Now().UnixMilli() > r.ExpiresUnixMs:
+			return ErrJoinCodeExpired
+		}
+		r.Used = true
+		return s.saveJoinCodesLocked(f)
+	}
+	return ErrJoinCodeNotFound
+}
+
+// RevokeJoinCode invalidates an issued code before it is used.
+func (s *FileStore) RevokeJoinCode(code string) error {
+	if err := ValidateJoinCodeFormat(code); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.loadJoinCodesLocked()
+	if err != nil {
+		return err
+	}
+	h := joinCodeHash(code)
+	for i := range f.Codes {
+		if f.Codes[i].Hash == h {
+			f.Codes[i].Revoked = true
+			return s.saveJoinCodesLocked(f)
+		}
+	}
+	return ErrJoinCodeNotFound
+}
+
+// Join performs the local half of joining with a code: it validates the
+// code format and verifies it against this store's issuance records, then
+// assembles the RosterEntry the joiner learns (itself as recorded, the
+// root public key, the roster, and the roster version).
+//
+// This is the manager-side / self-join path. A remote joiner talks to
+// the manager over the M6 rendezvous instead: the manager calls
+// VerifyJoinCode there, ships the RosterEntry, and the joiner persists it
+// with ApplyJoinCodeResult (see ApplyJoinResult). No network code lives in
+// this package.
+func (s *FileStore) Join(code string) (RosterEntry, error) {
+	if err := ValidateJoinCodeFormat(code); err != nil {
+		return RosterEntry{}, err
+	}
+	if err := s.VerifyJoinCode(code); err != nil {
+		return RosterEntry{}, err
+	}
+	rootPub, err := s.RootPublic()
+	if err != nil {
+		return RosterEntry{}, err
+	}
+	roster, err := s.Roster()
+	if err != nil {
+		return RosterEntry{}, err
+	}
+	version, err := s.RosterVersion()
+	if err != nil {
+		return RosterEntry{}, err
+	}
+	self := core.Device{PeerID: s.selfID, Version: versionString}
+	for _, d := range roster {
+		if d.PeerID == s.selfID {
+			self = d
+			break
+		}
+	}
+	return RosterEntry{
+		Self:    self,
+		Root:    ed25519.PublicKey(rootPub),
+		Roster:  roster,
+		Version: version,
+	}, nil
+}
+
+// Join is the package-level join: it opens the default store and runs
+// the local join half described on (*FileStore).Join.
+func Join(code string) (RosterEntry, error) {
+	s, err := DefaultStore()
+	if err != nil {
+		return RosterEntry{}, err
+	}
+	return s.Join(code)
+}
+
+// ApplyJoinResult persists a RosterEntry received from the manager over
+// the M6 rendezvous: the root public key (no private half — this device
+// is not the manager), the roster, and its version. The entry must be
+// for this device (entry.Self.PeerID must equal the local PeerID).
+//
+// Note: RosterEntry carries no per-device root signatures in the frozen
+// struct, so this function cannot re-verify each roster row itself. It
+// trusts the rendezvous channel (M6 delivers the entry over the
+// manager's authenticated QUIC connection). If the frozen RosterEntry
+// later gains signatures, verify them here before persisting.
+func (s *FileStore) ApplyJoinResult(entry RosterEntry) error {
+	if len(entry.Root) != ed25519.PublicKeySize {
+		return errors.New("identity: join result has no root public key")
+	}
+	if entry.Self.PeerID != s.selfID {
+		return errors.New("identity: join result is for a different device")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing, err := s.loadRootLocked()
+	switch {
+	case err == nil && len(existing.Private) != 0:
+		// This device already manages a network; refuse to overwrite
+		// its root with another network's.
+		if string(existing.Public) != string(entry.Root) {
+			return errors.New("identity: this device already manages a different network")
+		}
+	case err == nil:
+		// Already a member of a network; refuse to switch networks
+		// by joining another one.
+		if string(existing.Public) != string(entry.Root) {
+			return errors.New("identity: this device is already a member of a different network")
+		}
+	case errors.Is(err, ErrNoRoot):
+		if err := s.saveRootLocked(&rootFile{
+			Public:     append([]byte(nil), entry.Root...),
+			Generation: 0, // unknown to a non-manager; recovery re-checks on use
+		}); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	rf := &rosterFile{Version: entry.Version, Devices: append([]core.Device(nil), entry.Roster...)}
+	found := false
+	for _, d := range rf.Devices {
+		if d.PeerID == s.selfID {
+			found = true
+		}
+	}
+	if !found {
+		rf.Devices = append(rf.Devices, entry.Self)
+	}
+	// Preserve any revocations already recorded locally.
+	if old, err := s.loadRosterLocked(); err == nil {
+		rf.Revoked = old.Revoked
+	}
+	return s.saveRosterLocked(rf)
+}
+
+func (s *FileStore) loadJoinCodesLocked() (*joinCodeFile, error) {
+	data, err := os.ReadFile(filepath.Join(s.dir, "joincodes.json"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &joinCodeFile{}, nil
+		}
+		return nil, fmt.Errorf("identity: cannot read join codes: %w", err)
+	}
+	var f joinCodeFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("identity: join codes file is corrupt: %w", err)
+	}
+	return &f, nil
+}
+
+func (s *FileStore) saveJoinCodesLocked(f *joinCodeFile) error {
+	data, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(s.dir, "joincodes.json"), data, 0o600)
+}
