@@ -1,0 +1,428 @@
+package relay
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
+	"github.com/quic-go/quic-go"
+)
+
+// ---- in-memory network hub ----
+
+type fakeHub struct {
+	mu        sync.Mutex
+	listeners map[string]*fakeListener
+}
+
+func newFakeHub() *fakeHub { return &fakeHub{listeners: map[string]*fakeListener{}} }
+
+type fakeListener struct {
+	addr     netip.AddrPort
+	peer     core.PeerID
+	acceptCh chan Conn
+	done     chan struct{}
+}
+
+func (l *fakeListener) close() {
+	select {
+	case <-l.done:
+	default:
+		close(l.done)
+	}
+}
+
+// ---- fake transport ----
+
+type fakeTransport struct {
+	hub  *fakeHub
+	self core.PeerID
+	priv ed25519.PrivateKey
+	cert *x509.Certificate
+
+	mu       sync.Mutex
+	listener *fakeListener
+	closed   bool
+}
+
+func newFakeTransport(t *testing.T, hub *fakeHub) *fakeTransport {
+	t.Helper()
+	id, priv, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fakeTransport{hub: hub, self: id, priv: priv, cert: makeTestCert(t, id, priv)}
+}
+
+func (f *fakeTransport) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (Conn, error) {
+	if len(addrs) == 0 {
+		return nil, errors.New("fake: dial with no addresses")
+	}
+	f.hub.mu.Lock()
+	l, ok := f.hub.listeners[addrs[0].String()]
+	f.hub.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("fake: no listener at %s", addrs[0])
+	}
+	if peer != (core.PeerID{}) && peer != l.peer {
+		return nil, fmt.Errorf("fake: certificate peer %x does not match expected %x", l.peer, peer)
+	}
+	select {
+	case <-l.done:
+		return nil, fmt.Errorf("fake: listener at %s closed", addrs[0])
+	default:
+	}
+	client := newFakeConn(f.self, l.peer)
+	server := newFakeConn(l.peer, f.self)
+	client.remote = server
+	server.remote = client
+	select {
+	case l.acceptCh <- server:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return client, nil
+}
+
+func (f *fakeTransport) Listen(addr netip.AddrPort) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return errors.New("fake: transport closed")
+	}
+	l := &fakeListener{addr: addr, peer: f.self, acceptCh: make(chan Conn, 16), done: make(chan struct{})}
+	f.hub.mu.Lock()
+	f.hub.listeners[addr.String()] = l
+	f.hub.mu.Unlock()
+	f.listener = l
+	return nil
+}
+
+func (f *fakeTransport) Accept(ctx context.Context) (Conn, error) {
+	f.mu.Lock()
+	l := f.listener
+	f.mu.Unlock()
+	if l == nil {
+		return nil, errors.New("fake: not listening")
+	}
+	select {
+	case c := <-l.acceptCh:
+		return c, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-l.done:
+		return nil, errors.New("fake: listener closed")
+	}
+}
+
+func (f *fakeTransport) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	if f.listener != nil {
+		f.hub.mu.Lock()
+		delete(f.hub.listeners, f.listener.addr.String())
+		f.hub.mu.Unlock()
+		f.listener.close()
+	}
+	return nil
+}
+
+// ---- fake conn / stream ----
+
+type fakeConn struct {
+	local  core.PeerID
+	remote *fakeConn
+	peer   core.PeerID // remote identity
+
+	mu      sync.Mutex
+	streams map[Stream]struct{}
+	inCh    chan Stream
+	done    chan struct{}
+	once    sync.Once
+}
+
+func newFakeConn(local, peer core.PeerID) *fakeConn {
+	return &fakeConn{
+		local:   local,
+		peer:    peer,
+		streams: map[Stream]struct{}{},
+		inCh:    make(chan Stream, 16),
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *fakeConn) track(s Stream) {
+	c.mu.Lock()
+	c.streams[s] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *fakeConn) OpenStream(kind transport.StreamKind) (Stream, error) {
+	select {
+	case <-c.done:
+		return nil, errors.New("fake: connection closed")
+	default:
+	}
+	if c.remote == nil {
+		return nil, errors.New("fake: no remote connection")
+	}
+	a, b := net.Pipe()
+	local := &fakeStream{Conn: a}
+	remote := &fakeStream{Conn: b}
+	c.track(local)
+	c.remote.track(remote)
+	select {
+	case c.remote.inCh <- remote:
+	case <-c.remote.done:
+		a.Close()
+		b.Close()
+		return nil, errors.New("fake: remote connection closed")
+	}
+	return local, nil
+}
+
+func (c *fakeConn) AcceptStream(ctx context.Context) (Stream, error) {
+	select {
+	case s := <-c.inCh:
+		return s, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.done:
+		return nil, errors.New("fake: connection closed")
+	}
+}
+
+func (c *fakeConn) PeerID() (core.PeerID, error) { return c.peer, nil }
+
+func (c *fakeConn) Paths() []core.Path {
+	return []core.Path{{ID: "direct", Via: core.PathDirect}}
+}
+
+func (c *fakeConn) Close() error {
+	c.once.Do(func() {
+		close(c.done)
+		c.mu.Lock()
+		for s := range c.streams {
+			s.Close()
+		}
+		c.mu.Unlock()
+	})
+	return nil
+}
+
+type fakeStream struct{ net.Conn }
+
+var (
+	_ Conn      = (*fakeConn)(nil)
+	_ Transport = (*fakeTransport)(nil)
+	_ Stream    = (*fakeStream)(nil)
+)
+
+// ---- in-memory identity store (verifies root signatures) ----
+
+type memStore struct {
+	mu      sync.Mutex
+	self    core.PeerID
+	priv    ed25519.PrivateKey
+	root    identity.RootKey
+	hasRoot bool
+	roster  []core.Device
+	version uint64
+}
+
+func newMemStore(self core.PeerID, priv ed25519.PrivateKey, root identity.RootKey) *memStore {
+	return &memStore{self: self, priv: priv, root: root, hasRoot: true}
+}
+
+func (s *memStore) Self() (core.PeerID, ed25519.PrivateKey) { return s.self, s.priv }
+
+func (s *memStore) Root() (identity.RootKey, error) {
+	if !s.hasRoot {
+		return identity.RootKey{}, identity.ErrNotManagingDevice
+	}
+	return s.root, nil
+}
+
+func (s *memStore) Roster() ([]core.Device, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]core.Device(nil), s.roster...), nil
+}
+
+func (s *memStore) AddDevice(d core.Device, sig []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasRoot {
+		return identity.ErrNotManagingDevice
+	}
+	if !VerifyRosterEntry(s.root.Public, d, sig) {
+		return errors.New("memStore: bad root signature on roster entry")
+	}
+	for i, e := range s.roster {
+		if e.PeerID == d.PeerID {
+			s.roster[i] = d
+			return nil
+		}
+	}
+	s.roster = append(s.roster, d)
+	s.version++
+	return nil
+}
+
+func (s *memStore) Revoke(peer core.PeerID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, e := range s.roster {
+		if e.PeerID == peer {
+			s.roster = append(s.roster[:i], s.roster[i+1:]...)
+			s.version++
+			return nil
+		}
+	}
+	return fmt.Errorf("memStore: peer %x not in roster", peer)
+}
+
+func (s *memStore) RosterVersion() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.version
+}
+
+// ImportJoin persists a Join result: root public key + roster + version.
+func (s *memStore) ImportJoin(entry *identity.RosterEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.root.Public = append(ed25519.PublicKey(nil), entry.Root...)
+	s.hasRoot = true
+	s.roster = append([]core.Device(nil), entry.Roster...)
+	s.version = entry.Version
+}
+
+// ---- in-memory join-code book ----
+
+type codeEntry struct {
+	expires time.Time
+	revoked bool
+}
+
+type memCodeBook struct {
+	mu    sync.Mutex
+	codes map[string]codeEntry
+}
+
+func newMemCodeBook() *memCodeBook { return &memCodeBook{codes: map[string]codeEntry{}} }
+
+func (b *memCodeBook) Issue(code string, ttl time.Duration) {
+	b.mu.Lock()
+	b.codes[code] = codeEntry{expires: time.Now().Add(ttl)}
+	b.mu.Unlock()
+}
+
+func (b *memCodeBook) Revoke(code string) {
+	b.mu.Lock()
+	if e, ok := b.codes[code]; ok {
+		e.revoked = true
+		b.codes[code] = e
+	}
+	b.mu.Unlock()
+}
+
+func (b *memCodeBook) VerifyCode(code string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e, ok := b.codes[code]
+	if !ok {
+		return errors.New("unknown join code")
+	}
+	if e.revoked {
+		return errors.New("join code revoked")
+	}
+	if time.Now().After(e.expires) {
+		return errors.New("join code expired")
+	}
+	return nil
+}
+
+// ---- test helpers ----
+
+func makeTestCert(t *testing.T, id core.PeerID, priv ed25519.PrivateKey) *x509.Certificate {
+	t.Helper()
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: fmt.Sprintf("%x", id)},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, priv.Public(), priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func mustAddr(s string) netip.AddrPort {
+	a, err := netip.ParseAddrPort(s)
+	if err != nil {
+		panic(err)
+	}
+	return a
+}
+
+func newRootKey(t *testing.T) identity.RootKey {
+	t.Helper()
+	_, priv, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity.RootKey{Public: priv.Public().(ed25519.PublicKey), Private: priv}
+}
+
+// TestPeerIDFromCertificate exercises the D4 extraction used by the real
+// QUIC adapter: the ed25519 public key in the cert IS the PeerID.
+func TestPeerIDFromCertificate(t *testing.T) {
+	id, priv, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := makeTestCert(t, id, priv)
+	got, err := PeerIDFromCertificate(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != id {
+		t.Fatalf("PeerID mismatch: got %x want %x", got, id)
+	}
+	// A connection state carrying that cert yields the same PeerID.
+	cs := quic.ConnectionState{TLS: tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}}
+	got2, err := PeerIDFromConnectionState(cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2 != id {
+		t.Fatalf("connection-state PeerID mismatch: got %x want %x", got2, id)
+	}
+	// No certificate at all is an error, not a zero identity.
+	if _, err := PeerIDFromConnectionState(quic.ConnectionState{}); err == nil {
+		t.Fatal("expected error for connection without peer certificate")
+	}
+}
