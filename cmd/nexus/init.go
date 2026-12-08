@@ -1,13 +1,13 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"strings"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
 )
@@ -61,51 +61,52 @@ func cmdInit(args []string) error {
 		return fmt.Errorf("bad --listen %q: %w", listen, err)
 	}
 
-	store, err := openStore()
-	if err == nil {
-		return fmt.Errorf("this device is already initialized (state exists); join a network with `nexus join <code>` instead, or remove the state file to start over")
-	}
-	if err != errStateMissing {
+	store, err := identity.DefaultStore()
+	if err != nil {
 		return err
 	}
-	store, err = newStore()
-	if err != nil {
+	if _, err := store.Root(); err == nil {
+		return fmt.Errorf("this device is already initialized (it holds a root key); join a network with `nexus join <code>` instead, or remove %s to start over", stateDirNote())
+	} else if err == identity.ErrNotManagingDevice {
+		return fmt.Errorf("this device is already a member of a network; remove %s to start over", stateDirNote())
+	} else if err != nil && err != identity.ErrNoRoot {
 		return err
 	}
 
+	root, err := store.InitAsManager()
+	if err != nil {
+		return fmt.Errorf("create root key: %w", err)
+	}
+	self, _ := store.Self()
+	// InitAsManager records self as "self" with no addresses; fix the
+	// entry up with the real name, candidate addresses and capabilities,
+	// re-signed with the root key (AddDevice replaces the same-PeerID
+	// entry after verifying the signature).
 	addrs := localAddrs(int(addr.Port()))
-	id, err := store.InitSelf(name, addrs)
-	if err != nil {
-		return fmt.Errorf("create identity: %w", err)
+	selfDev := core.Device{
+		PeerID:   self,
+		Name:     core.NodeID(name),
+		Addrs:    parseAddrStrings(addrs),
+		Caps:     relay.DefaultCaps(),
+		Version:  relay.Version,
+		LastSeen: time.Now(),
+		Online:   true,
 	}
-	rootID, rootPriv, err := identity.GenerateKey()
-	if err != nil {
-		return fmt.Errorf("generate root key: %w", err)
-	}
-	// The root public key is the generated PeerID bytes.
-	root := identity.RootKey{Public: ed25519.PublicKey(rootID[:]), Private: rootPriv}
-	if err := store.SetRoot(root); err != nil {
-		return fmt.Errorf("store root key: %w", err)
-	}
-	selfDev := store.SelfDevice()
-	sig, err := relay.SignRosterEntry(root, selfDev)
+	sig, err := identity.SignDevice(root, selfDev)
 	if err != nil {
 		return fmt.Errorf("sign own roster entry: %w", err)
 	}
 	if err := store.AddDevice(selfDev, sig); err != nil {
 		return fmt.Errorf("admit self to roster: %w", err)
 	}
-	code, err := identity.NewJoinCode(root, 10*time.Minute)
+	code, err := store.IssueJoinCode(10 * time.Minute)
 	if err != nil {
 		return fmt.Errorf("create join code: %w", err)
-	}
-	if err := store.IssueCode(code, 10*time.Minute); err != nil {
-		return fmt.Errorf("record join code: %w", err)
 	}
 
 	manager := firstAddr(addrs)
 	fmt.Println("network initialized")
-	fmt.Printf("  device:    %s (%s)\n", name, shortHex(id))
+	fmt.Printf("  device:    %s (%s)\n", name, shortHex(self))
 	fmt.Printf("  join code: %s  (valid for 10 minutes)\n", code)
 	fmt.Printf("  manager:   %s\n", manager)
 	fmt.Println("  next: run `nexus daemon` on this machine, then on the new device:")
@@ -127,4 +128,12 @@ func normalizeListenAddr(s string) (netip.AddrPort, error) {
 		s = "[::]" + s
 	}
 	return netip.ParseAddrPort(s)
+}
+
+// stateDirNote renders the state directory for error messages.
+func stateDirNote() string {
+	if d, err := identity.DefaultDir(); err == nil {
+		return d
+	}
+	return "~/.nexus"
 }

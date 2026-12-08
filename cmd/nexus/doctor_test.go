@@ -2,12 +2,12 @@ package main
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/medivhc/nexus-go/internal/identity"
 )
 
 // captureStdout runs f with os.Stdout redirected to a pipe and returns
@@ -35,22 +35,16 @@ func writeDoctorHome(t *testing.T, withIdentity bool) string {
 	home := t.TempDir()
 	t.Setenv("NEXUS_HOME", home)
 	if withIdentity {
-		_, priv, err := ed25519.GenerateKey(nil)
+		// Build the fixture through identity's own API so the files
+		// are in the real M2 format (seed identity.key, root.json,
+		// roster.json with the self entry). Hand-writing the old
+		// M11 provisional format (64-byte identity.key, root.pub)
+		// fails M2's loader.
+		store, err := identity.Open(home)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, rootPriv, err := ed25519.GenerateKey(nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rootPub := rootPriv.Public().(ed25519.PublicKey)
-		if err := os.WriteFile(filepath.Join(home, "identity.key"), []byte(priv), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(home, "root.pub"), []byte(rootPub), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(home, "roster.json"), []byte(`[]`), 0o644); err != nil {
+		if _, err := store.InitAsManager(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -86,13 +80,15 @@ func TestDoctorHumanOutputAndExitCode(t *testing.T) {
 		t.Fatalf("output missing summary line:\n%s", out)
 	}
 
-	// Initialised home with empty roster: warns only => nil error (exit 0).
+	// Initialised home (InitAsManager: identity + root + self in roster,
+	// daemon not running): warns only => nil error (exit 0).
 	writeDoctorHome(t, true)
 	out = captureStdout(t, func() { runErr = runDoctor(nil) })
 	if runErr != nil {
 		t.Fatalf("expected nil error for warn-only run, got %v\n%s", runErr, out)
 	}
-	if !strings.Contains(out, "! roster") || !strings.Contains(out, "0 failed") {
+	if !strings.Contains(out, "✓ roster") || !strings.Contains(out, "✓ root-key") ||
+		!strings.Contains(out, "! listener") || !strings.Contains(out, "0 failed") {
 		t.Fatalf("warn-only output unexpected:\n%s", out)
 	}
 }

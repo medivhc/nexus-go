@@ -14,20 +14,25 @@
 // do not affect the exit code.
 //
 // Environment: NEXUS_HOME overrides the state directory (default ~/.nexus).
-// The checks read local state only; peer dialling needs the M1 transport,
-// which is not wired into the CLI yet — until then peer-dial reports a
-// warning instead of dialling.
+// The checks read local state (identity store) and dial roster peers
+// through the M1 QUIC transport.
 package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
+	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/doctor"
+	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
 )
 
 func init() { Register("doctor", runDoctor) }
@@ -81,11 +86,31 @@ func runDoctor(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Open the real identity store — but never create state as a side
+	// effect of a read-only diagnostic: when no identity key exists
+	// yet, run the checks against an empty reader so state-dir and
+	// identity report fail instead of silently initialising.
+	var store doctor.IdentityReader
+	var tr transport.Transport
+	if _, err := os.Stat(filepath.Join(homeDir, "identity.key")); err == nil {
+		s, err := identity.DefaultStore()
+		if err != nil {
+			return err
+		}
+		store = s
+		if t, err := transport.New(transport.Options{
+			Credentials: s.Credentials(),
+		}); err == nil {
+			tr = t
+			defer tr.Close()
+		}
+	} else {
+		store = missingStore{}
+	}
 	runner, err := doctor.NewRunner(doctor.Options{
-		HomeDir: homeDir,
-		Store:   doctor.NewFileStore(homeDir),
-		// Transport is nil until M1's QUIC transport is wired in;
-		// peer-dial reports a warning in the meantime.
+		HomeDir:   homeDir,
+		Store:     store,
+		Transport: tr,
 	})
 	if err != nil {
 		return err
@@ -133,4 +158,17 @@ func exitForReport(report doctor.Report) error {
 		return fmt.Errorf("%s", report.Summary)
 	}
 	return nil
+}
+
+// missingStore is the IdentityReader used when no state directory exists
+// yet: every read reports absence, so the checks fail honestly instead
+// of the diagnostic creating state as a side effect.
+type missingStore struct{}
+
+func (missingStore) Self() (core.PeerID, ed25519.PrivateKey) { return core.PeerID{}, nil }
+func (missingStore) Root() (identity.RootKey, error) {
+	return identity.RootKey{}, identity.ErrNoRoot
+}
+func (missingStore) Roster() ([]core.Device, error) {
+	return nil, errors.New("no state directory")
 }

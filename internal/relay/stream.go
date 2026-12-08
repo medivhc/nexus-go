@@ -17,9 +17,12 @@ import (
 const Version = "0.1.0"
 
 // DefaultCaps is the G02 capability set announced by a joining device.
+// "multipath" is "app-agg-1": application-layer multi-connection
+// aggregation (SPK-1). Never bare "1": that would imply RFC 9425 native
+// multipath, which quic-go v0.54.0 does not have.
 func DefaultCaps() map[string]string {
 	return map[string]string{
-		"multipath": "1",
+		"multipath": "app-agg-1",
 		"relay":     "1",
 		"files":     "0",
 	}

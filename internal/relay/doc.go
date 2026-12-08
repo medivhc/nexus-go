@@ -19,36 +19,31 @@
 // No roles, no approvals, no per-action authorization anywhere in this
 // package.
 //
-// Frozen-interface notes (Step 0 contract, NOT changed by this package):
+// Frozen-interface notes (Step 0 contract; integration history):
 //
-//   - internal/transport.Conn returns quic.Stream by value. In quic-go
+//   - transport.Conn used to return quic.Stream by value. In quic-go
 //     v0.54.0 quic.Stream is a concrete struct with unexported fields and
-//     an embedded sync.Mutex, so it can neither be fabricated by a fake
+//     an embedded sync.Mutex, so it could neither be fabricated by a fake
 //     transport nor returned by any implementation without tripping
-//     `go vet` ("copies lock value"). M6 therefore works against the
-//     narrow relay-local interfaces in stream.go (Stream/Conn/Transport),
-//     which mirror the frozen shapes but carry an io.ReadWriteCloser
-//     stream. The real QUIC wiring lives in cmd/nexus/quictransport.go,
-//     which implements relay.Transport directly over quic-go (pointer
-//     streams, no value copies). When M1 revises transport.Conn to use a
-//     Stream interface, a ~20-line adapter can replace that file.
-//   - identity.Store has no RosterVersion accessor and no Join import
-//     method; JoinHandler uses the optional RosterVersioner interface when
-//     the store implements it (falling back to len(roster)), and the CLI
-//     persists Join results through the concrete file store in cmd/nexus.
-//   - identity.NewJoinCode (scaffold) returns a random code with no root
-//     binding; the manager therefore remembers issued codes itself
-//     (JoinCodeVerifier, implemented by the CLI file store) and verifies
-//     code/expiry/revocation against that registry. When M2 lands the
-//     root-bound code, VerifyCode gains the signature check behind the
-//     same interface.
-//   - Join dials with a zero PeerID: the joiner does not know the manager's
-//     PeerID yet. A zero PeerID means "accept any ed25519 certificate and
-//     learn the peer from it" (see Join and quictransport.go). M1's Dial
-//     must support this or provide an equivalent join path.
-//   - Roster-entry signatures use the canonical bytes in sign.go. That
-//     byte layout is the alignment point with M2: if M2 picks a different
-//     canonical form, this one function changes.
+//     `go vet` ("copies lock value"). M6 first worked around it with the
+//     narrow relay-local interfaces in stream.go; the I1 integration then
+//     fixed the contract itself (main ed3f1eb: the Stream interface, which
+//     *quic.Stream satisfies) and added transport_adapter.go, the single
+//     place where relay.Transport meets transport.Transport. The
+//     relay-local interfaces stay: they keep relay tests fakeable and
+//     relay code free of quic-go types.
+//   - identity.Store now exposes RosterVersion() and ApplyJoinResult, and
+//     FileStore.IssueJoinCode/VerifyJoinCode implement the root-bound code
+//     registry the join handler needs. The JoinCodeVerifier interface
+//     (join.go) is satisfied by a 3-line adapter in cmd/nexus, not by the
+//     store itself (method name differs: VerifyJoinCode).
+//   - Join dials with a zero PeerID: the joiner does not know the
+//     manager's PeerID yet. A zero PeerID means "accept any ed25519
+//     certificate and learn the peer from it" (M1 supports it;
+//     Conn.RemotePeerID, added to the frozen interface at integration).
+//   - Roster-entry signatures use identity.DeviceSigningBytes (sign.go
+//     delegates). M6's earlier duplicate canonical form did NOT match
+//     M2's and is gone; there is exactly one form now.
 //
 // I1 simplifications (documented, not hidden):
 //

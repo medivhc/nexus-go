@@ -34,6 +34,8 @@ func (s *stubConn) AcceptStream(_ context.Context) (Stream, error) {
 	return nil, errors.New("stub: AcceptStream unused")
 }
 
+func (s *stubConn) RemotePeerID() core.PeerID { return core.PeerID{} }
+
 func (s *stubConn) SendDatagram([]byte) error { return nil }
 
 func (s *stubConn) ReceiveDatagram(_ context.Context) ([]byte, error) {
