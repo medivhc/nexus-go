@@ -42,6 +42,14 @@ const LoopbackTokenFilename = "control-token"
 // LoopbackTokenHeader is the HTTP header carrying the token.
 const LoopbackTokenHeader = "X-Nexus-Loopback-Token"
 
+// LoopbackTokenQueryParam is the URL query parameter carrying the
+// token when a browser is opened on the console (see cmd/nexus/ui.go):
+// `nexus ui` opens http://127.0.0.1:<port>/?token=<hex>, and the
+// console page reads the same value and sends it back as the
+// X-Nexus-Loopback-Token header on API calls. The value is the same
+// token as the file and the header.
+const LoopbackTokenQueryParam = "token"
+
 // ErrNoLoopbackToken is returned by ReadLoopbackToken when the token
 // file does not exist: the daemon is not running, or it predates R158.
 // DialLocal treats this as "dial without a token"; any other read

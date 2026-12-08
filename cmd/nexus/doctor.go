@@ -1,38 +1,45 @@
 // Command doctor: one-click health check (DESIGN M11, SCOPE R94, R149).
 //
-//	nexus doctor [--json]
+//	nexus doctor [--json] [--include-remote]
 //
-// Runs the local checks in internal/doctor and prints one line per check
-// as it completes: ✓ pass, ! warn, ✗ fail. Failing checks print a second
-// line with the next step in plain language — never a bare error code.
+// The checks run in the daemon, behind the DoctorService control-plane
+// API (proto/nexus/v1/doctor.proto): the CLI streams RunChecks and
+// prints one line per check as it completes — ✓ pass, ! warn, ✗ fail.
+// Failing checks print a second line with the next step in plain
+// language — never a bare error code.
 //
-//	--json   print a machine-readable report instead:
-//	         {"checks":[{"name","status","detail","hint"}], "checked_at",
-//	          "summary","passed","warned","failed"}
+//	--json            print a machine-readable report instead:
+//	                  {"checks":[{"name","status","detail","hint"}], "checked_at",
+//	                   "summary","passed","warned","failed"}
+//	--include-remote  include the peer-dial checks (default true);
+//	                  --include-remote=false skips dialling peers
 //
-// Exit code: 0 when every check passes, 1 when any check fails. Warnings
-// do not affect the exit code.
+// The CLI never runs the checks itself: internal/doctor is the
+// server's implementation, and this command only talks to it through
+// control.DialLocal(). If the daemon is not running, or it predates
+// DoctorService (I3 M3 work), the command fails with the cause and
+// the next step instead of printing a fake report.
+//
+// Exit code: 0 when every check passes, 1 when any check fails.
+// Warnings do not affect the exit code.
 //
 // Environment: NEXUS_HOME overrides the state directory (default ~/.nexus).
-// The checks read local state (identity store) and dial roster peers
-// through the M1 QUIC transport.
 package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"time"
 
-	"github.com/medivhc/nexus-go/internal/core"
+	"connectrpc.com/connect"
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
+	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/doctor"
-	"github.com/medivhc/nexus-go/internal/identity"
-	"github.com/medivhc/nexus-go/internal/transport"
 )
 
 func init() { Register("doctor", runDoctor) }
@@ -40,9 +47,10 @@ func init() { Register("doctor", runDoctor) }
 const doctorHelp = `nexus doctor — one-click health check (R94)
 
 Usage:
-  nexus doctor [--json]
+  nexus doctor [--json] [--include-remote]
 
-Runs local health checks and prints one line per check as it completes:
+Runs the daemon's health checks (DoctorService) and prints one line
+per check as it completes:
 
   ✓ state-dir     state directory exists and is writable
   ✓ identity      local identity key exists and parses
@@ -55,7 +63,13 @@ Runs local health checks and prints one line per check as it completes:
 A failing check prints a second line with the next step in plain language.
 
 Flags:
-  --json   print a machine-readable JSON report instead of the human lines
+  --json              print a machine-readable JSON report instead of the human lines
+  --include-remote    include the peer-dial checks (default true);
+                      --include-remote=false skips dialling peers
+
+The daemon must be running (start it with nexus daemon). If it
+predates DoctorService the command fails honestly and says to restart
+with a newer build — it never prints a local substitute report.
 
 Exit code: 0 when every check passes, 1 when any check fails.
 Warnings do not affect the exit code.
@@ -68,6 +82,7 @@ func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // usage is printed by us, not by flag
 	jsonOut := fs.Bool("json", false, "print a machine-readable JSON report")
+	includeRemote := fs.Bool("include-remote", true, "include peer-dial checks")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			fmt.Print(doctorHelp)
@@ -82,42 +97,37 @@ func runDoctor(args []string) error {
 		return fmt.Errorf("unexpected argument: %s", fs.Arg(0))
 	}
 
-	homeDir, err := doctor.ResolveHomeDir()
+	// The checks run in the daemon: one streaming RPC, no local
+	// substitute. DialLocal fails plainly when the daemon is not
+	// running (no daemon.json / no control_addr).
+	c, err := control.DialLocal()
 	if err != nil {
 		return err
 	}
-	// Open the real identity store — but never create state as a side
-	// effect of a read-only diagnostic: when no identity key exists
-	// yet, run the checks against an empty reader so state-dir and
-	// identity report fail instead of silently initialising.
-	var store doctor.IdentityReader
-	var tr transport.Transport
-	if _, err := os.Stat(filepath.Join(homeDir, "identity.key")); err == nil {
-		s, err := identity.DefaultStore()
-		if err != nil {
-			return err
-		}
-		store = s
-		if t, err := transport.New(transport.Options{
-			Credentials: s.Credentials(),
-		}); err == nil {
-			tr = t
-			defer tr.Close()
-		}
-	} else {
-		store = missingStore{}
-	}
-	runner, err := doctor.NewRunner(doctor.Options{
-		HomeDir:   homeDir,
-		Store:     store,
-		Transport: tr,
-	})
+	stream, err := c.Doctor.RunChecks(context.Background(), connect.NewRequest(&nexusv1.RunChecksRequest{
+		IncludeRemote: *includeRemote,
+	}))
 	if err != nil {
-		return err
+		return doctorServiceError(err)
+	}
+	checks := make([]doctor.Check, 0, 8)
+	for stream.Receive() {
+		ev := stream.Msg().GetCheck()
+		if ev == nil {
+			continue
+		}
+		check := eventToCheck(ev)
+		checks = append(checks, check)
+		if !*jsonOut {
+			printCheck(os.Stdout, check)
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return doctorServiceError(err)
 	}
 
+	report := buildDoctorReport(checks)
 	if *jsonOut {
-		report := runner.Run(context.Background(), nil)
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
@@ -125,12 +135,76 @@ func runDoctor(args []string) error {
 		}
 		return exitForReport(report)
 	}
-
-	report := runner.Run(context.Background(), func(c doctor.Check) {
-		printCheck(os.Stdout, c)
-	})
 	fmt.Printf("doctor: %s\n", report.Summary)
 	return exitForReport(report)
+}
+
+// eventToCheck translates a proto CheckEvent into the local Check
+// vocabulary. An unknown status is a failure, not a silent pass: the
+// daemon sent something this CLI does not understand, and the hint
+// says to upgrade.
+func eventToCheck(ev *nexusv1.CheckEvent) doctor.Check {
+	check := doctor.Check{
+		Name:   ev.GetName(),
+		Detail: ev.GetDetail(),
+		Hint:   ev.GetHint(),
+	}
+	switch ev.GetStatus() {
+	case "pass":
+		check.Status = doctor.StatusPass
+	case "warn":
+		check.Status = doctor.StatusWarn
+	case "fail":
+		check.Status = doctor.StatusFail
+	default:
+		check.Status = doctor.StatusFail
+		if check.Hint == "" {
+			check.Hint = "the daemon returned a check status this nexus does not understand; upgrade nexus and re-run `nexus doctor`"
+		}
+	}
+	return check
+}
+
+// buildDoctorReport assembles the summary line and counts for a set
+// of streamed checks, in the same shape the local runner used to
+// produce (the --json output is unchanged by the move to the
+// service).
+func buildDoctorReport(checks []doctor.Check) doctor.Report {
+	report := doctor.Report{
+		Checks:    checks,
+		CheckedAt: time.Now(),
+	}
+	for _, c := range checks {
+		switch c.Status {
+		case doctor.StatusPass:
+			report.Passed++
+		case doctor.StatusWarn:
+			report.Warned++
+		case doctor.StatusFail:
+			report.Failed++
+		}
+	}
+	report.Summary = fmt.Sprintf("%d passed, %d warning, %d failed", report.Passed, report.Warned, report.Failed)
+	return report
+}
+
+// doctorServiceError turns a DoctorService failure into a plain
+// sentence with a next step. The important case is a daemon that
+// predates the service: its mux has no DoctorService path, so the
+// call answers Unimplemented (or 404/NotFound) — that is an honest
+// "restart with a newer daemon", not a health result, and it must
+// never be rendered as a passing or failing check.
+func doctorServiceError(err error) error {
+	var cerr *connect.Error
+	if errors.As(err, &cerr) {
+		switch cerr.Code() {
+		case connect.CodeUnimplemented, connect.CodeNotFound:
+			return fmt.Errorf("this daemon does not serve DoctorService yet (the daemon predates the I3 control-plane completion); restart it with a newer nexus build (`nexus daemon`), then re-run `nexus doctor`")
+		case connect.CodeUnavailable:
+			return fmt.Errorf("cannot reach the daemon's control plane: %v; start it with `nexus daemon` and re-run `nexus doctor`", err)
+		}
+	}
+	return fmt.Errorf("doctor service failed: %v; re-run `nexus doctor`, and if it persists restart the daemon with `nexus daemon`", err)
 }
 
 // printCheck renders one check as a human line, plus a hint line when the
@@ -158,20 +232,4 @@ func exitForReport(report doctor.Report) error {
 		return fmt.Errorf("%s", report.Summary)
 	}
 	return nil
-}
-
-// missingStore is the IdentityReader used when no state directory exists
-// yet: every read reports absence, so the checks fail honestly instead
-// of the diagnostic creating state as a side effect.
-type missingStore struct{}
-
-func (missingStore) Self() (core.PeerID, ed25519.PrivateKey) { return core.PeerID{}, nil }
-func (missingStore) Root() (identity.RootKey, error) {
-	return identity.RootKey{}, identity.ErrNoRoot
-}
-func (missingStore) RootPublic() (ed25519.PublicKey, error) {
-	return nil, identity.ErrNoRoot
-}
-func (missingStore) Roster() ([]core.Device, error) {
-	return nil, errors.New("no state directory")
 }
