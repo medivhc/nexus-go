@@ -26,6 +26,12 @@ const (
 	MaxExecOutputBytes = 1 << 20
 	// DefaultExecTimeout bounds an Exec whose request sets no timeout.
 	DefaultExecTimeout = 30 * time.Second
+	// MaxExecTimeout is the hard cap on any Exec timeout, wherever it
+	// comes from (CLI flag, Connect request, or the 0x02 wire frame):
+	// a request naming centuries must not turn a remote exec into an
+	// unbounded one. 1h is 120x the default — generous for a long
+	// command, still a bound the daemon can reason about.
+	MaxExecTimeout = time.Hour
 	// MaxDialFanOut caps concurrent path attempts when dialing a peer
 	// for a terminal exchange: 1 direct + up to 3 relay candidates.
 	MaxDialFanOut = 4
@@ -45,6 +51,21 @@ const (
 	// scrollback.
 	persistThrottle = 2 * time.Second
 )
+
+// ClampExecTimeout bounds an Exec timeout: <=0 means the default,
+// above MaxExecTimeout is clamped to it. Every entry point that
+// accepts a caller-supplied timeout (Manager.Exec, serveExec's wire
+// frame, control's Exec, localExecutor.RunExec) runs through this,
+// so no path can ask for an unbounded exec.
+func ClampExecTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return DefaultExecTimeout
+	}
+	if d > MaxExecTimeout {
+		return MaxExecTimeout
+	}
+	return d
+}
 
 // Stream is one byte stream a terminal exchange runs on. It is the
 // narrow interface both transport.Stream (direct QUIC) and the relay's

@@ -441,7 +441,7 @@ func (e *Engine) DialService(ctx context.Context, name string, port int, proto s
 		return nil, fmt.Errorf("routing: service %s refused: %w", name, err)
 	}
 	if proto == "udp" {
-		return &ServiceUDPConn{stream: stream}, nil
+		return &ServiceUDPConn{stream: stream, conn: conn}, nil
 	}
 	return &serviceStreamConn{Stream: stream, conn: conn}, nil
 }
@@ -498,9 +498,13 @@ func (c *localUDPConn) WritePacket(p []byte) error {
 
 // ServiceUDPConn is the client side of a remote UDP service: one
 // stream frame == one UDP datagram, both ways. It is returned by
-// DialService for proto "udp".
+// DialService for proto "udp". Like serviceStreamConn it owns its
+// QUIC connection (one stream per dial in I2): Close closes the
+// stream and then the connection, so a UDP dial never leaks a
+// connection the way the old stream-only Close did.
 type ServiceUDPConn struct {
 	stream relay.Stream
+	conn   relay.Conn
 	rbuf   []byte // leftover bytes of the current frame (Read drains it)
 	mu     sync.Mutex
 }
@@ -550,7 +554,12 @@ func (c *ServiceUDPConn) WritePacket(p []byte) error {
 	return err
 }
 
-// Close closes the service stream.
+// Close closes the service stream and then the underlying QUIC
+// connection (same shape as serviceStreamConn.Close).
 func (c *ServiceUDPConn) Close() error {
-	return c.stream.Close()
+	_ = c.stream.Close()
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
 }

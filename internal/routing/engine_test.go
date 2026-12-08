@@ -241,13 +241,20 @@ func TestExplain(t *testing.T) {
 	offline.Caps = core.CapabilitySet{"relay": "0"}
 	s, self, _ := testStore(t, "xc-pc-linux", nu, offline)
 	e := NewEngine(s.Dir(), s, self, nil)
+	// The local service exists, so the local-service case explains
+	// direct; an unpublished local service explains blocked (B6).
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
 
 	cases := []struct {
 		dst  string
 		via  string
 		want string // substring of the reason
 	}{
-		{"code-server.xc-pc-linux.internal", "direct", "local device"},
+		{"code-server.xc-pc-linux.internal", "direct", "published on this device"},
+		{"nosuch.xc-pc-linux.internal", "blocked", "not published on this device"},
+		{"xc-pc-linux.internal", "direct", "local device"},
 		{"web.nu-sh-1217.internal", "direct", "direct first"},
 		{"web.offline-box.internal", "relay", "no direct addresses"},
 		{"web.ghost.internal", "blocked", "not in the roster"},

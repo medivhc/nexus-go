@@ -176,6 +176,27 @@ func (h *RosterSyncHandler) Handle(ctx context.Context, conn Conn, stream Stream
 }
 
 // HandleAs is Handle with the peer identity supplied directly.
+//
+// Admission timing (deliberate, not an oversight): the request frame
+// is read BEFORE the membership/manager checks below. The exchange
+// is client-writes-request -> server-writes-status; refusing before
+// the read would deadlock a client that already wrote its request on
+// a synchronous transport (a net.Pipe in tests, a QUIC stream with a
+// full buffer in production), because the server's refusal frame
+// would block until the client reads — and the client is blocked
+// writing. The frame is bounded (16 MiB max, 30s deadline) and no
+// service is touched before admission passes, so reading first costs
+// nothing. Contrast: 0x02 terminal checks before its first frame —
+// its client reads the refusal without having to send a request
+// first (on a real QUIC stream the request is buffered anyway; a
+// write-then-read client on a zero-buffer net.Pipe would deadlock
+// there, which the terminal admission test notes as a test artefact,
+// not a protocol bug) — 0x03 service reads its header first for the
+// same net.Pipe reason as here, 0x01 HTTP is checked after a
+// one-byte peek but before any HTTP parsing (dispatchControl), and
+// roster-notice (op 0x03) is checked before its 8-byte version is
+// read because it writes no refusal frame at all — closing the
+// stream is the refusal.
 func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Stream) error {
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	req, err := ReadRawFrame(stream)
@@ -393,7 +414,16 @@ func parsePullResponse(body []byte, self, manager core.PeerID) (*RosterFetch, er
 	if err != nil {
 		return nil, fmt.Errorf("roster-sync: bad pull response (revoked count): %w", err)
 	}
-	revoked := make([]core.PeerID, 0, count)
+	// Bound the count by the bytes actually left: each revoked entry
+	// is 32 bytes, so more entries than fit cannot be real. Without
+	// this, a huge count from a damaged/malicious manager response
+	// would panic (make with an out-of-range cap) or OOM the daemon.
+	// Nothing is pre-allocated by count: entries are appended as
+	// they are read.
+	if count > uint64(r.Len())/32 {
+		return nil, fmt.Errorf("roster-sync: bad pull response (revoked count %d exceeds %d remaining bytes)", count, r.Len())
+	}
+	revoked := make([]core.PeerID, 0, min(count, uint64(r.Len())/32))
 	for i := uint64(0); i < count; i++ {
 		var p core.PeerID
 		if _, err := io.ReadFull(r, p[:]); err != nil {

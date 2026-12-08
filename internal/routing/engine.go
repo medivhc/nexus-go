@@ -606,6 +606,23 @@ func (e *Engine) Explain(dst string) (RouteExplanation, error) {
 			}, nil
 		}
 		if dev.PeerID == e.Self {
+			// Local services are checked against the published
+			// registry (services.json): naming a device that
+			// exists does not mean the service exists. A name
+			// with no service part (a bare device) still means
+			// "the device itself" and stays direct.
+			if parsed.Service != "" {
+				if svc, ok := e.LookupService(parsed.Full); ok {
+					return RouteExplanation{
+						Destination: dst, Via: "direct",
+						Reason: fmt.Sprintf("service %q is published on this device (%s :%d)", parsed.Full, svc.Proto, svc.Port),
+					}, nil
+				}
+				return RouteExplanation{
+					Destination: dst, Via: "blocked",
+					Reason: fmt.Sprintf("service %q is not published on this device (device %q exists, but no such service)", parsed.Full, parsed.Device),
+				}, nil
+			}
 			return RouteExplanation{
 				Destination: dst, Via: "direct",
 				Reason: "local device: served without leaving this machine",
@@ -614,7 +631,7 @@ func (e *Engine) Explain(dst string) (RouteExplanation, error) {
 		if len(dev.Addrs) > 0 {
 			return RouteExplanation{
 				Destination: dst, Via: "direct",
-				Reason: fmt.Sprintf("roster member %q with %d direct address(es); service dial tries direct first and falls back to a relay on failure", parsed.Device, len(dev.Addrs)),
+				Reason: fmt.Sprintf("roster member %q with %d direct address(es); service dial tries direct first and falls back to a relay on failure (whether the service exists is checked at the target when the service stream opens — no service gossip in I2)", parsed.Device, len(dev.Addrs)),
 			}, nil
 		}
 		// No direct addresses: relay is the only way in.

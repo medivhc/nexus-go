@@ -24,6 +24,19 @@ const (
 	testHTTPPort      = 18281
 	testInternalSOCKS = 18283
 	testDNSPort       = 18284
+	// Entry tests must not share ports: mihomo's listeners from one
+	// test can linger past its Stop, and the B7 pre-flight bind
+	// check (correctly) refuses to start over them. Each Start test
+	// below gets its own triple.
+	testMixedPort2     = 18290
+	testHTTPPort2      = 18291
+	testInternalSOCKS2 = 18293
+	testMixedPort3     = 18300
+	testHTTPPort3      = 18301
+	testInternalSOCKS3 = 18303
+	testMixedPort4     = 18310
+	testHTTPPort4      = 18311
+	testInternalSOCKS4 = 18313
 )
 
 // recordingDNS is a minimal DNS server over TCP that records every
@@ -375,24 +388,82 @@ func TestEntryInternalSOCKSRefusesPublic(t *testing.T) {
 	s, self, _ := testStore(t, "svc-box")
 	e := NewEngine(s.Dir(), s, self, nil)
 	entry := NewEntry(e, EntryConfig{
-		MixedPort:     testMixedPort,
-		HTTPPort:      testHTTPPort,
-		InternalSOCKS: testInternalSOCKS,
+		MixedPort:     testMixedPort2,
+		HTTPPort:      testHTTPPort2,
+		InternalSOCKS: testInternalSOCKS2,
 		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
 	})
 	if err := entry.Start(); err != nil {
 		t.Fatalf("Entry.Start: %v", err)
 	}
 	defer entry.Stop()
-	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS))
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS2))
 
 	// The internal SOCKS5 server is not a general exit: a public
 	// name through it must be refused (rep != 0x00), never dialed.
-	_, err := socks5Get(t, fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS), "example.com", 80)
+	_, err := socks5Get(t, fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS2), "example.com", 80)
 	if err == nil {
 		t.Fatal("internal SOCKS5 served a public name, want a refusal")
 	}
 	if !strings.Contains(err.Error(), "rep=0x02") {
 		t.Fatalf("internal SOCKS5 refusal = %v, want rep=0x02 (not allowed by ruleset)", err)
+	}
+}
+
+// TestEntryStartRefusesOccupiedPort (B7): if another process already
+// holds one of the entry ports, Start must fail naming that port —
+// never report success while the daemon claims to listen on it.
+func TestEntryStartRefusesOccupiedPort(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	squatter, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", testMixedPort3))
+	if err != nil {
+		t.Fatalf("listen squatter: %v", err)
+	}
+	defer squatter.Close()
+
+	s, self, _ := testStore(t, "svc-box")
+	e := NewEngine(s.Dir(), s, self, nil)
+	entry := NewEntry(e, EntryConfig{
+		MixedPort:     testMixedPort3,
+		HTTPPort:      testHTTPPort3,
+		InternalSOCKS: testInternalSOCKS3,
+		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
+	})
+	err = entry.Start()
+	if err == nil {
+		_ = entry.Stop()
+		t.Fatalf("Entry.Start with port %d occupied succeeded, want an error naming that port", testMixedPort3)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprint(testMixedPort3)) {
+		t.Fatalf("Entry.Start error = %v, want it to name the occupied port %d", err, testMixedPort3)
+	}
+}
+
+// TestEntryStartRefusesOccupiedInternalSOCKS (B7): the same refusal
+// for the internal hand-off port — its bind is done by the daemon
+// itself, so the error must surface directly from Start.
+func TestEntryStartRefusesOccupiedInternalSOCKS(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	squatter, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS4))
+	if err != nil {
+		t.Fatalf("listen squatter: %v", err)
+	}
+	defer squatter.Close()
+
+	s, self, _ := testStore(t, "svc-box")
+	e := NewEngine(s.Dir(), s, self, nil)
+	entry := NewEntry(e, EntryConfig{
+		MixedPort:     testMixedPort4,
+		HTTPPort:      testHTTPPort4,
+		InternalSOCKS: testInternalSOCKS4,
+		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
+	})
+	err = entry.Start()
+	if err == nil {
+		_ = entry.Stop()
+		t.Fatalf("Entry.Start with internal SOCKS port %d occupied succeeded, want an error", testInternalSOCKS4)
+	}
+	if !strings.Contains(err.Error(), fmt.Sprint(testInternalSOCKS4)) {
+		t.Fatalf("Entry.Start error = %v, want it to name the occupied port %d", err, testInternalSOCKS4)
 	}
 }

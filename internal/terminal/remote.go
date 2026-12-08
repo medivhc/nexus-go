@@ -147,6 +147,15 @@ func (p *remoteAttachPump) sendInput(data []byte) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	p.mu.Lock()
+	// A stopped pump will never deliver anything again (its run()
+	// has returned: session ended, unknown session, or detach), so
+	// input must fail loudly instead of queueing onto a dead pump
+	// and reporting success. This is distinct from "no stream yet"
+	// below, where the pump is alive and re-dialing.
+	if p.stopped {
+		p.mu.Unlock()
+		return fmt.Errorf("terminal: session %q attach has ended; input was not sent", p.sess.rec.ID)
+	}
 	s := p.stream
 	if s == nil || len(p.pending) > 0 {
 		// No stream yet (or earlier input still queued): hold it
@@ -219,8 +228,18 @@ func (p *remoteAttachPump) sendResize(cols, rows int) error {
 // resume from nextSeq. It ends when ctx ends or the subscription is
 // closed; then it closes the subscriber channel.
 func (p *remoteAttachPump) run() {
+	// stopped is set before the subscriber channel closes, so a
+	// SendInput racing the detach sees the pump as stopped (and
+	// fails) rather than queueing onto a dead pump. Defers run LIFO,
+	// so this is declared last to execute first, ahead of
+	// closeCurrent and sub.close.
 	defer p.sub.close()
 	defer p.closeCurrent()
+	defer func() {
+		p.mu.Lock()
+		p.stopped = true
+		p.mu.Unlock()
+	}()
 	backoff := 200 * time.Millisecond
 	for {
 		if err := p.attachOnce(); err != nil {
@@ -405,6 +424,14 @@ func (m *Manager) attachRemote(ctx context.Context, s *session, fromSeq int64) (
 		Resize:    pump.sendResize,
 		Close: func() {
 			cancel()
+			// Close the current stream/conn now, not only via
+			// ctx cancellation: forward() blocks in a readFrame
+			// with no deadline, and nothing else closes the
+			// stream — without this the pump goroutine and the
+			// whole QUIC connection leak on every detach.
+			// closeCurrent is locked and idempotent (run()'s
+			// defer calls it too).
+			pump.closeCurrent()
 			s.unsubscribe(sub)
 			if s.subCount() == 0 {
 				s.mu.Lock()

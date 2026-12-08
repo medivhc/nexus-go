@@ -41,10 +41,12 @@ dialed the device, not you.
 The command runs through the local daemon's TerminalService (the
 daemon must be running; see nexus daemon). A remote command whose
 connection dies mid-run fails with "outcome unknown": the command may
-or may not have run, and nexus will not guess. A non-zero exit code
-fails this command with exit status 1 and names the code; the exact
-remote exit code is not propagated as the CLI exit code (that needs a
-main.go change — see the I2 report).
+or may not have run, and nexus will not guess. The remote exit code
+is propagated as this command's exit code (a command that exits 3
+makes nexus run exit 3). A command killed for exceeding its timeout
+exits 124, like timeout(1): the exec result carries exit code -1
+("never produced one") for a timeout kill, and -1 would otherwise
+reach the shell as 255, colliding with a real exit 255.
 `
 
 type runOptions struct {
@@ -210,9 +212,30 @@ func cmdRun(args []string) error {
 		}
 	}
 	if resp.Msg.ExitCode != 0 {
-		return &exitCodeError{code: int(resp.Msg.ExitCode)}
+		return &exitCodeError{code: mapRunExitCode(resp.Msg)}
 	}
 	return nil
+}
+
+// mapRunExitCode maps an Exec result to the CLI exit code. A timeout
+// kill carries exit code -1 ("the process never produced one"); it
+// maps to 124, like timeout(1), so a script can tell "killed for
+// time" from "exited 255" (os.Exit(-1) would surface as 255). A -1
+// without the timeout flag — a result that never should have
+// happened — is clamped to 1 rather than leaking -1 to the shell.
+func mapRunExitCode(resp *nexusv1.ExecResponse) int {
+	code := int(resp.ExitCode)
+	if code >= 0 {
+		return code
+	}
+	var doc struct {
+		Timeout bool `json:"timeout"`
+	}
+	_ = json.Unmarshal([]byte(resp.Json), &doc)
+	if doc.Timeout {
+		return 124
+	}
+	return 1
 }
 
 // exitCodeError carries a remote command's exit code out to main, which

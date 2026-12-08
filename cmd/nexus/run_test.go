@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	nexusv1connect "github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
@@ -213,4 +214,29 @@ func captureStdoutStderr(t *testing.T, f func()) (string, string) {
 		t.Fatal(err)
 	}
 	return bufOut.String(), bufErr.String()
+}
+
+// TestMapRunExitCode (Mn2): the CLI never exits -1. A timeout is
+// 124 (like timeout(1)); a -1 without a timeout flag is 1; real
+// exit codes pass through unchanged.
+func TestMapRunExitCode(t *testing.T) {
+	resp := func(code int32, json string) *nexusv1.ExecResponse {
+		return &nexusv1.ExecResponse{ExitCode: code, Json: json}
+	}
+	cases := []struct {
+		name string
+		resp *nexusv1.ExecResponse
+		want int
+	}{
+		{"zero", resp(0, `{}`), 0},
+		{"exit 3", resp(3, `{}`), 3},
+		{"timeout -1", resp(-1, `{"timeout":true}`), 124},
+		{"plain -1", resp(-1, `{}`), 1},
+		{"-1 malformed json", resp(-1, `not json`), 1},
+	}
+	for _, tc := range cases {
+		if got := mapRunExitCode(tc.resp); got != tc.want {
+			t.Errorf("%s: mapRunExitCode = %d, want %d", tc.name, got, tc.want)
+		}
+	}
 }

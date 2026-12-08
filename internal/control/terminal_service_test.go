@@ -3,10 +3,14 @@ package control
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +26,208 @@ type stubRoster struct{}
 func (stubRoster) LookupName(name core.NodeID) (core.Device, bool) { return core.Device{}, false }
 func (stubRoster) LookupPeer(peer core.PeerID) (core.Device, bool) { return core.Device{}, false }
 func (stubRoster) IsRevoked(peer core.PeerID) bool                 { return false }
+
+// mapRoster is a two-device roster for the remote-attach tests.
+type mapRoster struct {
+	byName map[core.NodeID]core.Device
+	byPeer map[core.PeerID]core.Device
+}
+
+func (r mapRoster) LookupName(name core.NodeID) (core.Device, bool) {
+	d, ok := r.byName[name]
+	return d, ok
+}
+func (r mapRoster) LookupPeer(peer core.PeerID) (core.Device, bool) {
+	d, ok := r.byPeer[peer]
+	return d, ok
+}
+func (r mapRoster) IsRevoked(peer core.PeerID) bool { return false }
+
+// ctrlMemStream is a terminal.Stream over a net.Conn.
+type ctrlMemStream struct{ net.Conn }
+
+func (s *ctrlMemStream) SetReadDeadline(t time.Time) error  { return s.Conn.SetReadDeadline(t) }
+func (s *ctrlMemStream) SetWriteDeadline(t time.Time) error { return s.Conn.SetWriteDeadline(t) }
+
+// ctrlMemConn is a terminal.Conn over one net.Pipe end.
+type ctrlMemConn struct {
+	open  func(byte) (terminal.Stream, error)
+	close func() error
+}
+
+func (c *ctrlMemConn) OpenStream(kind byte) (terminal.Stream, error) { return c.open(kind) }
+func (c *ctrlMemConn) Close() error                                  { return c.close() }
+
+// controlLinkHub is the remote-attach link between a client Manager
+// (under test, behind a Connect TerminalService) and a server Manager:
+// dials create net.Pipe pairs served by the server, Cut severs every
+// live pair, and failDial keeps the path down afterwards.
+type controlLinkHub struct {
+	mu       sync.Mutex
+	server   *terminal.Manager
+	peer     core.PeerID // the client peer, as the server sees it
+	live     []net.Conn
+	failDial bool
+	dials    int
+}
+
+func (h *controlLinkHub) dialer() *terminal.Dialer {
+	return &terminal.Dialer{
+		Direct: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (terminal.Conn, error) {
+			return h.pipeConn(ctx)
+		},
+	}
+}
+
+func (h *controlLinkHub) pipeConn(ctx context.Context) (terminal.Conn, error) {
+	h.mu.Lock()
+	failDial := h.failDial
+	h.dials++
+	h.mu.Unlock()
+	if failDial {
+		return nil, fmt.Errorf("control link: dial failed (path down)")
+	}
+	c, s := net.Pipe()
+	h.mu.Lock()
+	h.live = append(h.live, c, s)
+	h.mu.Unlock()
+	go func() {
+		var kind [1]byte
+		if _, err := io.ReadFull(s, kind[:]); err != nil {
+			return
+		}
+		if kind[0] != 0x02 {
+			_ = s.Close()
+			return
+		}
+		h.server.ServeStream(context.Background(), h.peer, &ctrlMemStream{s})
+	}()
+	return &ctrlMemConn{
+		open:  func(k byte) (terminal.Stream, error) { return &ctrlMemStream{c}, nil },
+		close: func() error { return c.Close() },
+	}, nil
+}
+
+func (h *controlLinkHub) Cut() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, c := range h.live {
+		_ = c.Close()
+	}
+	h.live = nil
+}
+
+func (h *controlLinkHub) setFailDial(v bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failDial = v
+}
+
+func (h *controlLinkHub) dialCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.dials
+}
+
+// testRemoteTerminalClient builds a TerminalService over a client
+// Manager whose remote sessions live on a second (server) Manager
+// across a controlLinkHub, and returns the Connect client plus the
+// hub so the test can cut the link.
+func testRemoteTerminalClient(t *testing.T) (nexusv1connect.TerminalServiceClient, *controlLinkHub) {
+	t.Helper()
+	var selfA, selfB core.PeerID
+	selfA[0] = 1
+	selfB[0] = 2
+	devA := core.Device{PeerID: selfA, Name: "alpha"}
+	devB := core.Device{PeerID: selfB, Name: "beta"}
+	roster := mapRoster{
+		byName: map[core.NodeID]core.Device{"alpha": devA, "beta": devB},
+		byPeer: map[core.PeerID]core.Device{selfA: devA, selfB: devB},
+	}
+	server := terminal.NewManager(t.TempDir(), "beta", selfB, roster, terminal.NewLocalExecutor(), nil)
+	if err := server.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	hub := &controlLinkHub{server: server, peer: selfA}
+	clientMgr := terminal.NewManager(t.TempDir(), "alpha", selfA, roster, terminal.NewLocalExecutor(), hub.dialer())
+	if err := clientMgr.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clientMgr.Close() })
+
+	svc := NewTerminalService(clientMgr)
+	mux := http.NewServeMux()
+	pattern, handler := nexusv1connect.NewTerminalServiceHandler(svc)
+	mux.Handle(pattern, handler)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return nexusv1connect.NewTerminalServiceClient(srv.Client(), srv.URL), hub
+}
+
+// TestServiceAttachInputQueueFullClosesStream (Mn5a): when the
+// remote pump cannot deliver input (link down, queue past the 64 KiB
+// cap), the Connect Attach handler must close the stream with
+// CodeUnavailable so the client sees the disconnect and can
+// re-attach — instead of swallowing the loss and letting the user
+// type into a void.
+func TestServiceAttachInputQueueFullClosesStream(t *testing.T) {
+	client, hub := testRemoteTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		Device: "beta", Command: "sleep 30",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := client.Attach(ctx)
+	if err := stream.Send(&nexusv1.AttachRequest{SessionId: open.Msg.SessionId}); err != nil {
+		t.Fatal(err)
+	}
+	// Let the pump attach (local pipes: fast), then sever the path
+	// and keep it down so the pump cannot re-dial and flush.
+	time.Sleep(500 * time.Millisecond)
+	hub.setFailDial(true)
+	baseCount := hub.dialCount()
+	hub.Cut()
+	// Wait for the pump's first re-dial attempt past the cut: it
+	// runs only after the pump cleared its (now dead) stream, so
+	// the stdin below takes the queue path, not sendInput's fast
+	// path onto a closed stream (which would error with a write
+	// failure instead of the queue-full error).
+	dialDeadline := time.Now().Add(5 * time.Second)
+	for hub.dialCount() <= baseCount {
+		if time.Now().After(dialDeadline) {
+			t.Fatal("pump did not re-dial after the cut")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 128 KiB of stdin into a pump with no stream: the queue caps
+	// at 64 KiB, so the handler's input pump must hit the error.
+	big := make([]byte, 8*1024)
+	for i := 0; i < 16; i++ {
+		if err := stream.Send(&nexusv1.AttachRequest{Stdin: big}); err != nil {
+			break
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := stream.Receive()
+		if err != nil {
+			if connect.CodeOf(err) != connect.CodeUnavailable {
+				t.Fatalf("attach ended with code %v (%v), want Unavailable", connect.CodeOf(err), err)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("attach stream stayed open after queue-full input, want it closed with Unavailable")
+		}
+	}
+}
 
 func testTerminalClient(t *testing.T) (nexusv1connect.TerminalServiceClient, *terminal.Manager) {
 	t.Helper()

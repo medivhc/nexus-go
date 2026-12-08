@@ -38,9 +38,13 @@ type Endpoint interface {
 // sends it empty, and each relay stamps in the originator it resolved
 // (a 32-byte PeerID) before forwarding, so the terminating node learns
 // who the stream is from — its QUIC peer is only the previous hop. An
-// empty payload means the immediate peer is the originator. The payload
-// is believed only after the membership checks pass (a non-member's
-// frame is refused first), so a non-member cannot forge an originator.
+// empty payload means the immediate peer is the originator. Since the
+// I2 review-1 fix (Mj1) a 32-byte stamp is believed ONLY from a
+// relay-capable immediate peer (roster caps relay=1): an ordinary
+// member's stamp is ignored and the originator is forced to the
+// authenticated peer, so members cannot impersonate each other. A
+// relay-capable member forging a stamp is still believed — that needs
+// the I4 verifiable-stamp protocol to close.
 //
 // Admission (R129): the requester AND the target must both be roster
 // members. A non-member request is refused (status frame + log line) and
@@ -134,24 +138,40 @@ func (f *Forwarder) Handle(ctx context.Context, conn Conn, stream Stream) error 
 	}
 
 	// Originator: the device this relayed stream ultimately comes from.
-	// The next hop's QUIC peer is this relay, not the originator, so the
-	// originator travels in the establishment frame's payload: a 32-byte
-	// payload names it, an empty (or other-length) payload means the
-	// immediate peer is the originator. This is a convention on the
-	// existing payload field, not a frame-format change — dialVia writes
-	// an empty payload, and the first relay stamps the originator in.
+	// The rule is "only a relay may stamp": a 32-byte payload is
+	// believed ONLY when the authenticated immediate peer is itself a
+	// relay (its roster entry carries caps relay=1) — i.e. this frame
+	// was stamped by a previous hop forwarding someone else's stream,
+	// which is how a multi-hop originator reaches the terminating
+	// node (and how a first join via relay reaches the manager with
+	// the joiner's identity, not the relay's). In every other case
+	// the originator is forced to the authenticated immediate peer
+	// (requester) and a client-supplied 32-byte stamp is ignored: a
+	// member could otherwise stamp another member's PeerID and have
+	// the terminating node attribute the stream to that member
+	// (session Owner, TerminatePeer, roster-sync caller identity).
+	// "No gates after entry" (SCOPE §2) means no roles/approvals
+	// inside the network — it does not mean members may impersonate
+	// each other.
 	//
-	// Trust boundary: the payload is believed only because the
-	// membership checks above already passed — a frame from a
-	// non-member is refused before its payload is ever read as an
-	// identity, so a non-member cannot forge another device's
-	// originator. A member could claim another member's identity in
-	// the stamp, but members are trusted inside the network (SCOPE
-	// §2: no gates after entry), and the relay's attestation is
-	// trusted exactly as far as the relay itself is.
+	// Residual trust (honest boundary): a relay-capable member
+	// stamping a false originator is still believed, because a relay
+	// is trusted to attest the originator it forwards — that is the
+	// relay trust model itself. Telling a relay's stamp from a
+	// relay-capable member's forgery needs a verifiable stamp in the
+	// RelayFrame protocol (I4 item); until then this rule closes the
+	// hole for ordinary members while keeping multi-hop relaying and
+	// first-join-via-relay working. A literal "always force
+	// originator = requester" would break both: on the second hop
+	// the immediate peer IS the relay, so the manager would roster
+	// the relay as the joiner.
 	originator := requester
 	if len(fr.GetPayload()) == 32 {
-		copy(originator[:], fr.GetPayload())
+		if dev, ok := findRoster(f.Store, requester); ok && dev.Caps["relay"] == "1" {
+			copy(originator[:], fr.GetPayload())
+		} else {
+			f.logf("relay: ignoring originator stamp from non-relay requester %x", requester)
+		}
 	}
 	// Stamp the resolved originator into the frame the next hop sees,
 	// so it can resolve the same identity (a re-marshal of the frame

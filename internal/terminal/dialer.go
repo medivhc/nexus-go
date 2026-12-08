@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 )
@@ -118,12 +117,11 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 			defer mu.Unlock()
 			return nil, errors.Join(errs...)
 		case <-dctx.Done():
-			// All attempts are being cancelled; collect what failed
-			// so far instead of hanging on a stuck one.
-			select {
-			case <-doneCh:
-			case <-time.After(5 * time.Second):
-			}
+			// The caller cancelled: return at once with what has
+			// been collected so far. The loser goroutines clean
+			// themselves up on the cancelled context; waiting for
+			// them here would make a cancelled Dial hang for
+			// seconds after the caller has already given up.
 			mu.Lock()
 			defer mu.Unlock()
 			if len(errs) == 0 {

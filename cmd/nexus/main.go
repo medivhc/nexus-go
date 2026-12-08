@@ -24,19 +24,31 @@ var commands = map[string]Command{}
 // Register adds a subcommand. Called from init functions in command files.
 func Register(name string, cmd Command) { commands[name] = cmd }
 
+func printUsage() {
+	fmt.Println("nexus — personal distributed workspace network")
+	fmt.Println("usage: nexus <command> ...")
+	names := make([]string, 0, len(commands))
+	for n := range commands {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Println("  ", n)
+	}
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("nexus — personal distributed workspace network")
-		fmt.Println("usage: nexus <command> ...")
-		names := make([]string, 0, len(commands))
-		for n := range commands {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		for _, n := range names {
-			fmt.Println("  ", n)
-		}
+		printUsage()
 		os.Exit(2)
+	}
+	// Top-level help (B3, R21): `nexus --help`, `nexus -h` and
+	// `nexus help` print the usage and exit 0, like every
+	// subcommand's --help. Before this they fell through to
+	// "unknown command".
+	if os.Args[1] == "--help" || os.Args[1] == "-h" || os.Args[1] == "help" {
+		printUsage()
+		return
 	}
 	if os.Args[1] == "version" {
 		fmt.Println("nexus", version)

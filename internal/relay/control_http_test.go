@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/binary"
 	"io"
 	"net"
@@ -18,12 +19,25 @@ import (
 // the kind byte, a byte starting an HTTP method ('P' for POST) goes to
 // ControlHTTP with the byte pushed back — the handler reads "POST ..."
 // intact from the first byte — and ControlHTTP nil closes the stream.
-func TestDispatchControlHTTP(t *testing.T) {
-	store, err := identity.Open(t.TempDir())
+// mustSelf returns a fresh self identity (PeerID + private key) for
+// building a memStore-based roster in dispatch tests.
+func mustSelf(t *testing.T) (core.PeerID, ed25519.PrivateKey) {
+	t.Helper()
+	id, priv, err := identity.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	self, _ := store.Self()
+	return id, priv
+}
+
+func TestDispatchControlHTTP(t *testing.T) {
+	self, priv := mustSelf(t)
+	root := newRootKey(t)
+	clientPeer := mustPeerID(t)
+	store := rosterStore(t, self, priv, root,
+		core.Device{PeerID: self, Name: "self", Version: Version, LastSeen: time.Now(), Online: true},
+		core.Device{PeerID: clientPeer, Name: "client", Version: Version, LastSeen: time.Now(), Online: true},
+	)
 
 	seen := make(chan []byte, 1)
 	srv := &Server{
@@ -40,7 +54,6 @@ func TestDispatchControlHTTP(t *testing.T) {
 			seen <- buf
 		},
 	}
-	clientPeer := mustPeerID(t)
 	serverConn := newFakeConn(self, clientPeer)
 
 	serverEnd, clientEnd := net.Pipe()
@@ -60,15 +73,60 @@ func TestDispatchControlHTTP(t *testing.T) {
 	}
 }
 
+// TestDispatchControlHTTPRefusesNonMember (B1): an HTTP control stream
+// from a stranger never reaches ControlHTTP, and the stream closes.
+func TestDispatchControlHTTPRefusesNonMember(t *testing.T) {
+	self, priv := mustSelf(t)
+	root := newRootKey(t)
+	clientPeer := mustPeerID(t)
+	// The roster holds self only: the client peer is a stranger.
+	store := rosterStore(t, self, priv, root,
+		core.Device{PeerID: self, Name: "self", Version: Version, LastSeen: time.Now(), Online: true},
+	)
+
+	called := make(chan struct{}, 1)
+	srv := &Server{
+		Store: store,
+		Self:  self,
+		ControlHTTP: func(stream Stream) {
+			called <- struct{}{}
+		},
+	}
+	serverConn := newFakeConn(self, clientPeer)
+
+	serverEnd, clientEnd := net.Pipe()
+	defer serverEnd.Close()
+	defer clientEnd.Close()
+	go srv.handleStream(context.Background(), serverConn, &fakeStream{Conn: serverEnd})
+	// The write may fail outright (the server closes the stream on
+	// refusal): either way ControlHTTP must not run.
+	_, _ = clientEnd.Write([]byte{byte(transport.StreamControl), 'P', 'O', 'S', 'T', ' '})
+	select {
+	case <-called:
+		t.Fatal("ControlHTTP was called for a non-member")
+	case <-time.After(500 * time.Millisecond):
+	}
+	_ = clientEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := clientEnd.Read(buf); err == nil {
+		t.Fatal("non-member HTTP stream stayed open and delivered a byte")
+	}
+}
+
 // TestDispatchControlOpBytes proves the fork's other branch: op bytes
 // 0x01/0x02/0x03 still reach the op dispatcher. A roster-notice
-// (0x03) fires OnRosterNotice; ControlHTTP is never called.
+// (0x03) fires OnRosterNotice; ControlHTTP is never called. The
+// sender is a roster member: a non-member notice is refused (Mn1,
+// covered at the Server level by
+// TestQUICBridgeRosterNoticeRefusesNonMember).
 func TestDispatchControlOpBytes(t *testing.T) {
-	store, err := identity.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	self, _ := store.Self()
+	self, priv := mustSelf(t)
+	root := newRootKey(t)
+	clientPeer := mustPeerID(t)
+	store := rosterStore(t, self, priv, root,
+		core.Device{PeerID: self, Name: "self", Version: Version, LastSeen: time.Now(), Online: true},
+		core.Device{PeerID: clientPeer, Name: "client", Version: Version, LastSeen: time.Now(), Online: true},
+	)
 
 	noticed := make(chan uint64, 1)
 	srv := &Server{
@@ -79,7 +137,6 @@ func TestDispatchControlOpBytes(t *testing.T) {
 			t.Error("ControlHTTP called for an op stream")
 		},
 	}
-	clientPeer := mustPeerID(t)
 	serverConn := newFakeConn(self, clientPeer)
 
 	serverEnd, clientEnd := net.Pipe()

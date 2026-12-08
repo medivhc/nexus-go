@@ -29,7 +29,10 @@ Start the daemon: listen for QUIC connections and serve the network.
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
 control dispatcher (join, roster-sync, roster-notice by op byte; an
-HTTP method start goes to the M3 Connect control plane instead),
+HTTP method start goes to the M3 Connect control plane instead, and
+only roster members that are not revoked reach it — a stranger that
+completes the QUIC handshake is refused before any RPC is served;
+join by op byte stays open to non-members, gated by the join code),
 0x02 terminal goes to the M4 terminal dispatcher (persistent sessions,
 roster members only, revoked peers refused before any frame is read),
 0x03 service goes to the M5 service dispatcher (published services,

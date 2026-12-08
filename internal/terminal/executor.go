@@ -198,9 +198,7 @@ func (e *localExecutor) RunExec(ctx context.Context, argv []string, env map[stri
 	if len(argv) == 0 {
 		return ExecResult{}, fmt.Errorf("terminal: exec needs a command")
 	}
-	if timeout <= 0 {
-		timeout = DefaultExecTimeout
-	}
+	timeout = ClampExecTimeout(timeout)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -230,11 +228,20 @@ func (e *localExecutor) RunExec(ctx context.Context, argv []string, env map[stri
 		return ExecResult{}, fmt.Errorf("terminal: exec start %q: %w", argv[0], err)
 	}
 	// CommandContext kills the process itself on timeout; the group
-	// kill below covers children it does not know about. The done
-	// channel stops the watchdog once Wait has reaped the process,
-	// so a late ctx fire cannot kill a reused pid.
+	// kill below covers children it does not know about. The watchdog
+	// exits when done closes; done is closed the moment Wait returns
+	// (below), and RunExec then waits briefly for the watchdog to
+	// observe it — so a ctx fire racing Wait's return cannot kill a
+	// pid the OS has already recycled for another process. The
+	// guarantee is not absolute: a watchdog already inside
+	// killProcessGroup when done closes still issues that one kill
+	// (its target is the process group, and the group is reaped with
+	// the process, so the window is the kill syscall itself, not an
+	// unbounded race after reaping).
 	done := make(chan struct{})
+	watchdogDone := make(chan struct{})
 	go func() {
+		defer close(watchdogDone)
 		select {
 		case <-ctx.Done():
 			if cmd.Process != nil {
@@ -245,6 +252,12 @@ func (e *localExecutor) RunExec(ctx context.Context, argv []string, env map[stri
 	}()
 	waitErr := cmd.Wait()
 	close(done)
+	// Rendezvous: give the watchdog a short moment to see done
+	// before this function returns and the caller reuses anything.
+	select {
+	case <-watchdogDone:
+	case <-time.After(100 * time.Millisecond):
+	}
 
 	timedOut := ctx.Err() == context.DeadlineExceeded
 

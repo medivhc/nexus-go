@@ -1,7 +1,9 @@
 package relay
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -13,6 +15,7 @@ import (
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"google.golang.org/protobuf/proto"
 )
 
 // ---- fixture: manager + two members on one fake hub ----
@@ -198,7 +201,83 @@ func TestSyncPullAppliesRoster(t *testing.T) {
 	}
 }
 
-// TestSyncRefusesNonMember: a stranger cannot enumerate the roster.
+// TestParsePullResponseHugeRevokedCount (Mj2): a pull response whose
+// revoked-count is astronomical (2^40) must return a format error,
+// never panic in make() or OOM the daemon. The body below is otherwise
+// well-formed: the count is checked against the remaining bytes
+// before anything is allocated.
+func TestParsePullResponseHugeRevokedCount(t *testing.T) {
+	self := testPeerID(t, 1)
+	manager := testPeerID(t, 2)
+	selfDev := core.Device{PeerID: self, Name: "member", Version: Version, LastSeen: time.Now(), Online: true}
+	resp := &nexusv1.JoinResponse{
+		Self:          deviceToProto(selfDev),
+		RootPublicKey: make([]byte, 32),
+		Roster:        []*nexusv1.Device{deviceToProto(selfDev)},
+		RosterVersion: 1,
+	}
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(respBytes)))
+	body.Write(lenBuf[:n])
+	body.Write(respBytes)
+	n = binary.PutUvarint(lenBuf[:], 1<<40)
+	body.Write(lenBuf[:n])
+	// No revoked entries follow: the count alone must be refused.
+	if _, err := parsePullResponse(body.Bytes(), self, manager); err == nil {
+		t.Fatal("parsePullResponse with revoked-count 2^40 succeeded, want a format error")
+	} else if !strings.Contains(err.Error(), "revoked count") {
+		t.Fatalf("error = %v, want it to name the revoked count", err)
+	}
+}
+
+// TestParsePullResponseRevokedRoundTrip: a well-formed pull response
+// with a small revoked list still parses (the bound must not reject
+// legitimate counts).
+func TestParsePullResponseRevokedRoundTrip(t *testing.T) {
+	self := testPeerID(t, 1)
+	manager := testPeerID(t, 2)
+	revoked := testPeerID(t, 3)
+	selfDev := core.Device{PeerID: self, Name: "member", Version: Version, LastSeen: time.Now(), Online: true}
+	resp := &nexusv1.JoinResponse{
+		Self:          deviceToProto(selfDev),
+		RootPublicKey: make([]byte, 32),
+		Roster:        []*nexusv1.Device{deviceToProto(selfDev)},
+		RosterVersion: 1,
+	}
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(respBytes)))
+	body.Write(lenBuf[:n])
+	body.Write(respBytes)
+	n = binary.PutUvarint(lenBuf[:], 1)
+	body.Write(lenBuf[:n])
+	body.Write(revoked[:])
+	fetch, err := parsePullResponse(body.Bytes(), self, manager)
+	if err != nil {
+		t.Fatalf("parsePullResponse: %v", err)
+	}
+	if len(fetch.Revoked) != 1 || fetch.Revoked[0] != revoked {
+		t.Fatalf("revoked = %x, want [%x]", fetch.Revoked, revoked)
+	}
+}
+
+func testPeerID(t *testing.T, n byte) core.PeerID {
+	t.Helper()
+	var p core.PeerID
+	for i := range p {
+		p[i] = n
+	}
+	return p
+}
 func TestSyncRefusesNonMember(t *testing.T) {
 	n := setupSyncNet(t)
 	stranger := newFakeTransport(t, n.hub)

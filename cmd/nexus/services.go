@@ -17,6 +17,7 @@ import (
 func init() {
 	Register("services", cmdServices)
 	Register("publish", cmdPublish)
+	Register("unpublish", cmdUnpublish)
 }
 
 const servicesUsage = `usage: nexus services
@@ -41,6 +42,16 @@ Only services listening on this device may be published here (R37).
 The daemon checks the name belongs to this device; a port that is not
 listening yet is still published, but listed with health "unknown"
 until it answers.
+`
+
+const unpublishUsage = `usage: nexus unpublish <name>
+
+Withdraw a service published on this device (the reverse of
+nexus publish, R37): the name stops resolving and disappears from
+nexus services.
+
+  <name>    service name, short (code-server) or full
+            (code-server.xc-pc-linux.internal)
 `
 
 func cmdServices(args []string) error {
@@ -170,4 +181,70 @@ func cmdPublish(args []string) error {
 	}
 	fmt.Printf("published %s (%s :%d)\n", fullName, proto, port)
 	return nil
+}
+
+// cmdUnpublish withdraws a published service through the daemon's
+// DirectoryService (R37), symmetric with cmdPublish: a short name
+// is expanded to <name>.<this-device>.internal the same way.
+func cmdUnpublish(args []string) error {
+	if hasHelp(args) {
+		fmt.Print(unpublishUsage)
+		return nil
+	}
+	pos, flags, err := parseMixedArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := checkFlags(flags); err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("usage: nexus unpublish <name>")
+	}
+	name := pos[0]
+	fullName := name
+	if parsed, ok := routing.ParseInternalName(name); ok {
+		if parsed.Service == "" {
+			return fmt.Errorf("bad name %q: it names a device, not a service", name)
+		}
+		fullName = parsed.Full
+	} else if strings.Contains(name, ".") {
+		return fmt.Errorf("bad name %q: want a service name like code-server, or a full <service>.<device>.internal name", name)
+	} else {
+		selfName, err := localDeviceName()
+		if err != nil {
+			return err
+		}
+		fullName = strings.ToLower(name) + "." + strings.ToLower(selfName) + ".internal"
+	}
+	c, err := control.DialLocal()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = c.Directory.RevokeService(ctx, connect.NewRequest(&nexusv1.RevokeServiceRequest{Name: fullName}))
+	if err != nil {
+		return fmt.Errorf("unpublish service: %w", err)
+	}
+	fmt.Printf("unpublished %s\n", fullName)
+	return nil
+}
+
+// localDeviceName returns this device's roster name from the local
+// store (shared by publish and unpublish for short-name expansion).
+func localDeviceName() (string, error) {
+	store, err := identity.DefaultStore()
+	if err != nil {
+		return "", err
+	}
+	self, _ := store.Self()
+	if roster, rerr := store.Roster(); rerr == nil {
+		for _, d := range roster {
+			if d.PeerID == self {
+				return string(d.Name), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("this device has no name in the roster yet; run `nexus init <name>` or `nexus join <code>` first")
 }

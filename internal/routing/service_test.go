@@ -57,6 +57,9 @@ type fakeDialer struct {
 	// behaviour, kept for callers that do not care).
 	from  core.PeerID
 	serve func(ctx context.Context, peer core.PeerID, far net.Conn)
+	// dialed records every Conn handed out, so tests can assert the
+	// client side closed the underlying connection (Mj4).
+	dialed []*fakeStreamConn
 }
 
 func (f *fakeDialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (relay.Conn, error) {
@@ -102,11 +105,13 @@ func (f *fakeDialer) dial(ctx context.Context, peer core.PeerID, fail bool) (rel
 			f.serve(context.Background(), origin, far)
 		}()
 	}
-	return &fakeStreamConn{
+	conn := &fakeStreamConn{
 		stream: near,
 		peer:   peer,
 		paths:  []core.Path{{ID: "fake", Via: core.PathDirect}},
-	}, nil
+	}
+	f.dialed = append(f.dialed, conn)
+	return conn, nil
 }
 
 // startTCPEcho starts a loopback TCP echo server and returns its port.
@@ -480,6 +485,57 @@ func TestDialServiceRelayFallback(t *testing.T) {
 	}
 	if string(buf[:n]) != "via-relay" {
 		t.Fatalf("echo = %q, want via-relay", buf[:n])
+	}
+}
+
+// TestDialServiceUDPCloseClosesConn (Mj4): closing a UDP
+// ServiceUDPConn must close the underlying relay connection, like
+// the TCP stream conn does. Before the fix, ServiceUDPConn.Close
+// closed only the stream and leaked the conn.
+func TestDialServiceUDPCloseClosesConn(t *testing.T) {
+	targetDev := testDevice(t, "b-box", "10.144.144.8:4433")
+	clientStore, clientSelf, _ := testStore(t, "a-box", targetDev)
+	targetStore, targetSelf, _ := testStore(t, "b-box")
+	clientDev := core.Device{PeerID: clientSelf, Name: "a-box", Version: "0.1.0", Addrs: []netip.AddrPort{netip.MustParseAddrPort("10.144.144.9:4433")}}
+	targetRoot, err := targetStore.Root()
+	if err != nil {
+		t.Fatalf("target Root: %v", err)
+	}
+	sig, err := identity.SignDevice(targetRoot, clientDev)
+	if err != nil {
+		t.Fatalf("SignDevice a-box: %v", err)
+	}
+	if err := targetStore.AddDevice(clientDev, sig); err != nil {
+		t.Fatalf("AddDevice a-box to target roster: %v", err)
+	}
+
+	targetEngine := NewEngine(targetStore.Dir(), targetStore, targetSelf, nil)
+	if err := targetEngine.Publish(core.Service{Name: "echo.b-box.internal", Device: "b-box", Proto: "udp", Port: 9999}); err != nil {
+		t.Fatalf("Publish on target: %v", err)
+	}
+	targetDispatcher := &ServiceDispatcher{Engine: targetEngine, DialUDP: func(port int) (packetConn, error) {
+		return newFakePacketConn(), nil
+	}}
+
+	dialer := &fakeDialer{
+		from: clientSelf,
+		serve: func(ctx context.Context, peer core.PeerID, far net.Conn) {
+			targetDispatcher.Handle(ctx, peer, far)
+		},
+	}
+	clientEngine := NewEngine(clientStore.Dir(), clientStore, clientSelf, dialer)
+	conn, err := clientEngine.DialService(context.Background(), "echo.b-box.internal", 9999, "udp")
+	if err != nil {
+		t.Fatalf("DialService udp: %v", err)
+	}
+	if len(dialer.dialed) != 1 {
+		t.Fatalf("dialed conns = %d, want 1", len(dialer.dialed))
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !dialer.dialed[0].closed {
+		t.Fatal("underlying conn was not closed by ServiceUDPConn.Close (conn leak)")
 	}
 }
 

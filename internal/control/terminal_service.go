@@ -82,6 +82,15 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 	// stream itself ends (ctx done). Returning on input EOF would
 	// lose a fast command's output: a client with piped stdin
 	// half-closes at once, before the command has printed.
+	//
+	// A SendInput error is NOT swallowed: a full input queue (or a
+	// pump that has already ended) means the bytes are lost, and the
+	// client must learn that — the pump reports it on inputErr and
+	// the handler returns, closing the attach stream, so the client
+	// sees the disconnect and can re-attach instead of typing into
+	// a void. (Resize errors stay swallowed: a lost resize is
+	// cosmetic, and closing the stream over it would be worse.)
+	inputErr := make(chan error, 1)
 	go func() {
 		for {
 			msg, err := stream.Receive()
@@ -89,7 +98,13 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 				return
 			}
 			if len(msg.Stdin) > 0 {
-				_ = sub.SendInput(msg.Stdin)
+				if err := sub.SendInput(msg.Stdin); err != nil {
+					select {
+					case inputErr <- err:
+					default:
+					}
+					return
+				}
 			}
 			if msg.Cols > 0 && msg.Rows > 0 {
 				_ = sub.Resize(int(msg.Cols), int(msg.Rows))
@@ -111,6 +126,12 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 		select {
 		case <-ctx.Done():
 			return nil
+		case err := <-inputErr:
+			// Input could not be delivered (queue full, or the
+			// pump ended): end the attach so the client sees the
+			// disconnect and re-attaches, instead of believing
+			// its keystrokes arrived.
+			return connect.NewError(connect.CodeUnavailable, fmt.Errorf("terminal: attach input was not delivered: %w", err))
 		case c, ok := <-sub.C:
 			if !ok {
 				return nil
@@ -134,6 +155,9 @@ func (s *TerminalService) Exec(ctx context.Context, req *connect.Request[nexusv1
 	if timeoutMs > 0 {
 		timeout = time.Duration(timeoutMs) * time.Millisecond
 	}
+	// The proto carries an untrusted timeout: clamp it (Mn3) so a
+	// remote caller cannot ask for an unbounded exec.
+	timeout = terminal.ClampExecTimeout(timeout)
 	res, err := s.m.Exec(ctx, terminal.ExecRequest{
 		Device:  core.NodeID(req.Msg.Device),
 		Argv:    req.Msg.Argv,

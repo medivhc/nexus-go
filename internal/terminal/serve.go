@@ -109,7 +109,8 @@ func (m *Manager) openLocalFor(owner core.PeerID, command string, cols, rows int
 		rec: SessionRecord{
 			ID: id, Device: m.SelfName, Command: command,
 			State: core.SessionDetached, Cols: cols, Rows: rows,
-			Owner: ownerHex,
+			CreatedAt: time.Now(),
+			Owner:     ownerHex,
 		},
 		subs:     map[*subscriber]struct{}{},
 		handle:   handle,
@@ -242,7 +243,7 @@ func (m *Manager) serveExec(ctx context.Context, peer core.PeerID, stream Stream
 		writeErrFrame(stream, "exec needs a command")
 		return
 	}
-	timeout := time.Duration(f.TimeoutMs) * time.Millisecond
+	timeout := ClampExecTimeout(time.Duration(f.TimeoutMs) * time.Millisecond)
 	res, err := m.Executor.RunExec(ctx, f.Argv, f.Env, timeout)
 	if err != nil {
 		writeErrFrame(stream, err.Error())

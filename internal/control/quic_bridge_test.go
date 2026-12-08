@@ -21,12 +21,17 @@ import (
 )
 
 // TestQUICBridgeListDevices is the M3 acceptance proof at the control
-// layer: a Connect client talks to NodeService.ListDevices over a QUIC
-// 0x01 control stream — kind byte + raw HTTP/1.1 — dispatched by the
-// real relay.Server (peek: 'P' starts an HTTP method, so the stream
-// goes to ControlHTTP with the byte pushed back) and served by the
-// same control.Server mux as the loopback listener. A second call on
-// the same stream proves HTTP keep-alive survives the bridge.
+// layer — for a MEMBER peer: a Connect client talks to
+// NodeService.ListDevices over a QUIC 0x01 control stream — kind byte
+// + raw HTTP/1.1 — dispatched by the real relay.Server (peek: 'P'
+// starts an HTTP method, so the stream goes to ControlHTTP with the
+// byte pushed back) and served by the same control.Server mux as the
+// loopback listener. A second call on the same stream proves HTTP
+// keep-alive survives the bridge.
+//
+// The dialing peer here is the manager itself (self), which is in the
+// roster: the HTTP control plane is members-only (B1). The
+// non-member case is TestQUICBridgeListDevicesRefusesNonMember below.
 func TestQUICBridgeListDevices(t *testing.T) {
 	dir := t.TempDir()
 	store, self := newManagerStore(t, dir, "mgrnode")
@@ -34,7 +39,7 @@ func TestQUICBridgeListDevices(t *testing.T) {
 	ctrlSrv := New()
 	ctrlSrv.RegisterNode(NewNodeService(store))
 	var httpCalls atomic.Int32
-	clientConn, relaySrv := newBridge(t, store, self, func(s relay.Stream) {
+	clientConn, relaySrv := newBridgePeer(t, store, self, self, func(s relay.Stream) {
 		httpCalls.Add(1)
 		ctrlSrv.ServeStream(s)
 	}, nil)
@@ -68,16 +73,92 @@ func TestQUICBridgeListDevices(t *testing.T) {
 	_ = stream.Close()
 }
 
+// TestQUICBridgeListDevicesRefusesNonMember (B1): a stranger — a fresh
+// random PeerID in no roster — gets no control-plane service at all.
+// ListDevices must fail and ControlHTTP must never be called: before
+// the B1 fix this exact dialer proved the hole by succeeding.
+func TestQUICBridgeListDevicesRefusesNonMember(t *testing.T) {
+	dir := t.TempDir()
+	store, self := newManagerStore(t, dir, "mgrnode")
+
+	ctrlSrv := New()
+	ctrlSrv.RegisterNode(NewNodeService(store))
+	var httpCalls atomic.Int32
+	clientConn, relaySrv := newBridge(t, store, self, func(s relay.Stream) {
+		httpCalls.Add(1)
+		ctrlSrv.ServeStream(s)
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = relaySrv.Serve(ctx) }()
+
+	stream, err := clientConn.OpenStream(transport.StreamControl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if _, err := stream.Write([]byte{byte(transport.StreamControl)}); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient("http://quic-stream", &http.Client{Transport: &pipeRoundTripper{conn: stream}})
+	if _, err := client.Node.ListDevices(ctx, connect.NewRequest(&nexusv1.ListDevicesRequest{})); err == nil {
+		t.Fatal("non-member ListDevices over QUIC succeeded, want a refusal")
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("ControlHTTP called %d times for a non-member, want 0", httpCalls.Load())
+	}
+}
+
+// TestQUICBridgeRosterNoticeRefusesNonMember (Mn1): a roster-notice
+// (op 0x03) from a stranger must not trigger a pull — OnRosterNotice
+// stays silent and the stream is closed.
+func TestQUICBridgeRosterNoticeRefusesNonMember(t *testing.T) {
+	dir := t.TempDir()
+	store, self := newManagerStore(t, dir, "mgrnode")
+
+	noticed := make(chan uint64, 1)
+	clientConn, relaySrv := newBridge(t, store, self, nil, func(version uint64) { noticed <- version })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = relaySrv.Serve(ctx) }()
+
+	stream, err := clientConn.OpenStream(transport.StreamControl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	var notice [10]byte
+	notice[0] = byte(transport.StreamControl)
+	notice[1] = 0x03 // roster-notice op
+	binary.BigEndian.PutUint64(notice[2:], 42)
+	// The write itself may fail (the server closes the stream
+	// without reading once it sees a non-member): either way the
+	// notice must not be delivered.
+	_, _ = stream.Write(notice[:])
+	select {
+	case v := <-noticed:
+		t.Fatalf("non-member roster notice was delivered (version %d), want a refusal", v)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := expectStreamClosed(t, stream); err != nil {
+		t.Fatalf("non-member notice stream: %v", err)
+	}
+}
+
 // TestQUICBridgeOpBytesStillWork: the peek must not disturb the op
 // exchanges. A roster-notice (op 0x03) on a 0x01 stream reaches
 // OnRosterNotice with its version, and ControlHTTP is never called.
+// The sender is the manager itself (a member): a non-member notice
+// is refused — see TestQUICBridgeRosterNoticeRefusesNonMember.
 func TestQUICBridgeOpBytesStillWork(t *testing.T) {
 	dir := t.TempDir()
 	store, self := newManagerStore(t, dir, "mgrnode")
 
 	noticed := make(chan uint64, 1)
 	var httpCalls atomic.Int32
-	clientConn, relaySrv := newBridge(t, store, self, func(s relay.Stream) {
+	clientConn, relaySrv := newBridgePeer(t, store, self, self, func(s relay.Stream) {
 		httpCalls.Add(1)
 	}, func(version uint64) { noticed <- version })
 
@@ -172,10 +253,17 @@ func expectStreamClosed(t *testing.T, stream relay.Stream) error {
 
 // newBridge builds a relay.Server over one in-memory server connection
 // (the daemon's Serve setup, minus the real QUIC transport) and
-// returns the dialing end plus the server.
+// returns the dialing end plus the server. The dialing peer is a fresh
+// random PeerID in no roster (a stranger); use newBridgePeer for a
+// member dialer.
 func newBridge(t *testing.T, store *identity.FileStore, self core.PeerID, controlHTTP func(relay.Stream), onNotice func(uint64)) (*memConn, *relay.Server) {
+	return newBridgePeer(t, store, self, mustPeerID(t), controlHTTP, onNotice)
+}
+
+// newBridgePeer is newBridge with an explicit dialing peer identity.
+func newBridgePeer(t *testing.T, store *identity.FileStore, self core.PeerID, clientPeer core.PeerID, controlHTTP func(relay.Stream), onNotice func(uint64)) (*memConn, *relay.Server) {
 	t.Helper()
-	clientConn, serverConn := newMemConnPair(mustPeerID(t), self)
+	clientConn, serverConn := newMemConnPair(clientPeer, self)
 	srv := &relay.Server{
 		Transport:      &memTransport{conn: serverConn},
 		Store:          store,

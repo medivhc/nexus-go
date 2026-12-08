@@ -2,7 +2,9 @@ package terminal
 
 import (
 	"context"
+	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,6 +143,245 @@ func TestAttachInputQueuedWhileDown(t *testing.T) {
 
 // readChunks reads n output chunks from sub (replay first, then live)
 // and concatenates their data. It fails the test on timeout.
+// countingConn wraps a terminal Conn and records its first Close.
+type countingConn struct {
+	Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *countingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestAttachDetachClosesPumpAndConn (Mj3): detaching a remote attach
+// must end the pump and close the underlying connection. Before the
+// fix, Close only cancelled the context while forward() sat in a
+// deadline-less readFrame forever, leaking one pump goroutine and one
+// QUIC connection per detach.
+func TestAttachDetachClosesPumpAndConn(t *testing.T) {
+	selfA, selfB := testPeer(1), testPeer(2)
+	devA := core.Device{PeerID: selfA, Name: "alpha"}
+	devB := core.Device{PeerID: selfB, Name: "beta"}
+	rosterA := newFakeRoster(devA, devB)
+	rosterB := newFakeRoster(devA, devB)
+
+	exB := &fakeExecutor{}
+	server := NewManager(t.TempDir(), "beta", selfB, rosterB, exB, nil)
+	if err := server.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	hub := &linkHub{server: server, peer: selfA}
+	hubDialer := hub.dialer()
+	var mu sync.Mutex
+	var conns []*countingConn
+	dialer := &Dialer{
+		Direct: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (Conn, error) {
+			c, err := hubDialer.Direct(ctx, peer, addrs)
+			if err != nil {
+				return nil, err
+			}
+			cc := &countingConn{Conn: c, closed: make(chan struct{})}
+			mu.Lock()
+			conns = append(conns, cc)
+			mu.Unlock()
+			return cc, nil
+		},
+	}
+	exA := &fakeExecutor{}
+	client := testManager(t, t.TempDir(), "alpha", selfA, rosterA, exA, dialer)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id, err := client.Open(ctx, "beta", "tail -f /dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := client.Attach(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := exB.lastHandle()
+	if handle == nil {
+		t.Fatal("server created no session process")
+	}
+	handle.emit("stdout", "one\n")
+	if got := readChunks(t, sub, 1, 5*time.Second); got != "one\n" {
+		t.Fatalf("before detach: got %q, want %q", got, "one\n")
+	}
+	mu.Lock()
+	if len(conns) == 0 {
+		mu.Unlock()
+		t.Fatal("pump dialed no connection")
+	}
+	cc := conns[0]
+	mu.Unlock()
+
+	sub.Close()
+	select {
+	case <-cc.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("underlying connection was not closed within 2s of detach (pump/conn leak)")
+	}
+}
+
+// TestAttachSendInputAfterPumpEnds (Mn5): once the pump has ended
+// (detach), SendInput must fail instead of queueing input onto a dead
+// pump and reporting success.
+func TestAttachSendInputAfterPumpEnds(t *testing.T) {
+	selfA, selfB := testPeer(1), testPeer(2)
+	devA := core.Device{PeerID: selfA, Name: "alpha"}
+	devB := core.Device{PeerID: selfB, Name: "beta"}
+	rosterA := newFakeRoster(devA, devB)
+	rosterB := newFakeRoster(devA, devB)
+
+	exB := &fakeExecutor{}
+	server := NewManager(t.TempDir(), "beta", selfB, rosterB, exB, nil)
+	if err := server.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	hub := &linkHub{server: server, peer: selfA}
+	exA := &fakeExecutor{}
+	client := testManager(t, t.TempDir(), "alpha", selfA, rosterA, exA, hub.dialer())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id, err := client.Open(ctx, "beta", "tail -f /dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := client.Attach(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle := exB.lastHandle()
+	if handle == nil {
+		t.Fatal("server created no session process")
+	}
+	handle.emit("stdout", "one\n")
+	if got := readChunks(t, sub, 1, 5*time.Second); got != "one\n" {
+		t.Fatalf("before detach: got %q, want %q", got, "one\n")
+	}
+	sub.Close()
+	// The pump exits asynchronously after Close; poll until
+	// SendInput reports the ended pump (or time out: it must fail,
+	// never silently succeed).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := sub.SendInput([]byte("after detach")); err != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("SendInput after detach still succeeded after 2s, want an error")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestAttachInputQueueFull (Mn5): input sent while the pump has no
+// stream is queued only up to maxPendingInputBytes; past the cap it
+// is refused loudly instead of growing without bound on a dead
+// session. The link is cut and kept down (failDial) so the pump
+// cannot re-dial and flush.
+func TestAttachInputQueueFull(t *testing.T) {
+	selfA, selfB := testPeer(1), testPeer(2)
+	devA := core.Device{PeerID: selfA, Name: "alpha"}
+	devB := core.Device{PeerID: selfB, Name: "beta"}
+	rosterA := newFakeRoster(devA, devB)
+	rosterB := newFakeRoster(devA, devB)
+
+	exB := &fakeExecutor{}
+	server := NewManager(t.TempDir(), "beta", selfB, rosterB, exB, nil)
+	if err := server.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	hub := &linkHub{server: server, peer: selfA}
+	// Count dials: the pump's re-dial attempt after the cut proves
+	// it has cleared its (now dead) stream — only then is the
+	// queue-only path deterministic. Sending immediately after Cut
+	// races the pump's closeCurrent: sendInput may take the fast
+	// path and write to the closed stream instead of queueing.
+	baseDialer := hub.dialer()
+	var dialMu sync.Mutex
+	dialCount := 0
+	countingDialer := &Dialer{
+		Direct: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (Conn, error) {
+			dialMu.Lock()
+			dialCount++
+			dialMu.Unlock()
+			return baseDialer.Direct(ctx, peer, addrs)
+		},
+	}
+	exA := &fakeExecutor{}
+	client := testManager(t, t.TempDir(), "alpha", selfA, rosterA, exA, countingDialer)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id, err := client.Open(ctx, "beta", "tail -f /dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := client.Attach(ctx, id, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	handle := exB.lastHandle()
+	if handle == nil {
+		t.Fatal("server created no session process")
+	}
+	handle.emit("stdout", "one\n")
+	if got := readChunks(t, sub, 1, 5*time.Second); got != "one\n" {
+		t.Fatalf("before cut: got %q, want %q", got, "one\n")
+	}
+	// Sever the path and keep it down: the pump re-dials into a
+	// failing dialer, so its stream stays nil and input queues.
+	// failDial goes up before the cut so no re-dial can succeed.
+	hub.setFailDial(true)
+	dialMu.Lock()
+	baseCount := dialCount
+	dialMu.Unlock()
+	hub.Cut()
+	// Wait for the pump's first re-dial attempt past the cut (one
+	// more dial than before it): it runs only after the pump
+	// cleared its stream, so the sends below take the queue path,
+	// not the fast path onto a dead stream.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		dialMu.Lock()
+		n := dialCount
+		dialMu.Unlock()
+		if n > baseCount {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pump did not re-dial after the cut")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	big := make([]byte, 8*1024)
+	var lastErr error
+	for i := 0; i < 16; i++ {
+		lastErr = sub.SendInput(big)
+		if lastErr != nil {
+			break
+		}
+	}
+	if lastErr == nil {
+		t.Fatal("SendInput accepted 128 KiB while the pump was down, want an input-queue-full error")
+	}
+	if !strings.Contains(lastErr.Error(), "input queue full") {
+		t.Fatalf("SendInput error = %v, want it to name the full input queue", lastErr)
+	}
+}
+
 func readChunks(t *testing.T, sub *Subscription, n int, timeout time.Duration) string {
 	t.Helper()
 	var sb strings.Builder

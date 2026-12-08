@@ -80,6 +80,8 @@ type Server struct {
 	// A stream arriving over the relay (controlRelayEndpoint) never
 	// reaches this hook: relayed payloads are framed, so raw HTTP
 	// cannot ride them — HTTP-over-QUIC is direct-only in I2.
+	// Admission is done by dispatchControl before this hook runs:
+	// only roster members that are not revoked reach it.
 	ControlHTTP func(stream Stream)
 	// ServiceHandler, when set, serves inbound 0x03 service streams
 	// (M5, I2). It receives the authenticated connection peer and
@@ -325,6 +327,21 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 	}
 }
 
+// isAdmittedMember reports whether peer may use the privileged
+// control plane: a roster member that is not revoked. Revoked peers
+// are absent from the roster, so the revocation check is defence in
+// depth (and covers stores whose roster still lists a peer the
+// revocation list already names).
+func isAdmittedMember(store identity.Store, peer core.PeerID) bool {
+	if !isRosterMember(store, peer) {
+		return false
+	}
+	if rc, ok := store.(RevocationChecker); ok && rc.IsRevoked(peer) {
+		return false
+	}
+	return true
+}
+
 // dispatchControl is the 0x01 fork (M3, I2 Phase 2): after the kind
 // byte, peek one more byte. An ASCII uppercase letter starts an HTTP
 // method (Connect uses POST, and GET for idempotent unary calls), so
@@ -335,11 +352,15 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 // the pre-M3 behaviour for garbage on a control stream is preserved.
 // No new kind byte is added and DESIGN §4's stream table is untouched.
 //
-// Trust note: the peer was already authenticated by the QUIC handshake
-// (handleConn ran before any stream was accepted), so an HTTP stream
-// here is from a network member — the same trust the op handlers
-// already rely on. Membership (roster) checks, if a method ever needs
-// them, belong in the service handler, not here.
+// Admission timing (see also roster_sync.go and routing/service.go):
+// the HTTP branch is checked here, after the one-byte peek and before
+// any HTTP parsing — the check needs no frame, and refusing is a plain
+// stream close (no refusal frame is written, so no read-then-refuse
+// deadlock is possible). The op branch is NOT checked here: join
+// (0x01) must stay open to non-members (the join code is its gate),
+// and roster-sync (0x02) reads its request frame first, then checks
+// membership, because a refusal frame must follow the client's
+// already-written request on a synchronous transport.
 func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream Stream) error {
 	s.init()
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
@@ -350,6 +371,16 @@ func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream S
 	}
 	ps := &peekedStream{Stream: stream, prefix: []byte{b}}
 	if b >= 'A' && b <= 'Z' {
+		// B1: the Connect control plane (Revoke / RotateRoot /
+		// Exec on any device) is members-only. The QUIC handshake
+		// proves only that the peer holds *some* ed25519 key, so
+		// a stranger that passes it must still be refused here,
+		// before ControlHTTP parses anything. Loopback CLI traffic
+		// never reaches this branch (it uses ListenLoopback).
+		if !isAdmittedMember(s.Store, peer) {
+			s.logf("HTTP control stream from non-member/revoked peer %x: refusing", peer)
+			return fmt.Errorf("relay: HTTP control stream from non-member peer %x", peer)
+		}
 		if s.ControlHTTP == nil {
 			return fmt.Errorf("relay: HTTP control stream from %x but no ControlHTTP handler is configured", peer)
 		}
@@ -395,7 +426,7 @@ func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream S
 	case controlOpRosterSync:
 		return s.sync.HandleAs(ctx, peer, stream)
 	case controlOpRosterNotice:
-		return s.handleRosterNotice(stream)
+		return s.handleRosterNotice(peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)
@@ -406,7 +437,17 @@ func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream S
 // big-endian roster version. The notice only says "pull now"; the
 // version is informational (the pull re-checks it). The callback must
 // never block — it runs on this stream handler's goroutine.
-func (s *Server) handleRosterNotice(stream Stream) error {
+//
+// Admission: a notice is a pull trigger, not a join, so only roster
+// members may send one. The check runs BEFORE the version is read:
+// unlike roster-sync, no refusal frame is written here — the stream
+// is just closed — so refusing early cannot deadlock a client that
+// already wrote its 8 bytes on a synchronous transport.
+func (s *Server) handleRosterNotice(peer core.PeerID, stream Stream) error {
+	if !isAdmittedMember(s.Store, peer) {
+		s.logf("roster notice from non-member/revoked peer %x: refusing", peer)
+		return fmt.Errorf("relay: roster notice from non-member peer %x", peer)
+	}
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	var b [8]byte
 	_, err := io.ReadFull(stream, b[:])

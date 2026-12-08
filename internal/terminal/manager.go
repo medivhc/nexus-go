@@ -238,9 +238,15 @@ func (m *Manager) Load() error {
 		return err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for _, rec := range recs {
-		s := &session{rec: rec, subs: map[*subscriber]struct{}{}, ownerHex: rec.Owner}
+		// Restore the persisted dead flag: a session whose process
+		// exited before the restart is dead, and no pump will ever
+		// run for it again. Without this, attachLocal/serveAttach
+		// would register a live subscriber on a dead session and
+		// an attach to it would hang forever after its scrollback
+		// (A2: the subscriber channel is only ever closed by the
+		// pump that no longer exists).
+		s := &session{rec: rec, subs: map[*subscriber]struct{}{}, ownerHex: rec.Owner, dead: rec.State == core.SessionDead}
 		if len(rec.Scrollback) > 0 {
 			seq := int64(0)
 			for _, sc := range rec.Scrollback {
@@ -254,15 +260,18 @@ func (m *Manager) Load() error {
 		m.sessions[rec.ID] = s
 	}
 	// Rebirth runs after the map is populated, without holding m.mu
-	// (it spawns processes). Collect the list first.
+	// (it spawns processes). Collect the list first, then release
+	// the lock BEFORE spawning: rebirth calls m.saveSoon(), which
+	// needs m.mu — spawning under the lock would park every rebirth
+	// goroutine on saveSoon until Load returns (and on any later
+	// slow step added to Load).
 	var locals []*session
 	for _, s := range m.sessions {
 		if !s.rec.Remote && s.rec.State != core.SessionDead {
 			locals = append(locals, s)
 		}
 	}
-	// m.mu is held; rebirth needs session locks only — spawn under a
-	// goroutine each so a slow shell cannot stall the daemon start.
+	m.mu.Unlock()
 	// (Go vet note: the loop variable is captured per-iteration by
 	// the parameter, not by reference.)
 	for _, s := range locals {

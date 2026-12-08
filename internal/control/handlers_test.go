@@ -165,10 +165,19 @@ func TestRoutingServiceRoundTrip(t *testing.T) {
 	if r.GetDomain() != ".internal" || r.GetAction() != nexusv1.RuleAction_RULE_ACTION_DIRECT {
 		t.Errorf("default rule = %+v, want .internal -> DIRECT", r)
 	}
-	// ExplainRoute: local direct, remote direct, unknown blocked.
+	// ExplainRoute: local direct (published service), remote direct,
+	// unknown blocked — and an unpublished local service is blocked
+	// too (B6: Explain checks the local registry).
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
 	ex, err := route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "code-server.xc-pc-linux.internal"}))
 	if err != nil || ex.Msg.GetVia() != "direct" {
 		t.Fatalf("ExplainRoute local = %+v, %v", ex, err)
+	}
+	ex, err = route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "nosuch.xc-pc-linux.internal"}))
+	if err != nil || ex.Msg.GetVia() != "blocked" {
+		t.Fatalf("ExplainRoute unpublished local service = %+v, %v (want blocked)", ex, err)
 	}
 	ex, err = route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "web.nu-sh-1217.internal"}))
 	if err != nil || ex.Msg.GetVia() != "direct" {

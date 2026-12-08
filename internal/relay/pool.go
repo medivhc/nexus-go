@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
@@ -265,15 +266,17 @@ type relayConn struct {
 	stream Stream
 	relay  core.PeerID
 	target core.PeerID
-	opened bool
+	// opened guards the single-stream handout against concurrent
+	// OpenStream calls: a bare bool would let two callers both pass
+	// the check.
+	opened atomic.Bool
 	rtt    time.Duration
 }
 
 func (c *relayConn) OpenStream(kind transport.StreamKind) (Stream, error) {
-	if c.opened {
+	if !c.opened.CompareAndSwap(false, true) {
 		return nil, ErrRelaySingleStream
 	}
-	c.opened = true
 	// The kind byte for the ultimate stream is carried inside the frame
 	// payload by the caller (M4/M5 write it as their first bytes); the
 	// relay only sees RelayFrames.

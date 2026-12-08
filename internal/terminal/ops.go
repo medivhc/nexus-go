@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 )
@@ -98,7 +99,8 @@ func (m *Manager) openLocal(ctx context.Context, command string) (string, error)
 		rec: SessionRecord{
 			ID: id, Device: m.SelfName, Command: command,
 			State: core.SessionAttached, Cols: 80, Rows: 24,
-			Owner: hex.EncodeToString(m.SelfPeer[:]),
+			CreatedAt: time.Now(),
+			Owner:     hex.EncodeToString(m.SelfPeer[:]),
 		},
 		subs:     map[*subscriber]struct{}{},
 		handle:   handle,
@@ -185,6 +187,9 @@ func (m *Manager) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 	if len(req.Argv) == 0 {
 		return ExecResult{}, fmt.Errorf("terminal: exec needs a command")
 	}
+	// A caller-supplied timeout is capped (Mn3): no path — local,
+	// remote, or via the wire — may ask for an unbounded exec.
+	req.Timeout = ClampExecTimeout(req.Timeout)
 	if dev.PeerID == m.SelfPeer {
 		return m.Executor.RunExec(ctx, req.Argv, req.Env, req.Timeout)
 	}

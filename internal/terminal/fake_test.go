@@ -195,6 +195,10 @@ type linkHub struct {
 	peer   core.PeerID // the server's peer, as the client sees it
 	live   []linkPair
 	cuts   int
+	// failDial, when set, makes every new dial fail: the path is
+	// down and stays down (a cut link that never comes back). Tests
+	// use it to hold the remote pump in its re-dial loop.
+	failDial bool
 }
 
 type linkPair struct {
@@ -206,6 +210,15 @@ type linkPair struct {
 // pipe pair. (RelayCandidates is nil: the link is one path; the
 // relay-fallback shape is covered by dialer_test.go with stubbed
 // functions instead.)
+// setFailDial makes every new dial fail (the path is down and stays
+// down). Locked: pipeConn reads the flag under the same mutex, so
+// tests must use this instead of assigning the field directly.
+func (h *linkHub) setFailDial(v bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.failDial = v
+}
+
 func (h *linkHub) dialer() *Dialer {
 	return &Dialer{
 		Direct: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (Conn, error) {
@@ -229,6 +242,12 @@ func (h *linkHub) dialer() *Dialer {
 // not production behaviour (found while testing the input queue,
 // 2026-12-09).
 func (h *linkHub) pipeConn(ctx context.Context) (Conn, error) {
+	h.mu.Lock()
+	failDial := h.failDial
+	h.mu.Unlock()
+	if failDial {
+		return nil, fmt.Errorf("linkHub: dial failed (path down)")
+	}
 	c, s := net.Pipe()
 	h.mu.Lock()
 	h.live = append(h.live, linkPair{client: c, server: s})

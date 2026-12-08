@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -17,6 +18,16 @@ import (
 // Entry ports (I2): mixed-port (SOCKS5+HTTP) 1080, HTTP proxy port
 // 8080, internal SOCKS5 hand-off 127.0.0.1:18081. Everything binds
 // 127.0.0.1 only (R40) via bind-address.
+//
+// 18081 is a RESERVED internal port: it is the hand-off between
+// mihomo and this daemon's own SOCKS5 server, not a user service
+// port. Do not publish a service on 18081, and do not run another
+// backend on it — the daemon binds it at startup, so anything else
+// there fails with "address already in use", and the publish health
+// probe (a bare TCP connect) would mistake the hand-off listener for
+// a live backend. (B8; telling the probe apart from a real backend
+// is I4 polish — a TCP connect cannot say what protocol serves a
+// port.)
 //
 // No external controller in I2: nothing in the daemon or the CLI
 // talks to mihomo over HTTP, and the controller is the half of the
@@ -130,6 +141,14 @@ func (en *Entry) Config() EntryConfig { return en.cfg }
 // Start brings up the internal SOCKS5 hand-off first (mihomo dials
 // it as soon as its rules apply), then applies the mihomo config.
 // The internal SOCKS5 listener binds 127.0.0.1 only.
+//
+// A partial bind is a failure, not a success (B7): hub.Parse
+// returns nil even when one of mihomo's listeners cannot bind (the
+// bind error only appears in mihomo's log), so Start verifies both
+// ports actually accept TCP after Parse and returns an error naming
+// any port that never comes up. The daemon keeps running QUIC on a
+// Start error, but its log then says the entry failed instead of
+// claiming it is listening.
 func (en *Entry) Start() error {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", en.cfg.InternalSOCKS))
 	if err != nil {
@@ -140,12 +159,72 @@ func (en *Entry) Start() error {
 
 	route.SetEmbedMode(true)
 	yaml := renderEntryYAML(en.cfg)
+	// Pre-flight bind check (B7): hub.Parse swallows mihomo's bind
+	// errors, and a post-Parse TCP probe cannot tell a squatter's
+	// listener from mihomo's — any process that accepts TCP makes
+	// the probe pass. So check bindability first, while the ports
+	// are still ours to claim: if another process already holds one,
+	// Start fails here naming that port instead of claiming to
+	// listen. The check is bind-then-close; a squatter that grabs
+	// the port in the tiny window before Parse is still caught by
+	// the post-Parse probe below (nothing listens at all then).
+	if bad := en.preflightPorts(); len(bad) > 0 {
+		ln.Close()
+		return fmt.Errorf("routing: unified entry port(s) %v on 127.0.0.1 already in use; entry is down, QUIC service access still works", bad)
+	}
 	if err := hub.Parse([]byte(yaml)); err != nil {
 		ln.Close()
 		return fmt.Errorf("routing: mihomo hub.Parse: %w", err)
 	}
+	// Verify the listeners hub.Parse was asked for: a port taken by
+	// another process (or any other bind failure) must surface here
+	// as a Start error, not as a daemon that claims to listen.
+	if bad := en.unboundPorts(); len(bad) > 0 {
+		executor.Shutdown()
+		ln.Close()
+		return fmt.Errorf("routing: unified entry failed to bind port(s) %v on 127.0.0.1 (already in use?); entry is down, QUIC service access still works", bad)
+	}
 	en.started = true
 	return nil
+}
+
+// preflightPorts tries to bind each entry port once and returns the
+// ones already held by another process. Each successful bind is
+// closed immediately so hub.Parse can bind the port itself.
+func (en *Entry) preflightPorts() []int {
+	var bad []int
+	for _, port := range []int{en.cfg.MixedPort, en.cfg.HTTPPort} {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			bad = append(bad, port)
+			continue
+		}
+		ln.Close()
+	}
+	return bad
+}
+
+// unboundPorts polls the mixed and HTTP ports until each accepts a
+// TCP connection (mihomo binds them asynchronously after Parse) and
+// returns the ones that never come up within the budget.
+func (en *Entry) unboundPorts() []int {
+	deadline := time.Now().Add(5 * time.Second)
+	var bad []int
+	for _, port := range []int{en.cfg.MixedPort, en.cfg.HTTPPort} {
+		up := false
+		for time.Now().Before(deadline) {
+			if c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond); err == nil {
+				c.Close()
+				up = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !up {
+			bad = append(bad, port)
+		}
+	}
+	return bad
 }
 
 // Stop shuts the entry down: mihomo first, then the internal SOCKS5

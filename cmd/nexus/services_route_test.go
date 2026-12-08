@@ -109,7 +109,7 @@ func TestServicesAndPublishCLI(t *testing.T) {
 }
 
 func TestRouteExplainCLI(t *testing.T) {
-	testControlServer(t)
+	e := testControlServer(t)
 
 	out := captureStdout(t, func() {
 		if err := cmdRoute([]string{"explain", "web.nu-sh-1217.internal"}); err != nil {
@@ -121,13 +121,38 @@ func TestRouteExplainCLI(t *testing.T) {
 		t.Errorf("route explain output = %q", out)
 	}
 
+	// A local service that is NOT published is blocked (B6): the
+	// device exists but the service does not.
+	out = captureStdout(t, func() {
+		if err := cmdRoute([]string{"explain", "code-server.xc-pc-linux.internal"}); err != nil {
+			t.Errorf("cmdRoute explain local unpublished: %v", err)
+		}
+	})
+	if !strings.Contains(out, "via:         blocked") || !strings.Contains(out, "not published on this device") {
+		t.Errorf("route explain local unpublished output = %q", out)
+	}
+
+	// Once published, the same name is direct.
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
 	out = captureStdout(t, func() {
 		if err := cmdRoute([]string{"explain", "code-server.xc-pc-linux.internal"}); err != nil {
 			t.Errorf("cmdRoute explain local: %v", err)
 		}
 	})
-	if !strings.Contains(out, "via:         direct") || !strings.Contains(out, "local device") {
+	if !strings.Contains(out, "via:         direct") || !strings.Contains(out, "published on this device") {
 		t.Errorf("route explain local output = %q", out)
+	}
+
+	// The bare device name (no service part) stays direct.
+	out = captureStdout(t, func() {
+		if err := cmdRoute([]string{"explain", "xc-pc-linux.internal"}); err != nil {
+			t.Errorf("cmdRoute explain bare device: %v", err)
+		}
+	})
+	if !strings.Contains(out, "via:         direct") || !strings.Contains(out, "local device") {
+		t.Errorf("route explain bare device output = %q", out)
 	}
 
 	// route set is honestly unimplemented in I2.
@@ -162,5 +187,44 @@ func TestCLINoControlAddr(t *testing.T) {
 	}
 	if err := cmdServices(nil); err == nil || !strings.Contains(err.Error(), "no control_addr") {
 		t.Errorf("cmdServices without control_addr = %v, want the control-plane error", err)
+	}
+}
+
+func TestUnpublishCLI(t *testing.T) {
+	e := testControlServer(t)
+
+	if err := cmdPublish([]string{"code-server", "18080"}); err != nil {
+		t.Fatalf("cmdPublish: %v", err)
+	}
+	out := captureStdout(t, func() {
+		if err := cmdUnpublish([]string{"code-server"}); err != nil {
+			t.Errorf("cmdUnpublish: %v", err)
+		}
+	})
+	if !strings.Contains(out, "unpublished code-server.xc-pc-linux.internal") {
+		t.Errorf("unpublish output = %q", out)
+	}
+	svcs, err := e.ListServices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(svcs) != 0 {
+		t.Fatalf("engine registry after CLI unpublish = %+v, want empty", svcs)
+	}
+
+	// Unpublishing a service that was never published errors.
+	if err := cmdUnpublish([]string{"nosuch"}); err == nil {
+		t.Error("cmdUnpublish of an unknown service succeeded, want an error")
+	}
+	// The full .internal form works too, and a foreign device is
+	// rejected.
+	if err := cmdPublish([]string{"web", "8080"}); err != nil {
+		t.Fatalf("cmdPublish web: %v", err)
+	}
+	if err := cmdUnpublish([]string{"web.xc-pc-linux.internal"}); err != nil {
+		t.Errorf("cmdUnpublish with full name: %v", err)
+	}
+	if err := cmdUnpublish([]string{"web.nu-sh-1217.internal"}); err == nil {
+		t.Error("cmdUnpublish of a foreign service succeeded, want an error")
 	}
 }
