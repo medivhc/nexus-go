@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
@@ -151,5 +152,177 @@ func TestRelayIgnoresForgedOriginatorFromNonMember(t *testing.T) {
 		t.Fatal("expected forged-originator relay request to be refused")
 	} else if !strings.Contains(err.Error(), "not a roster member") {
 		t.Fatalf("refusal should mention roster membership, got: %v", err)
+	}
+}
+
+// ---- downstream ack read deadline (N3) ----
+
+// TestForwardDownstreamAckReadDeadline: a target that accepts the
+// downstream leg and then goes silent must not hold the forwarder
+// goroutine (and the downstream leg) forever — the ack read fails on
+// the read deadline and the requester is refused promptly.
+func TestForwardDownstreamAckReadDeadline(t *testing.T) {
+	old := joinReadTimeout
+	joinReadTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { joinReadTimeout = old })
+
+	hub := newFakeHub()
+	root := newRootKey(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Silent target: listens, reads the kind byte and the
+	// establishment frame, then never acks.
+	targetTr := newFakeTransport(t, hub)
+	targetAddr := mustAddr("127.0.0.1:14480")
+	if err := targetTr.Listen(targetAddr); err != nil {
+		t.Fatal(err)
+	}
+	targetDev := core.Device{PeerID: targetTr.self, Name: "silent", Addrs: []netip.AddrPort{targetAddr}, Caps: map[string]string{}, Version: Version, LastSeen: time.Now(), Online: true}
+	go func() {
+		for {
+			conn, err := targetTr.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func(c Conn) {
+				defer c.Close()
+				for {
+					s, err := c.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					go func(st Stream) {
+						defer st.Close()
+						if _, err := ReadKind(st); err != nil {
+							return
+						}
+						if _, err := ReadRawFrame(st); err != nil {
+							return
+						}
+						<-ctx.Done()
+					}(s)
+				}
+			}(conn)
+		}
+	}()
+
+	relayTr := newFakeTransport(t, hub)
+	relayAddr := mustAddr("127.0.0.1:14481")
+	if err := relayTr.Listen(relayAddr); err != nil {
+		t.Fatal(err)
+	}
+	relayDev := core.Device{PeerID: relayTr.self, Name: "relay", Addrs: []netip.AddrPort{relayAddr}, Caps: map[string]string{"relay": "1"}, Version: Version, LastSeen: time.Now(), Online: true}
+	requesterTr := newFakeTransport(t, hub)
+	requesterDev := core.Device{PeerID: requesterTr.self, Name: "requester", Addrs: []netip.AddrPort{mustAddr("127.0.0.1:14482")}, Caps: map[string]string{"relay": "1"}, Version: Version, LastSeen: time.Now(), Online: true}
+	relayStore := rosterStore(t, relayTr.self, relayTr.priv, root, requesterDev, relayDev, targetDev)
+	relaySrv := &Server{Transport: relayTr, Store: relayStore, Self: relayTr.self}
+	go func() { _ = relaySrv.Serve(ctx) }()
+
+	t.Cleanup(func() {
+		_ = targetTr.Close()
+		_ = relayTr.Close()
+	})
+
+	stream := openRelayStream(t, hub, requesterTr, relayAddr.String(), targetDev.PeerID)
+	// Guarded by a timeout, not a bare blocking read: without the
+	// fix the forwarder hangs on the silent ack forever, and the
+	// test must fail in seconds instead of hanging the suite.
+	type statusResult struct {
+		body []byte
+		err  error
+	}
+	statusCh := make(chan statusResult, 1)
+	go func() {
+		body, err := ReadStatusFrame(stream)
+		statusCh <- statusResult{body, err}
+	}()
+	start := time.Now()
+	select {
+	case r := <-statusCh:
+		if r.err == nil {
+			t.Fatal("expected refusal when the target never acks the downstream leg")
+		} else if !strings.Contains(r.err.Error(), "target refused") {
+			t.Fatalf("refusal should mention the target, got: %v", r.err)
+		}
+		if dt := time.Since(start); dt > 5*time.Second {
+			t.Fatalf("forwarder held the silent target's ack read for %v (no read deadline?)", dt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwarder hung on the silent target's ack read (no read deadline?)")
+	}
+}
+
+// ---- ack / refusal write deadlines (m4) ----
+
+// TestForwarderRefuseWriteDeadline: refuse() writes its refusal to a
+// peer that has stopped reading; the write must be bounded by
+// joinWriteTimeout (N5 budget) instead of holding the handler
+// goroutine forever. The remote end of the pipe never reads, so
+// without the deadline the write would block indefinitely.
+func TestForwarderRefuseWriteDeadline(t *testing.T) {
+	old := joinWriteTimeout
+	joinWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { joinWriteTimeout = old })
+
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	// b is never read: a's writes block until the deadline fires.
+	requester, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwd := &Forwarder{}
+	done := make(chan error, 1)
+	go func() {
+		done <- fwd.refuse(&fakeStream{Conn: a}, requester, "test refusal")
+	}()
+	start := time.Now()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "test refusal") {
+			t.Fatalf("refuse err = %v, want the refusal reason", err)
+		}
+		if dt := time.Since(start); dt > 5*time.Second {
+			t.Fatalf("refuse held the stalled write for %v (no write deadline?)", dt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("refuse hung on the stalled refusal write (no write deadline?)")
+	}
+}
+
+// TestForwarderTerminateAckWriteDeadline: terminate() writes its ack to
+// a peer that has stopped reading; the write must be bounded by
+// joinWriteTimeout instead of holding the goroutine forever — same
+// shape as the refusal write above, same budget.
+func TestForwarderTerminateAckWriteDeadline(t *testing.T) {
+	old := joinWriteTimeout
+	joinWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { joinWriteTimeout = old })
+
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	from, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fwd := &Forwarder{Endpoint: echoEndpoint{}}
+	done := make(chan error, 1)
+	go func() {
+		done <- fwd.terminate(context.Background(), nil, &fakeStream{Conn: a}, from, from)
+	}()
+	start := time.Now()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "write ack") {
+			t.Fatalf("terminate err = %v, want a write-ack error", err)
+		}
+		if dt := time.Since(start); dt > 5*time.Second {
+			t.Fatalf("terminate held the stalled ack write for %v (no write deadline?)", dt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminate hung on the stalled ack write (no write deadline?)")
 	}
 }

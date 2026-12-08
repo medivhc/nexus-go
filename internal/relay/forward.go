@@ -139,7 +139,12 @@ func (f *Forwarder) Handle(ctx context.Context, conn Conn, stream Stream) error 
 }
 
 func (f *Forwarder) refuse(stream Stream, requester core.PeerID, reason string) error {
+	// Bound the refusal write (N5, same budget as the join handler's
+	// response write): a peer that stops reading must not hold this
+	// handler goroutine forever.
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
 	_ = WriteStatusFrame(stream, false, []byte(reason))
+	clearWriteDeadline(stream)
 	f.logf("relay refused requester=%x: %s", requester, reason)
 	return errors.New("relay: " + reason)
 }
@@ -153,7 +158,12 @@ func (f *Forwarder) terminate(ctx context.Context, conn Conn, stream Stream, fro
 	if f.Endpoint == nil {
 		return f.refuse(stream, from, "no local relay endpoint on this node")
 	}
-	if err := WriteStatusFrame(stream, true, nil); err != nil {
+	// Bound the ack write (N5, same budget as refuse above): a peer
+	// that stops reading must not hold this goroutine forever.
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
+	err := WriteStatusFrame(stream, true, nil)
+	clearWriteDeadline(stream)
+	if err != nil {
 		return fmt.Errorf("relay: write ack: %w", err)
 	}
 	fs := newFrameStream(stream, from)
@@ -190,7 +200,14 @@ func (f *Forwarder) forward(ctx context.Context, stream Stream, requester, targe
 		return f.refuse(stream, requester, fmt.Sprintf("forward establishment frame: %v", err))
 	}
 	// The downstream leg acks only when its own downstream is up.
-	if _, err := ReadStatusFrame(leg); err != nil {
+	// Bound the ack read (N3): without a deadline a target that
+	// accepts the stream and then goes silent would hold this
+	// forwarder goroutine — and the whole downstream leg — forever.
+	// Same budget as establishRelayConn's ack read.
+	setReadDeadline(leg, time.Now().Add(joinReadTimeout))
+	_, err = ReadStatusFrame(leg)
+	clearReadDeadline(leg)
+	if err != nil {
 		legConn.Close()
 		leg.Close()
 		return f.refuse(stream, requester, fmt.Sprintf("target refused: %v", err))

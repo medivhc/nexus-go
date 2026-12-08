@@ -332,6 +332,16 @@ func (s *FileStore) Revoked() ([]core.PeerID, error) {
 // InitAsManager creates the network root key (generation 1) and records
 // this device in the roster, signed by the new root. It is idempotent:
 // if a root already exists the existing key is returned unchanged.
+//
+// The root write and the roster write are two files, so they cannot be
+// one atomic commit: a crash between them leaves root saved with no
+// self entry in the roster (N7). Re-running InitAsManager repairs
+// exactly that state instead of failing: when the root already exists
+// but the roster has no self entry, the self entry is appended (with
+// the same "self" placeholder the fresh path writes; cmd/nexus init
+// then fixes it up with the real name and addresses) and the existing
+// root is returned. A root that already has its self entry is returned
+// unchanged, as before.
 func (s *FileStore) InitAsManager() (RootKey, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -339,10 +349,27 @@ func (s *FileStore) InitAsManager() (RootKey, error) {
 		if len(rf.Private) == 0 {
 			return RootKey{}, ErrNotManagingDevice
 		}
-		return RootKey{
+		root := RootKey{
 			Public:  ed25519.PublicKey(append([]byte(nil), rf.Public...)),
 			Private: ed25519.NewKeyFromSeed(rf.Private),
-		}, nil
+		}
+		// Idempotent repair (N7): root saved, roster missing self
+		// (crash between the two writes on the first run). Append
+		// the self entry instead of returning a half-initialised
+		// store; the caller (cmd/nexus init) replaces this
+		// placeholder with the real device entry.
+		roster, err := s.loadRosterLocked()
+		if err != nil {
+			return RootKey{}, err
+		}
+		if !rosterHasSelf(roster, s.selfID) {
+			roster.Devices = append(roster.Devices, core.Device{PeerID: s.selfID, Name: "self", Version: versionString})
+			roster.Version++
+			if err := s.saveRosterLocked(roster); err != nil {
+				return RootKey{}, err
+			}
+		}
+		return root, nil
 	} else if err != nil && !errors.Is(err, ErrNoRoot) {
 		return RootKey{}, err
 	}
@@ -366,12 +393,27 @@ func (s *FileStore) InitAsManager() (RootKey, error) {
 		return RootKey{}, err
 	}
 	self := core.Device{PeerID: s.selfID, Name: "self", Version: versionString}
-	rf.Devices = append(rf.Devices, self)
-	rf.Version++
+	if !rosterHasSelf(rf, s.selfID) {
+		// A roster file can pre-date this root (e.g. a previous
+		// network's roster left behind after its root was removed):
+		// never record self twice.
+		rf.Devices = append(rf.Devices, self)
+		rf.Version++
+	}
 	if err := s.saveRosterLocked(rf); err != nil {
 		return RootKey{}, err
 	}
 	return root, nil
+}
+
+// rosterHasSelf reports whether roster records peer as a device.
+func rosterHasSelf(rf *rosterFile, peer core.PeerID) bool {
+	for _, d := range rf.Devices {
+		if d.PeerID == peer {
+			return true
+		}
+	}
+	return false
 }
 
 // RotateResult describes a root rotation (R75).

@@ -560,3 +560,511 @@ func TestJoinResponseValidation(t *testing.T) {
 		t.Fatal("expected self-identity mismatch to be rejected")
 	}
 }
+
+// ---- --expect-peer (N1) ----
+
+// TestJoinExpectPeerDirectMatch: the manager's PeerID, passed as the
+// expected identity, verifies against the authenticated connection
+// peer on a direct join.
+func TestJoinExpectPeerDirectMatch(t *testing.T) {
+	m := setupManager(t, 10*time.Minute)
+	joiner := newFakeTransport(t, m.hub)
+	entry, err := JoinWithOptions(context.Background(), joiner, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop", []string{"127.0.0.1:14434"}, joiner.self, JoinOptions{ExpectPeer: m.tr.self})
+	if err != nil {
+		t.Fatalf("join with matching --expect-peer failed: %v", err)
+	}
+	if entry.Self.PeerID != joiner.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, joiner.self)
+	}
+}
+
+// TestJoinExpectPeerDirectRootMatch: the root fingerprint (hex, as
+// printed by `nexus init` / `nexus invite`) is the fingerprint form of
+// the expectation, checked against the root key in the response.
+func TestJoinExpectPeerDirectRootMatch(t *testing.T) {
+	m := setupManager(t, 10*time.Minute)
+	joiner := newFakeTransport(t, m.hub)
+	var exp core.PeerID
+	copy(exp[:], m.root.Public)
+	entry, err := JoinWithOptions(context.Background(), joiner, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop", []string{"127.0.0.1:14434"}, joiner.self, JoinOptions{ExpectRootFingerprint: exp})
+	if err != nil {
+		t.Fatalf("join with matching root fingerprint failed: %v", err)
+	}
+	if string(entry.Root) != string(m.root.Public) {
+		t.Fatal("root public key mismatch")
+	}
+}
+
+// TestJoinExpectPeerDirectMismatchPersistsNothing: an expected PeerID
+// that is not the manager's fails the join fail-fast (N1) — right
+// after the dial, before the code is presented — so the manager side
+// is untouched: no phantom roster entry, and the code stays usable.
+// The check runs against a real FileStore driven exactly the way
+// cmd/nexus join drives it (ApplyJoinResult only when Join
+// succeeded), so "no write" is observed on the store itself, not just
+// on Join's return values.
+//
+// Contrast the fingerprint form (next test): the root key is only in
+// the response, so that check runs after the code is presented and
+// the manager has already admitted the joiner and spent the code.
+// Only the PeerID form on a direct dial avoids presenting the code
+// before the manager is proven; proving the root before presentation
+// in the fingerprint case needs per-entry response signatures (I4
+// work).
+func TestJoinExpectPeerDirectMismatchPersistsNothing(t *testing.T) {
+	m := setupManager(t, 10*time.Minute)
+	joiner := newFakeTransport(t, m.hub)
+	wrong, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := identity.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := JoinWithOptions(context.Background(), joiner, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop", []string{"127.0.0.1:14434"}, joiner.self, JoinOptions{ExpectPeer: wrong})
+	if err == nil {
+		t.Fatal("expected join with a mismatched --expect-peer to fail")
+	} else if !strings.Contains(err.Error(), "identity mismatch") {
+		t.Fatalf("error should mention identity mismatch, got: %v", err)
+	}
+	if entry != nil {
+		t.Fatal("failed join returned a roster entry")
+	}
+	// The CLI persists via ApplyJoinResult only when Join succeeded;
+	// Join returned an error and no entry here, so that step never
+	// runs — assert the store itself stayed empty.
+	if _, err := local.RootPublic(); !errors.Is(err, identity.ErrNoRoot) {
+		t.Fatalf("failed join left a root key in the local store (RootPublic err = %v, want ErrNoRoot)", err)
+	}
+	if roster, err := local.Roster(); err != nil || len(roster) != 0 {
+		t.Fatalf("failed join left %d roster devices in the local store, want 0 (err %v)", len(roster), err)
+	}
+	// Manager side: the fail-fast ran before the code was presented,
+	// so the manager admitted nobody and the code is still usable.
+	if roster, err := m.store.Roster(); err != nil || len(roster) != 1 {
+		t.Fatalf("manager roster = %d devices after fail-fast mismatch, want 1 (manager only, err %v)", len(roster), err)
+	}
+	if err := m.codes.CheckCode(m.code); err != nil {
+		t.Fatalf("code should still be usable after fail-fast mismatch, CheckCode = %v", err)
+	}
+	// And the same code then admits a join with the right PeerID:
+	// the mismatch did not burn it.
+	joiner2 := newFakeTransport(t, m.hub)
+	if _, err := JoinWithOptions(context.Background(), joiner2, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop", []string{"127.0.0.1:14434"}, joiner2.self, JoinOptions{ExpectPeer: m.tr.self}); err != nil {
+		t.Fatalf("re-join with the same code and the correct --expect-peer failed: %v", err)
+	}
+	waitCodeSpent(t, m.codes, m.code)
+}
+
+// TestJoinExpectRootFingerprintDirectMismatchBurnsCode: the fingerprint
+// form can only be checked against the response, so by the time the
+// mismatch is known the manager has already admitted the joiner and
+// spent the code. The join still fails joiner-side (nothing is
+// persisted locally), but manager-side the phantom roster entry and
+// the spent code are the price of the late check — the documented
+// reason to prefer --expect-peer on a direct dial.
+func TestJoinExpectRootFingerprintDirectMismatchBurnsCode(t *testing.T) {
+	m := setupManager(t, 10*time.Minute)
+	joiner := newFakeTransport(t, m.hub)
+	wrong, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := identity.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := JoinWithOptions(context.Background(), joiner, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop", []string{"127.0.0.1:14434"}, joiner.self, JoinOptions{ExpectRootFingerprint: wrong})
+	if err == nil {
+		t.Fatal("expected join with a mismatched root fingerprint to fail")
+	} else if !strings.Contains(err.Error(), "identity mismatch") {
+		t.Fatalf("error should mention identity mismatch, got: %v", err)
+	}
+	if entry != nil {
+		t.Fatal("failed join returned a roster entry")
+	}
+	if _, err := local.RootPublic(); !errors.Is(err, identity.ErrNoRoot) {
+		t.Fatalf("failed join left a root key in the local store (RootPublic err = %v, want ErrNoRoot)", err)
+	}
+	// Manager side: the code was presented before the check could
+	// run, so the joiner is admitted (phantom entry) and the code
+	// is spent.
+	roster, err := m.store.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roster) != 2 {
+		t.Fatalf("manager roster = %d devices after fingerprint mismatch, want 2 (manager + phantom joiner)", len(roster))
+	}
+	found := false
+	for _, d := range roster {
+		if d.PeerID == joiner.self {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("manager roster has no phantom entry for the mismatched joiner")
+	}
+	waitCodeSpent(t, m.codes, m.code)
+	if _, err := m.join(t, m.code, "laptop"); err == nil {
+		t.Fatal("expected the spent code to be refused on a second join")
+	} else if !strings.Contains(err.Error(), "already used") {
+		t.Fatalf("error should mention already used, got: %v", err)
+	}
+}
+
+// TestJoinExpectPeerRelayMatch: forced relay join with the manager's
+// PeerID as the expected identity verifies against the relay-named
+// target (nominal on this path — the relay names it, TLS ends at the
+// relay; see JoinOptions.ExpectPeer).
+func TestJoinExpectPeerRelayMatch(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	relayAddr := n.relayAddr
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: n.mgrDev.PeerID})
+	if err != nil {
+		t.Fatalf("relayed join with matching --expect-peer failed: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+}
+
+// TestJoinExpectPeerRelayRootMatch: forced relay join with the root
+// fingerprint as the expected identity verifies against the root key
+// in the manager's answer.
+func TestJoinExpectPeerRelayRootMatch(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	relayAddr := n.relayAddr
+	var exp core.PeerID
+	copy(exp[:], n.root.Public)
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectRootFingerprint: exp})
+	if err != nil {
+		t.Fatalf("relayed join with matching root fingerprint failed: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+}
+
+// TestJoinExpectPeerRelayMismatch: forced relay join with a wrong
+// expected identity fails before returning anything persistable. The
+// relay path has no fail-fast (the connection peer is the relay-named
+// target, not an authenticated TLS peer), so the check runs after the
+// exchange — and the manager side keeps the cost: the requester is
+// admitted and the code spent, exactly as the fingerprint form on a
+// direct dial.
+func TestJoinExpectPeerRelayMismatch(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	relayAddr := n.relayAddr
+	wrong, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: wrong})
+	if err == nil {
+		t.Fatal("expected relayed join with a mismatched --expect-peer to fail")
+	} else if !strings.Contains(err.Error(), "identity mismatch") {
+		t.Fatalf("error should mention identity mismatch, got: %v", err)
+	}
+	if entry != nil {
+		t.Fatal("failed relayed join returned a roster entry")
+	}
+	// Manager side: no fail-fast on the relay path, so the requester
+	// was admitted (manager + relay + phantom requester) and the
+	// code spent.
+	roster, err := n.mgrStore.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roster) != 3 {
+		t.Fatalf("manager roster = %d devices after relayed mismatch, want 3 (manager + relay + phantom requester)", len(roster))
+	}
+	found := false
+	for _, d := range roster {
+		if d.PeerID == n.requester.self {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("manager roster has no phantom entry for the mismatched relayed joiner")
+	}
+	waitCodeSpent(t, n.codes, n.code)
+}
+
+// ---- concurrent same-code joins (N2) ----
+
+// TestJoinSameCodeConcurrentJoinsEndToEnd: two joins presenting the same
+// code at once over the full Join path must not both be admitted.
+// Exactly one succeeds; the other is refused as already used; the
+// manager roster gains exactly one new device.
+//
+// Note this test's race window is tiny (in-memory handlers), so it can
+// pass even without the per-code lock when scheduling serialises the
+// two joins — the deterministic regression test for the race is
+// TestJoinSameCodeConcurrentDoubleSpend below, which pins both joins
+// inside CheckCode before either may proceed.
+func TestJoinSameCodeConcurrentJoinsEndToEnd(t *testing.T) {
+	m := setupManager(t, 10*time.Minute)
+	j1 := newFakeTransport(t, m.hub)
+	j2 := newFakeTransport(t, m.hub)
+	type result struct{ err error }
+	ch := make(chan result, 2)
+	go func() {
+		_, err := Join(context.Background(), j1, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop-a", []string{"127.0.0.1:14434"}, j1.self)
+		ch <- result{err}
+	}()
+	go func() {
+		_, err := Join(context.Background(), j2, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop-b", []string{"127.0.0.1:14434"}, j2.self)
+		ch <- result{err}
+	}()
+	r1 := <-ch
+	r2 := <-ch
+	succeeded := 0
+	for _, r := range []result{r1, r2} {
+		if r.err == nil {
+			succeeded++
+		} else if !strings.Contains(r.err.Error(), "already used") {
+			t.Fatalf("losing join should be refused as already used, got: %v", r.err)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent same-code joins: %d succeeded, want exactly 1 (errors: %v, %v)", succeeded, r1.err, r2.err)
+	}
+	roster, err := m.store.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roster) != 2 {
+		t.Fatalf("manager roster size = %d, want 2 (manager + exactly one joiner)", len(roster))
+	}
+	joined := 0
+	for _, d := range roster {
+		if d.Name == "laptop-a" || d.Name == "laptop-b" {
+			joined++
+		}
+	}
+	if joined != 1 {
+		t.Fatalf("manager roster holds %d of the two concurrent joiners, want 1", joined)
+	}
+}
+
+// ---- join response write deadline (N5) ----
+
+// TestJoinResponseWriteDeadline: a joiner that stops reading must not
+// hold the handler goroutine (and the per-code lock) forever — the
+// response write fails on the write deadline, and the code stays
+// usable because the response was never delivered.
+func TestJoinResponseWriteDeadline(t *testing.T) {
+	old := joinWriteTimeout
+	joinWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { joinWriteTimeout = old })
+
+	m := setupManager(t, 10*time.Minute)
+	joiner := newFakeTransport(t, m.hub)
+
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		defer client.Close()
+		_ = WriteFrame(client, &nexusv1.Handshake{Caps: DefaultCaps(), Version: Version, DeviceName: "laptop"})
+		_ = WriteFrame(client, &nexusv1.JoinRequest{Code: m.code, DeviceName: "laptop", Addrs: []string{"127.0.0.1:14434"}})
+		// Never read: the manager's response write has nowhere to go.
+		time.Sleep(5 * time.Second)
+	}()
+	handler := &JoinHandler{Store: m.store, Verifier: m.codes}
+	// Guarded by a timeout: without the fix HandleAs blocks on the
+	// stalled write forever, and the test must fail in seconds
+	// instead of hanging the suite.
+	done := make(chan error, 1)
+	go func() { done <- handler.HandleAs(context.Background(), joiner.self, server) }()
+	start := time.Now()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler held the stalled response write (no write deadline?)")
+	}
+	if err == nil {
+		t.Fatal("expected HandleAs to fail on the stalled response write")
+	} else if !strings.Contains(err.Error(), "write response") {
+		t.Fatalf("error should mention write response, got: %v", err)
+	}
+	if dt := time.Since(start); dt > 5*time.Second {
+		t.Fatalf("handler held the stalled write for %v (no write deadline?)", dt)
+	}
+	// The response never reached the joiner: the code stays usable.
+	if err := m.codes.CheckCode(m.code); err != nil {
+		t.Fatalf("code should still be usable after failed write, CheckCode: %v", err)
+	}
+}
+
+// TestJoinRefusalWriteDeadline: the refusal write is bounded the same
+// way — a refused joiner that stops reading must not hold the handler
+// goroutine either.
+func TestJoinRefusalWriteDeadline(t *testing.T) {
+	old := joinWriteTimeout
+	joinWriteTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { joinWriteTimeout = old })
+
+	m := setupManager(t, 10*time.Minute)
+	joiner := newFakeTransport(t, m.hub)
+
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		defer client.Close()
+		_ = WriteFrame(client, &nexusv1.Handshake{Caps: DefaultCaps(), Version: Version, DeviceName: "laptop"})
+		_ = WriteFrame(client, &nexusv1.JoinRequest{Code: "ZZZZZZ-ZZZZZZ", DeviceName: "laptop", Addrs: []string{"127.0.0.1:14434"}})
+		// Never read the refusal.
+		time.Sleep(5 * time.Second)
+	}()
+	handler := &JoinHandler{Store: m.store, Verifier: m.codes}
+	// Guarded by a timeout, as in TestJoinResponseWriteDeadline:
+	// without the fix the refusal write blocks forever.
+	done := make(chan error, 1)
+	go func() { done <- handler.HandleAs(context.Background(), joiner.self, server) }()
+	start := time.Now()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler held the stalled refusal write (no write deadline?)")
+	}
+	if err == nil {
+		t.Fatal("expected HandleAs to refuse the unknown code")
+	} else if !strings.Contains(err.Error(), "code rejected") {
+		t.Fatalf("error should mention code rejection, got: %v", err)
+	}
+	if dt := time.Since(start); dt > 5*time.Second {
+		t.Fatalf("handler held the stalled refusal write for %v (no write deadline?)", dt)
+	}
+}
+
+// ---- concurrent same-code joins, deterministic (N2) ----
+
+// rendezvousCodeBook is a JoinCodeVerifier that pins every join inside
+// CheckCode until the test releases it: CheckCode validates against the
+// inner book, reports its arrival, then waits. It lets the test force
+// two joins to overlap in the check → admit window — the exact
+// interleaving the per-code mutex must prevent — instead of hoping the
+// scheduler produces it.
+type rendezvousCodeBook struct {
+	inner   *memCodeBook
+	enter   chan struct{} // one send per CheckCode that passed validation
+	release chan struct{} // closed by the test to let all waiters proceed
+}
+
+func (v *rendezvousCodeBook) CheckCode(code string) error {
+	if err := v.inner.CheckCode(code); err != nil {
+		return err
+	}
+	v.enter <- struct{}{}
+	<-v.release
+	return nil
+}
+
+func (v *rendezvousCodeBook) ConsumeCode(code string) error {
+	return v.inner.ConsumeCode(code)
+}
+
+// TestJoinSameCodeConcurrentDoubleSpend: two joins presenting the same
+// code, both pinned inside CheckCode at once, must not both be
+// admitted. With the per-code mutex the second join never reaches
+// CheckCode until the first has consumed the code, so it is refused
+// as already used; without the mutex both pass Check and both are
+// admitted. Exactly one of the two peers ends up in the roster.
+func TestJoinSameCodeConcurrentDoubleSpend(t *testing.T) {
+	root := newRootKey(t)
+	mgrID, mgrPriv, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newMemStore(mgrID, mgrPriv, root)
+	codes := newMemCodeBook()
+	code := "ABCDEF-GHIJKL"
+	codes.Issue(code, 10*time.Minute)
+	verifier := &rendezvousCodeBook{
+		inner:   codes,
+		enter:   make(chan struct{}, 2),
+		release: make(chan struct{}),
+	}
+	handler := &JoinHandler{Store: store, Verifier: verifier}
+
+	peer1, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer2, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runJoin := func(peer core.PeerID, name string) <-chan error {
+		client, server := net.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			defer client.Close()
+			_ = WriteFrame(client, &nexusv1.Handshake{Caps: DefaultCaps(), Version: Version, DeviceName: name})
+			_ = WriteFrame(client, &nexusv1.JoinRequest{Code: code, DeviceName: name, Addrs: []string{"127.0.0.1:14434"}})
+			// Drain the answer (ok or refusal) so the handler's
+			// response write can complete.
+			_, _ = ReadStatusFrame(client)
+		}()
+		go func() {
+			defer server.Close()
+			done <- handler.HandleAs(context.Background(), peer, server)
+		}()
+		return done
+	}
+	d1 := runJoin(peer1, "laptop-a")
+	d2 := runJoin(peer2, "laptop-b")
+
+	// Wait until both joins are inside CheckCode — or conclude the
+	// second never got there (it is queued on the per-code mutex).
+	arrived := 0
+	timeout := time.After(1 * time.Second)
+loop:
+	for arrived < 2 {
+		select {
+		case <-verifier.enter:
+			arrived++
+		case <-timeout:
+			break loop
+		}
+	}
+	close(verifier.release)
+	err1 := <-d1
+	err2 := <-d2
+	succeeded := 0
+	for _, e := range []error{err1, err2} {
+		if e == nil {
+			succeeded++
+		} else if !strings.Contains(e.Error(), "already used") {
+			t.Fatalf("losing join should be refused as already used, got: %v", e)
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent same-code joins: %d succeeded (arrived in CheckCode together: %d), want exactly 1 (errors: %v, %v)", succeeded, arrived, err1, err2)
+	}
+	roster, err := store.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := 0
+	for _, d := range roster {
+		if d.PeerID == peer1 || d.PeerID == peer2 {
+			joined++
+		}
+	}
+	if joined != 1 {
+		t.Fatalf("manager roster holds %d of the two concurrent joiners, want 1", joined)
+	}
+}

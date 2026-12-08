@@ -1,10 +1,12 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
@@ -76,6 +78,30 @@ type JoinHandler struct {
 	Logger interface {
 		Printf(format string, args ...any)
 	}
+	// codeMu guards codeLocks: one mutex per join code, so two joins
+	// presenting the same code are serialised through the whole
+	// check → admit → send → consume sequence (N2). Different codes
+	// never block each other. The map only grows by one entry per
+	// distinct code ever presented; entries are never removed, which
+	// is the safe choice — removing a lock while a waiter may still
+	// hold a reference to it would reopen the race.
+	codeMu    sync.Mutex
+	codeLocks map[string]*sync.Mutex
+}
+
+// lockForCode returns the mutex serialising joins that present code.
+func (h *JoinHandler) lockForCode(code string) *sync.Mutex {
+	h.codeMu.Lock()
+	defer h.codeMu.Unlock()
+	if h.codeLocks == nil {
+		h.codeLocks = make(map[string]*sync.Mutex)
+	}
+	l, ok := h.codeLocks[code]
+	if !ok {
+		l = &sync.Mutex{}
+		h.codeLocks[code] = l
+	}
+	return l
 }
 
 func (h *JoinHandler) logf(format string, args ...any) {
@@ -106,20 +132,29 @@ func (h *JoinHandler) Handle(ctx context.Context, conn Conn, stream Stream) erro
 // only then consume the code — a response write that fails leaves the
 // code usable, so the joiner can retry with the same code. (The reverse
 // order — consume first — burns the code whenever the response is lost.)
-// The check-then-consume split admits a narrow race: two joins presenting
-// the same code at once can both pass Check; the second Consume then
-// fails, but the device is already admitted. That race needs a
-// check-and-consume under one lock to close, which cannot span the
-// sign-and-send round-trip; single-use still holds for every sequential
-// join, and a failed Consume after a sent response is logged, not
-// treated as a failed join.
+// The check-then-consume split used to admit a race: two joins
+// presenting the same code at once could both pass Check, and the
+// second Consume would fail only after the device was already admitted.
+// That race is closed by a per-code mutex (N2): HandleAs holds the
+// mutex for this code from the Check through the Consume, so a second
+// joiner with the same code blocks until the first has finished and
+// its Check then fails with "already used". Consume-after-send is
+// preserved — a failed response write still leaves the code usable —
+// because the lock only serialises the sequence, it does not reorder
+// it. The lock is held across the response write, so that write is
+// bounded by the write deadline (N5); a peer that stops reading holds
+// the code's lock for at most joinWriteTimeout.
 func (h *JoinHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Stream) error {
 	// Bound the opening reads: a peer that opens a stream and then goes
 	// silent must not hold this handler goroutine forever.
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 
 	fail := func(err error) error {
+		// Bound the refusal write (N5): a peer that stops reading
+		// must not hold this handler goroutine forever.
+		setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
 		_ = WriteStatusFrame(stream, false, []byte(err.Error()))
+		clearWriteDeadline(stream)
 		h.logf("join refused peer=%x: %v", peer, err)
 		return err
 	}
@@ -142,6 +177,13 @@ func (h *JoinHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Str
 	if req.GetCode() == "" {
 		return fail(errors.New("join: empty join code"))
 	}
+	// Serialise joins presenting this code (N2): the whole
+	// check → admit → send → consume sequence runs under the
+	// per-code mutex, so a concurrent second joiner cannot slip
+	// through Check while the first is still being admitted.
+	codeMu := h.lockForCode(req.GetCode())
+	codeMu.Lock()
+	defer codeMu.Unlock()
 	if req.GetDeviceName() == "" {
 		return fail(errors.New("join: empty device name"))
 	}
@@ -194,16 +236,24 @@ func (h *JoinHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Str
 	if err != nil {
 		return fmt.Errorf("join: marshal response: %w", err)
 	}
-	if err := WriteStatusFrame(stream, true, b); err != nil {
+	// Bound the response write (N5): the peer may have stopped
+	// reading, and without a deadline this handler goroutine — and
+	// the per-code lock it holds — would hang forever.
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
+	err = WriteStatusFrame(stream, true, b)
+	clearWriteDeadline(stream)
+	if err != nil {
 		// The response never reached the joiner: do NOT consume the
 		// code, so the same code still admits a retry.
 		return fmt.Errorf("join: write response: %w", err)
 	}
 	if err := h.Verifier.ConsumeCode(req.GetCode()); err != nil {
 		// The join already succeeded and the response is sent; the
-		// device is admitted. A failed consume (concurrent spend of
-		// the same code, or a revoke racing the join) is an anomaly
-		// to log, not a reason to report the join as failed.
+		// device is admitted. A failed consume here should not
+		// happen for a concurrent spend — the per-code mutex (N2)
+		// serialises joins on this code — so the remaining cause is
+		// a revoke racing the join. It is an anomaly to log, not a
+		// reason to report the join as failed.
 		h.logf("join code consume failed after success peer=%x: %v", peer, err)
 	}
 	return nil
@@ -227,6 +277,64 @@ type JoinOptions struct {
 	// skips the direct attempt entirely, so a successful join proves
 	// the relay path works. Requires ManagerPeer.
 	ViaRelay *netip.AddrPort
+	// ExpectPeer, when non-zero, is the manager PeerID the joiner
+	// expects (`nexus join --expect-peer`), and Join fails unless
+	// the manager proves to be that identity. It is the PeerID form
+	// only — the root fingerprint has its own field below, because
+	// the two forms are checked at different points and have
+	// different manager-side costs.
+	//
+	// On a direct dial the check runs fail-fast (N1): right after
+	// the dial, before the join exchange writes anything — no
+	// Handshake, no JoinRequest, no code presented. A mismatch
+	// there fails the join with the code unspent and the manager's
+	// roster untouched: the manager never sees the join at all.
+	// The peer compared is the authenticated connection peer (the
+	// TLS certificate on a direct dial); an impostor at --via
+	// cannot present the manager's certificate key.
+	//
+	// On a relayed dial there is no fail-fast: the connection peer
+	// is the relay-named target, not an authenticated TLS peer —
+	// relayConn.PeerID returns the target the establishment frame
+	// asked for, and TLS ends at the relay — so the PeerID form on
+	// the relay path is nominal: it checks that the relay was asked
+	// to reach the expected manager, and trusts the relay itself
+	// to have done so. The post-exchange check below still runs
+	// there, and a mismatch there still costs the code (see below).
+	// A cryptographic proof of the manager before the code is
+	// presented needs per-entry response signatures and is I4 work,
+	// not this flag. (On the relay path: the direct-dial PeerID
+	// fail-fast above is itself such a proof, via the TLS
+	// certificate, and does not need signatures.)
+	//
+	// Zero means no check (existing behaviour: print the full
+	// fingerprint and ask the operator to compare it by hand).
+	ExpectPeer core.PeerID
+	// ExpectRootFingerprint, when non-zero, is the root public key
+	// fingerprint the joiner expects (`nexus join
+	// --expect-root-fingerprint`, hex as printed by `nexus init` /
+	// `nexus invite`). It is checked against
+	// JoinResponse.RootPublicKey (and, on the relay path, against
+	// the manager identity recorded in the returned roster) — only
+	// after the exchange, because the fingerprint is not on the
+	// wire until the manager answers. That ordering has a
+	// manager-side cost a mismatch cannot avoid: by the time the
+	// check runs, the manager has already admitted the joiner and
+	// consumed the code, so a failed fingerprint check leaves a
+	// phantom roster entry behind and the code spent. The same
+	// cost applies to the PeerID form on the relay path (no
+	// fail-fast there). Only the PeerID form on a direct dial
+	// avoids it. The fingerprint is a public value, so this form
+	// is only as strong as the manual compare it replaces: it
+	// stops the joiner persisting a wrong network's root, but a
+	// --via impostor can replay the public fingerprint.
+	//
+	// On the direct path the returned roster is deliberately NOT
+	// accepted as proof of the manager's identity: the roster in
+	// the response is unauthenticated, so anyone answering at --via
+	// could claim any PeerID is in it.
+	// Zero means no check.
+	ExpectRootFingerprint core.PeerID
 }
 
 // Join runs the joining side of the protocol (R02/R62): dial the manager,
@@ -245,6 +353,12 @@ type JoinOptions struct {
 // Store.AddDevice and on the joining side when the entry is persisted
 // through a verifying store; the JoinResponse proto carries no per-entry
 // signature field.
+//
+// With opts.ExpectPeer set, the manager's identity is additionally
+// verified (see JoinOptions.ExpectPeer) before anything is returned,
+// so a failed check means the caller never persists a root or roster
+// from the wrong manager. Without it, the operator must compare the
+// printed fingerprint by hand before trusting the network.
 //
 // Join always dials direct. For the relay path use JoinWithOptions.
 func Join(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, code, deviceName string, addrs []string, self core.PeerID) (*identity.RosterEntry, error) {
@@ -273,47 +387,84 @@ func JoinWithOptions(ctx context.Context, tr Transport, managerAddrs []netip.Add
 		return nil, errors.New("join: empty device name")
 	}
 
-	conn, err := dialManager(ctx, tr, managerAddrs, opts)
+	conn, viaRelay, err := dialManager(ctx, tr, managerAddrs, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	return joinOverConn(conn, code, deviceName, addrs, self)
+	// Fail-fast (N1): on a direct dial with an expected manager
+	// PeerID, verify the authenticated peer before the join exchange
+	// writes anything. A mismatch here means the code is never
+	// presented, so the manager neither admits this device nor burns
+	// the code. The fingerprint form cannot fail fast — the root key
+	// is only in the response — and neither can the relay path, whose
+	// connection peer is the relay-named target rather than an
+	// authenticated TLS peer; both keep the post-exchange check in
+	// joinOverConn.
+	if !viaRelay && opts.ExpectPeer != (core.PeerID{}) {
+		if err := checkDirectPeer(conn, opts.ExpectPeer); err != nil {
+			return nil, err
+		}
+	}
+	return joinOverConn(conn, code, deviceName, addrs, self, opts, viaRelay)
+}
+
+// checkDirectPeer compares the authenticated peer of a direct dial
+// against the expected manager PeerID, before any byte of the join
+// exchange is written.
+func checkDirectPeer(conn Conn, expected core.PeerID) error {
+	peer, err := conn.PeerID()
+	if err != nil {
+		return fmt.Errorf("join: cannot verify manager identity: %w", err)
+	}
+	if peer != expected {
+		return fmt.Errorf("join: manager identity mismatch: expected peer %x, connected peer %x (direct dial; the join code was not presented)", expected, peer)
+	}
+	return nil
 }
 
 // dialManager establishes the connection Join runs over: forced relay,
-// direct, or direct with relay fallback, per opts.
-func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, opts JoinOptions) (Conn, error) {
+// direct, or direct with relay fallback, per opts. It also reports
+// whether the connection is relayed: the identity check in
+// joinOverConn needs to know, because on a relayed connection the
+// connection peer is the relay-named target, not a directly
+// authenticated TLS peer.
+func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, opts JoinOptions) (Conn, bool, error) {
 	if opts.ViaRelay != nil {
 		if opts.ManagerPeer == (core.PeerID{}) {
-			return nil, errors.New("join: --via-relay needs the manager's identity (not in the local roster; re-join from a device that already holds the roster, or join direct first)")
+			return nil, false, errors.New("join: --via-relay needs the manager's identity (not in the local roster; re-join from a device that already holds the roster, or join direct first)")
 		}
 		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer)
 		if err != nil {
-			return nil, fmt.Errorf("join: dial manager via relay %s: %w", opts.ViaRelay, err)
+			return nil, false, fmt.Errorf("join: dial manager via relay %s: %w", opts.ViaRelay, err)
 		}
-		return conn, nil
+		return conn, true, nil
 	}
 
 	conn, err := tr.Dial(ctx, core.PeerID{}, managerAddrs)
 	if err == nil {
-		return conn, nil
+		return conn, false, nil
 	}
 	directErr := err
 	if opts.Pool == nil || opts.ManagerPeer == (core.PeerID{}) {
-		return nil, fmt.Errorf("join: dial manager: %w", directErr)
+		return nil, false, fmt.Errorf("join: dial manager: %w", directErr)
 	}
 	relayConn, _, err := opts.Pool.DialViaAny(ctx, opts.ManagerPeer)
 	if err != nil {
-		return nil, fmt.Errorf("join: dial manager: direct failed (%v) and relay fallback failed (%w)", directErr, err)
+		return nil, false, fmt.Errorf("join: dial manager: direct failed (%v) and relay fallback failed (%w)", directErr, err)
 	}
-	return relayConn, nil
+	return relayConn, true, nil
 }
 
 // joinOverConn runs the join exchange over an established connection
 // (direct or relayed): open the control stream, present the code, and
 // return the manager's answer.
-func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.PeerID) (*identity.RosterEntry, error) {
+//
+// On a direct dial with opts.ExpectPeer set, the authenticated peer was
+// already verified fail-fast in JoinWithOptions before this exchange
+// began; the post-exchange check below re-runs for the relay path (and
+// for the fingerprint form, which is only checkable from the response).
+func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.PeerID, opts JoinOptions, viaRelay bool) (*identity.RosterEntry, error) {
 	stream, err := conn.OpenStream(transport.StreamControl)
 	if err != nil {
 		return nil, fmt.Errorf("join: open control stream: %w", err)
@@ -354,7 +505,73 @@ func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.
 	if err := proto.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("join: bad join response: %w", err)
 	}
+	// Verify the manager's identity before returning anything the
+	// caller could persist (N1): a mismatch here means Join fails
+	// and the root/roster are never written to the local store.
+	// Note this check runs after the exchange: on the direct path
+	// with the PeerID form the fail-fast in JoinWithOptions already
+	// passed, so this is a re-check; for the fingerprint form and
+	// the relay path it is the only check, and a mismatch here
+	// still leaves the manager-side cost behind (admitted phantom
+	// entry, spent code — see JoinOptions).
+	peer, err := conn.PeerID()
+	if err != nil {
+		if opts.ExpectPeer != (core.PeerID{}) || opts.ExpectRootFingerprint != (core.PeerID{}) {
+			return nil, fmt.Errorf("join: cannot verify manager identity: %w", err)
+		}
+		peer = core.PeerID{}
+	}
+	if err := verifyExpectedManager(viaRelay, peer, &resp, opts); err != nil {
+		return nil, err
+	}
 	return toRosterEntry(&resp, self)
+}
+
+// verifyExpectedManager checks the manager's identity against the
+// expected values (JoinOptions.ExpectPeer and
+// JoinOptions.ExpectRootFingerprint), after the join exchange has
+// produced a response. Zero for both means no check. Each form is
+// checked in its own terms — the two 32-byte values are no longer
+// interchangeable — and when both are set, both must hold:
+//
+//  1. PeerID form: the connection peer is the expected manager — the
+//     TLS certificate peer on a direct dial (already verified
+//     fail-fast before the exchange), the relay-named target on a
+//     relayed dial, where the check is nominal (relayConn.PeerID
+//     returns the requested target; TLS ends at the relay) — or,
+//     relay path only, the returned roster records the expected
+//     manager identity.
+//  2. Root-fingerprint form: the response's root public key is the
+//     expected value — or, relay path only, the returned roster
+//     records it.
+//
+// On the direct path the roster is deliberately not proof (see
+// JoinOptions.ExpectPeer): it arrives unauthenticated in the response.
+func verifyExpectedManager(viaRelay bool, connPeer core.PeerID, resp *nexusv1.JoinResponse, opts JoinOptions) error {
+	if opts.ExpectPeer == (core.PeerID{}) && opts.ExpectRootFingerprint == (core.PeerID{}) {
+		return nil
+	}
+	if opts.ExpectPeer != (core.PeerID{}) {
+		if connPeer != opts.ExpectPeer && !(viaRelay && rosterHasPeer(resp, opts.ExpectPeer)) {
+			return fmt.Errorf("join: manager identity mismatch: expected peer %x, connected peer %x, root fingerprint %x", opts.ExpectPeer, connPeer, resp.GetRootPublicKey())
+		}
+	}
+	if opts.ExpectRootFingerprint != (core.PeerID{}) {
+		if !bytes.Equal(resp.GetRootPublicKey(), opts.ExpectRootFingerprint[:]) && !(viaRelay && rosterHasPeer(resp, opts.ExpectRootFingerprint)) {
+			return fmt.Errorf("join: manager identity mismatch: expected root fingerprint %x, root fingerprint %x", opts.ExpectRootFingerprint, resp.GetRootPublicKey())
+		}
+	}
+	return nil
+}
+
+// rosterHasPeer reports whether the response's roster records peer.
+func rosterHasPeer(resp *nexusv1.JoinResponse, peer core.PeerID) bool {
+	for _, d := range resp.GetRoster() {
+		if len(d.GetPeerId()) == 32 && bytes.Equal(d.GetPeerId(), peer[:]) {
+			return true
+		}
+	}
+	return false
 }
 
 func toRosterEntry(resp *nexusv1.JoinResponse, self core.PeerID) (*identity.RosterEntry, error) {

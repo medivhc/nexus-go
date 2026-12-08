@@ -269,3 +269,56 @@ func TestRotateRootNeedsManager(t *testing.T) {
 		t.Fatalf("RotateRoot without root = %v, want ErrNoRoot", err)
 	}
 }
+
+func TestInitAsManagerRepairsMissingSelf(t *testing.T) {
+	s := openTestStore(t)
+	root, err := s.InitAsManager()
+	if err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	// Simulate the crash between the root write and the roster write:
+	// root saved, roster with no self entry.
+	if err := s.saveRosterLocked(&rosterFile{Version: 1}); err != nil {
+		t.Fatalf("rewrite roster without self: %v", err)
+	}
+	// A second init repairs the roster instead of failing, and keeps
+	// the same root.
+	root2, err := s.InitAsManager()
+	if err != nil {
+		t.Fatalf("second InitAsManager (repair): %v", err)
+	}
+	if string(root2.Public) != string(root.Public) {
+		t.Fatal("repair changed the root key")
+	}
+	roster, err := s.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, d := range roster {
+		if d.PeerID == s.selfID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("roster still has no self entry after repair")
+	}
+	// A third init on the now-healthy store is still idempotent and
+	// does not record self twice.
+	if _, err := s.InitAsManager(); err != nil {
+		t.Fatalf("third InitAsManager: %v", err)
+	}
+	roster, err = s.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, d := range roster {
+		if d.PeerID == s.selfID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("self appears %d times in the roster, want 1", count)
+	}
+}

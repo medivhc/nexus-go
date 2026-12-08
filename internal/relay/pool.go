@@ -333,5 +333,16 @@ func (f *frameStream) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
+// SetWriteDeadline forwards a write deadline to the underlying stream
+// when it supports one (N5: the join handler bounds its response
+// write, and on the relayed path that write travels through this
+// adapter). Without support it is a no-op, like the read side.
+func (f *frameStream) SetWriteDeadline(t time.Time) error {
+	if ds, ok := f.s.(writeDeadliner); ok {
+		return ds.SetWriteDeadline(t)
+	}
+	return nil
+}
+
 // Ensure PoolImpl satisfies Pool.
 var _ Pool = (*PoolImpl)(nil)

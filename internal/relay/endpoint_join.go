@@ -42,7 +42,28 @@ func (e *joinRelayEndpoint) logf(format string, args ...any) {
 // ServeRelay implements Endpoint.
 func (e *joinRelayEndpoint) ServeRelay(ctx context.Context, from core.PeerID, r io.Reader, w io.Writer) error {
 	s := &relayEndpointStream{r: r, w: w}
+	// Bound the kind read (N4): the forwarder cleared the
+	// establishment read deadline before dispatching here, and
+	// JoinHandler's own 30s deadline is only set once HandleAs runs
+	// — after the kind byte is read. Without a deadline here a peer
+	// that opens a relayed stream and then goes silent would hold
+	// this endpoint goroutine forever on one byte.
+	//
+	// The deadline is re-armed here, rather than by not clearing it
+	// in Forwarder.Handle, on purpose — but the clear in Handle is
+	// defensive hygiene, not load-bearing for the forward path: the
+	// pump re-arms a fresh per-frame deadline
+	// (setReadDeadline(src, now+10min)) at the top of every
+	// iteration, and SetReadDeadline replaces the absolute deadline,
+	// so a stale T0+30s establishment deadline would be overwritten
+	// on the first pump iteration anyway. Re-arming a fresh budget
+	// at this endpoint's entry bounds the kind read without
+	// touching forward semantics; the join handler then sets its
+	// own fresh deadline for the handshake, so the budget here only
+	// ever covers the one byte.
+	setReadDeadline(s, time.Now().Add(joinReadTimeout))
 	kind, err := ReadKind(s)
+	clearReadDeadline(s)
 	if err != nil {
 		return fmt.Errorf("relay: read kind of relayed stream from %x: %w", from, err)
 	}
@@ -79,6 +100,18 @@ func (s *relayEndpointStream) Close() error {
 func (s *relayEndpointStream) SetReadDeadline(t time.Time) error {
 	if d, ok := s.r.(readDeadliner); ok {
 		return d.SetReadDeadline(t)
+	}
+	return nil
+}
+
+// SetWriteDeadline forwards a write deadline to the underlying stream
+// when it supports one (N5: the join handler bounds its response
+// write, and on the relayed path that write travels through this
+// adapter and the frameStream below). Without support it is a no-op,
+// like the read side.
+func (s *relayEndpointStream) SetWriteDeadline(t time.Time) error {
+	if d, ok := s.w.(writeDeadliner); ok {
+		return d.SetWriteDeadline(t)
 	}
 	return nil
 }

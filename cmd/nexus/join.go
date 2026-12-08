@@ -38,6 +38,34 @@ way in; inside the network there are no further gates.
                     manager's identity must be in the local roster (a
                     re-join); without it the relay cannot name its
                     target and the join is refused.
+  --expect-peer <hex>
+                    expect the manager to be this PeerID (64 hex
+                    characters). On a direct dial the join checks the
+                    authenticated connection peer (the manager's TLS
+                    certificate) right after dialing, before the join
+                    code is presented: a mismatch fails fast, the
+                    code stays usable and the manager admits nobody.
+                    On a relayed dial there is no authenticated peer
+                    (TLS ends at the relay), so the check is nominal
+                    and runs after the exchange instead — see the
+                    fingerprint flag below for the cost that implies.
+  --expect-root-fingerprint <hex>
+                    expect the manager's network to have this root
+                    public key fingerprint (64 hex characters, as
+                    printed by nexus init / nexus invite on the
+                    managing device). It is checked against the root
+                    key in the manager's answer, so it can only run
+                    after the code has been presented: a mismatch
+                    still fails the join before anything is persisted
+                    locally, but the manager has already admitted
+                    this device (a phantom roster entry) and spent
+                    the code. Prefer --expect-peer on a direct dial;
+                    use this flag when only the fingerprint is known.
+                    The fingerprint is a public value, so this form
+                    is only as strong as comparing it by hand: it
+                    stops the joiner persisting a wrong network's
+                    root, but a --via impostor can replay the public
+                    fingerprint.
   --name <name>     this device's name (default: local hostname)
   --listen <addr>   address this device will listen on when it later
                     runs nexus daemon (default :4433); the candidate
@@ -62,7 +90,7 @@ func cmdJoin(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFlags(flags, "via", "via-relay", "name", "listen"); err != nil {
+	if err := checkFlags(flags, "via", "via-relay", "name", "listen", "expect-peer", "expect-root-fingerprint"); err != nil {
 		return err
 	}
 	code := ""
@@ -90,6 +118,26 @@ func cmdJoin(args []string) error {
 			return fmt.Errorf("bad --via-relay address %q: %w", flags["via-relay"], err)
 		}
 		viaRelay = &ra
+	}
+	// --expect-peer: 64 hex characters, the manager's PeerID.
+	// --expect-root-fingerprint: 64 hex characters, the root public
+	// key fingerprint printed by `nexus init` / `nexus invite`.
+	// The two forms are separate flags because they are checked at
+	// different points with different costs (see joinUsage): the
+	// PeerID form fails fast on a direct dial before the code is
+	// presented, the fingerprint form only after the answer. The
+	// all-zero value is rejected for both: relay treats a zero
+	// PeerID as "no expectation", so accepting it would silently
+	// disable the check the user explicitly asked for (live-test
+	// catch 2026-12-09: --expect-peer 0000…0 joined with only the
+	// manual prompt).
+	expectPeer, err := parseExpectFlag(flags, "expect-peer")
+	if err != nil {
+		return err
+	}
+	expectRootFingerprint, err := parseExpectFlag(flags, "expect-root-fingerprint")
+	if err != nil {
+		return err
 	}
 
 	deviceName := flags["name"]
@@ -133,9 +181,11 @@ func cmdJoin(args []string) error {
 	// device has neither, and the join stays direct-only.
 	adapted := relay.AdaptTransport(tr)
 	entry, err := relay.JoinWithOptions(ctx, adapted, []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(int(listenAddr.Port())), self, relay.JoinOptions{
-		Pool:        relay.NewPool(adapted, store, self),
-		ManagerPeer: managerPeerFromRoster(store, managerAddr),
-		ViaRelay:    viaRelay,
+		Pool:                  relay.NewPool(adapted, store, self),
+		ManagerPeer:           managerPeerFromRoster(store, managerAddr),
+		ViaRelay:              viaRelay,
+		ExpectPeer:            expectPeer,
+		ExpectRootFingerprint: expectRootFingerprint,
 	})
 	if err != nil {
 		return err
@@ -146,14 +196,54 @@ func cmdJoin(args []string) error {
 	fmt.Printf("joined network as %s (%s)\n", deviceName, shortHex(self))
 	fmt.Printf("  roster: %d devices, version %d\n", len(entry.Roster), entry.Version)
 	// Full root public key fingerprint (hex, same value init prints on
-	// the managing device). I1 does not verify the manager's identity
-	// cryptographically (zero-PeerID dial trusts the returned root
-	// key), so the operator must compare this fingerprint with the one
-	// shown on the managing device before trusting the network; the
-	// cryptographic fix is an I4 item.
+	// the managing device).
 	fmt.Printf("  root fingerprint (root public key): %s\n", hex.EncodeToString(entry.Root))
+	if expectPeer != (core.PeerID{}) || expectRootFingerprint != (core.PeerID{}) {
+		// The identity check already ran inside Join, before this
+		// result was persisted: the fingerprint above is the one
+		// that was verified, not one still awaiting comparison.
+		verified := "--expect-peer"
+		if expectPeer == (core.PeerID{}) {
+			verified = "--expect-root-fingerprint"
+		} else if expectRootFingerprint != (core.PeerID{}) {
+			verified = "--expect-peer and --expect-root-fingerprint"
+		}
+		fmt.Printf("  manager identity verified against %s\n", verified)
+		return nil
+	}
+	// I1 does not verify the manager's identity cryptographically
+	// (zero-PeerID dial trusts the returned root key), so the
+	// operator must compare this fingerprint with the one shown on
+	// the managing device before trusting the network; pass
+	// --expect-peer with the manager's PeerID (or
+	// --expect-root-fingerprint with the fingerprint) to have the
+	// join check it before persisting anything.
 	fmt.Println("  verify: compare this fingerprint with the one shown on the managing device (nexus init / nexus invite) and only continue using the network if they match")
 	return nil
+}
+
+// parseExpectFlag parses one 64-hex identity flag (--expect-peer or
+// --expect-root-fingerprint). Absent means the zero PeerID (no check);
+// a malformed, short, or all-zero value is an error, not a silent
+// no-op.
+func parseExpectFlag(flags map[string]string, name string) (core.PeerID, error) {
+	var id core.PeerID
+	if flags[name] == "" {
+		return id, nil
+	}
+	b, err := hex.DecodeString(flags[name])
+	if err != nil || len(b) != 32 {
+		return id, fmt.Errorf("bad --%s %q: want 64 hex characters", name, flags[name])
+	}
+	copy(id[:], b)
+	if id == (core.PeerID{}) {
+		what := "manager identity"
+		if name == "expect-root-fingerprint" {
+			what = "root fingerprint"
+		}
+		return id, fmt.Errorf("bad --%s %q: the all-zero value is not a valid %s", name, flags[name], what)
+	}
+	return id, nil
 }
 
 // parseMixedArgs extracts --flag value / --flag=value pairs from args in

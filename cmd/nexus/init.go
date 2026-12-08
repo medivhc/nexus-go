@@ -66,7 +66,24 @@ func cmdInit(args []string) error {
 		return err
 	}
 	if _, err := store.Root(); err == nil {
-		return fmt.Errorf("this device is already initialized (it holds a root key); join a network with `nexus join <code>` instead, or remove %s to start over", stateDirNote())
+		// Already initialised — except for the half-initialised
+		// state InitAsManager repairs (N7): root saved, roster
+		// missing the self entry (crash between the two writes).
+		// Only that state falls through to the repair below; a
+		// healthy store still refuses a second init.
+		selfID, _ := store.Self()
+		roster, rerr := store.Roster()
+		selfPresent := false
+		if rerr == nil {
+			for _, d := range roster {
+				if d.PeerID == selfID {
+					selfPresent = true
+				}
+			}
+		}
+		if selfPresent || rerr != nil {
+			return fmt.Errorf("this device is already initialized (it holds a root key); join a network with `nexus join <code>` instead, or remove %s to start over", stateDirNote())
+		}
 	} else if err == identity.ErrNotManagingDevice {
 		return fmt.Errorf("this device is already a member of a network; remove %s to start over", stateDirNote())
 	} else if err != nil && err != identity.ErrNoRoot {
