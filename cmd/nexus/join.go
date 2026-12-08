@@ -11,8 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
+	"github.com/medivhc/nexus-go/internal/transport"
 )
 
 func init() { Register("join", cmdJoin) }
@@ -31,7 +32,7 @@ way in; inside the network there are no further gates.
   --name <name>     this device's name (default: local hostname)
 
 On success the roster and the network root public key are written to the
-local state (~/.nexus/state.json, or NEXUS_STATE).
+local state (~/.nexus, or $NEXUS_HOME).
 `
 
 func cmdJoin(args []string) error {
@@ -73,36 +74,27 @@ func cmdJoin(args []string) error {
 		return fmt.Errorf("no device name: pass --name <name>")
 	}
 
-	store, err := openStore()
-	if err != nil && err != errStateMissing {
+	store, err := identity.DefaultStore()
+	if err != nil {
 		return err
 	}
-	if err == errStateMissing {
-		store, err = newStore()
-		if err != nil {
-			return err
-		}
-	}
-	self, priv := store.Self()
-	if self == (core.PeerID{}) {
-		self, err = store.InitSelf(deviceName, localAddrs(4433))
-		if err != nil {
-			return fmt.Errorf("create identity: %w", err)
-		}
-		_, priv = store.Self()
-	}
+	self, _ := store.Self()
 
-	tr, err := newQUICTransport(self, priv)
+	tr, err := transport.New(transport.Options{
+		Credentials: store.Credentials(),
+		DeviceName:  deviceName,
+	})
 	if err != nil {
 		return fmt.Errorf("build transport: %w", err)
 	}
+	defer tr.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	entry, err := relay.Join(ctx, tr, []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(4433), self)
+	entry, err := relay.Join(ctx, relay.AdaptTransport(tr), []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(4433), self)
 	if err != nil {
 		return err
 	}
-	if err := store.ImportJoin(entry); err != nil {
+	if err := store.ApplyJoinResult(*entry); err != nil {
 		return fmt.Errorf("save roster: %w", err)
 	}
 	fmt.Printf("joined network as %s (%s)\n", deviceName, shortHex(self))

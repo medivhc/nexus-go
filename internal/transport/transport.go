@@ -50,6 +50,13 @@ type Conn interface {
 	ReceiveDatagram(ctx context.Context) ([]byte, error)
 	Paths() []core.Path
 	ConnectionState() quic.ConnectionState
+	// RemotePeerID is the authenticated identity of the remote end,
+	// taken from its TLS certificate (D4: public key == PeerID). The
+	// daemon needs it to know who it is talking to (join admission,
+	// relay admission); it is part of the frozen interface since the
+	// Step 0 amendment that added it (M6 integration found the daemon
+	// could not otherwise identify a peer).
+	RemotePeerID() core.PeerID
 	Close() error
 }
 

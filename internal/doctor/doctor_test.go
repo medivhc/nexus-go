@@ -48,13 +48,18 @@ func testIdentity(t *testing.T) (core.PeerID, ed25519.PrivateKey) {
 // fakeConn is a transport.Conn that does nothing.
 type fakeConn struct{}
 
-func (fakeConn) OpenStream(kind transport.StreamKind) (quic.Stream, error) { return quic.Stream{}, nil }
-func (fakeConn) AcceptStream(ctx context.Context) (quic.Stream, error)     { return quic.Stream{}, nil }
-func (fakeConn) SendDatagram([]byte) error                                 { return nil }
-func (fakeConn) ReceiveDatagram(ctx context.Context) ([]byte, error)       { return nil, nil }
-func (fakeConn) Paths() []core.Path                                        { return nil }
-func (fakeConn) ConnectionState() quic.ConnectionState                     { return quic.ConnectionState{} }
-func (fakeConn) Close() error                                              { return nil }
+func (fakeConn) OpenStream(kind transport.StreamKind) (transport.Stream, error) {
+	return nil, nil
+}
+func (fakeConn) AcceptStream(ctx context.Context) (transport.Stream, error) {
+	return nil, nil
+}
+func (fakeConn) SendDatagram([]byte) error                           { return nil }
+func (fakeConn) ReceiveDatagram(ctx context.Context) ([]byte, error) { return nil, nil }
+func (fakeConn) Paths() []core.Path                                  { return nil }
+func (fakeConn) ConnectionState() quic.ConnectionState               { return quic.ConnectionState{} }
+func (fakeConn) RemotePeerID() core.PeerID                           { return core.PeerID{} }
+func (fakeConn) Close() error                                        { return nil }
 
 // fakeTransport dials with a scripted outcome per peer.
 type fakeTransport struct {
