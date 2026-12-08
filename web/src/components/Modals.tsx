@@ -141,7 +141,12 @@ export function InviteCodeModal({ onClose }: { onClose: () => void }) {
 export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
   const { api } = useApi();
   const [name, setName] = useState("");
-  const [device, setDevice] = useState("xc-pc-linux");
+  // No hardcoded default: the device must be this machine (the server
+  // refuses publishing for any other device), and proto carries no
+  // self marker — the user types the local device name. A wrong
+  // hardcoded default (previously "xc-pc-linux") would fail on every
+  // other machine.
+  const [device, setDevice] = useState("");
   const [proto, setProto] = useState("http");
   const [port, setPort] = useState("8080");
   const [error, setError] = useState("");
@@ -151,8 +156,8 @@ export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; 
     setBusy(true);
     try {
       const portNum = Number(port);
-      if (!name.trim() || !Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
-        throw new Error("服务名与 1–65535 端口必填");
+      if (!name.trim() || !device.trim() || !Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
+        throw new Error("服务名、所在设备与 1–65535 端口必填");
       }
       await api.publishService(
         new Service({
@@ -176,7 +181,7 @@ export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; 
         <input className={inputClass} value={name} onChange={(e) => setName(e.target.value)} placeholder="如 code-server" />
       </Field>
       <Field label="所在设备">
-        <input className={inputClass} value={device} onChange={(e) => setDevice(e.target.value)} />
+        <input className={inputClass} value={device} onChange={(e) => setDevice(e.target.value)} placeholder="本机设备名，如 xc-pc-linux" />
       </Field>
       <div className="flex gap-3">
         <div className="flex-1">
