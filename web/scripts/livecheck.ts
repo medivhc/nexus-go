@@ -1,15 +1,19 @@
 // Live check: run the real generated connect-es client (ConnectApi) against
 // a running daemon's loopback control address and print what comes back.
-// Usage: `npm run livecheck -- http://127.0.0.1:<control-port>`
-// (base URL from argv[2] or $NEXUS_API_URL). DoctorService is expected to
-// fail until the M3-complete track lands it — that failure is asserted,
-// not hidden.
+// Usage: `NEXUS_LOOPBACK_TOKEN=<token> npm run livecheck -- http://127.0.0.1:<control-port>`
+// (base URL from argv[2] or $NEXUS_API_URL; token from
+// $NEXUS_LOOPBACK_TOKEN — the daemon's control-token file — because the
+// loopback API requires the R158 header; without it every call 401s).
+// DoctorService is live since I3 integration (getReport/runChecks must
+// succeed, not 404).
 import { ConnectApi } from "../src/api/connect.js";
 
 async function main(): Promise<void> {
   const baseUrl = process.argv[2] ?? process.env.NEXUS_API_URL;
   if (!baseUrl) throw new Error("usage: livecheck <baseUrl>");
-  const api = new ConnectApi(baseUrl);
+  const api = new ConnectApi(baseUrl, {
+    token: process.env.NEXUS_LOOPBACK_TOKEN,
+  });
 
   const devices = await api.listDevices();
   console.log(
@@ -49,22 +53,18 @@ async function main(): Promise<void> {
   const rules = await api.listRules();
   console.log(`listRules ok: ${rules.length} rule(s)`);
 
-  for (const call of ["getReport", "runChecks"] as const) {
-    try {
-      if (call === "getReport") {
-        const rep = await api.getReport();
-        console.log(`getReport ok (UNEXPECTED in I2): ${rep.summary}`);
-      } else {
-        let n = 0;
-        await api.runChecks(true, () => {
-          n += 1;
-        });
-        console.log(`runChecks ok (UNEXPECTED in I2): ${n} events`);
-      }
-    } catch (e) {
-      console.log(`${call} failed as expected pre-M3-complete: ${(e as Error).message}`);
-    }
-  }
+  const inv = await api.invite();
+  console.log(
+    `invite ok: code=${inv.code} managerAddrs=${inv.managerAddrs.join(",") || "(none)"}`,
+  );
+
+  const rep = await api.getReport();
+  console.log(`getReport ok: ${rep.summary} (${rep.checks.length} checks)`);
+  let n = 0;
+  await api.runChecks(true, () => {
+    n += 1;
+  });
+  console.log(`runChecks ok: ${n} events`);
   console.log("LIVECHECK DONE");
 }
 

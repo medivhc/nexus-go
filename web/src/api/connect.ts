@@ -54,12 +54,16 @@ export class ConnectApi implements Api {
   private routing: PromiseClient<typeof RoutingService>;
   private doctor: PromiseClient<typeof DoctorService>;
 
-  constructor(baseUrl: string) {
+  constructor(baseUrl: string, opts?: { token?: string }) {
+    // In the browser the token comes from the page URL (?token=, put
+    // there by `nexus ui`); Node tooling (livecheck) passes it
+    // explicitly instead — there is no window to read it from.
     const token =
-      typeof window !== "undefined"
+      opts?.token ??
+      (typeof window !== "undefined"
         ? new URLSearchParams(window.location.search).get("token") ??
           undefined
-        : undefined;
+        : undefined);
     const transport = createConnectTransport({
       baseUrl,
       // The R158 token, when the console was opened by `nexus ui`,
