@@ -7,47 +7,56 @@ import (
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
-	"github.com/medivhc/nexus-go/internal/transport"
 )
 
-// joinRelayEndpoint terminates relay streams addressed to this node that
-// carry a join exchange (kind 0x01). It is the manager-side half of
-// joining via a relay: without it, a relayed join would dial fine and
-// then die at Forwarder.terminate ("no local relay endpoint"), because
-// the daemon leaves Endpoint unset in I1.
-//
-// The payload stream's first byte is the stream kind, written by the
-// joiner inside the RelayFrames (see relayConn.OpenStream). Only 0x01 is
-// served here; other kinds are refused — terminal (0x02) and service
-// (0x03) over relay arrive with M4/M5 and their own endpoints.
+// controlRelayEndpoint terminates relay streams addressed to this node
+// that carry a 0x01 control exchange (kind 0x01): join, roster-sync and
+// roster-notice, dispatched by the op byte through the server's control
+// dispatcher (Server.handleControlOp). It is the manager-side half of
+// joining via a relay and the member-side half of syncing via a relay:
+// without it, a relayed join/sync would dial fine and then die at
+// Forwarder.terminate ("no local relay endpoint"), because the daemon
+// leaves Endpoint unset in I1.
 //
 // The handler runs as the requester named in the establishment frame,
-// not as the relay that delivered the stream: JoinHandler needs the
-// joiner's PeerID to roster it, and the connection's peer here is the
-// relay. HandleAs takes that identity directly.
-type joinRelayEndpoint struct {
-	join *JoinHandler
+// not as the relay that delivered the stream: JoinHandler and
+// RosterSyncHandler need the joiner's/requester's PeerID, and the
+// connection's peer here is the relay. HandleAs takes that identity
+// directly.
+//
+// Security invariant (I2 Phase 1, first-join-via-relay): a relayed
+// stream from a NON-member is only ever forwarded to this endpoint when
+// it carries the join marker (see Forwarder.Handle). This endpoint
+// serves join (op 0x01) to anyone — admission is decided by the
+// manager's JoinHandler on the code — but it must check roster
+// membership of `from` before serving any other kind. Today it refuses
+// every non-0x01 kind outright (terminal 0x02 and service 0x03 over
+// relay arrive with M4/M5 and their own endpoints), so the invariant
+// holds by construction; any future kind added here must carry its own
+// membership check.
+type controlRelayEndpoint struct {
+	server *Server
 	// Logger, if non-nil, receives one line per refused relayed stream.
 	Logger interface {
 		Printf(format string, args ...any)
 	}
 }
 
-func (e *joinRelayEndpoint) logf(format string, args ...any) {
+func (e *controlRelayEndpoint) logf(format string, args ...any) {
 	if e.Logger != nil {
 		e.Logger.Printf(format, args...)
 	}
 }
 
 // ServeRelay implements Endpoint.
-func (e *joinRelayEndpoint) ServeRelay(ctx context.Context, from core.PeerID, r io.Reader, w io.Writer) error {
+func (e *controlRelayEndpoint) ServeRelay(ctx context.Context, from core.PeerID, r io.Reader, w io.Writer) error {
 	s := &relayEndpointStream{r: r, w: w}
 	// Bound the kind read (N4): the forwarder cleared the
-	// establishment read deadline before dispatching here, and
-	// JoinHandler's own 30s deadline is only set once HandleAs runs
-	// — after the kind byte is read. Without a deadline here a peer
-	// that opens a relayed stream and then goes silent would hold
-	// this endpoint goroutine forever on one byte.
+	// establishment read deadline before dispatching here, and the
+	// control dispatcher's own deadline is only set once
+	// handleControlOp runs — after the kind byte is read. Without a
+	// deadline here a peer that opens a relayed stream and then goes
+	// silent would hold this endpoint goroutine forever on one byte.
 	//
 	// The deadline is re-armed here, rather than by not clearing it
 	// in Forwarder.Handle, on purpose — but the clear in Handle is
@@ -58,22 +67,20 @@ func (e *joinRelayEndpoint) ServeRelay(ctx context.Context, from core.PeerID, r 
 	// so a stale T0+30s establishment deadline would be overwritten
 	// on the first pump iteration anyway. Re-arming a fresh budget
 	// at this endpoint's entry bounds the kind read without
-	// touching forward semantics; the join handler then sets its
-	// own fresh deadline for the handshake, so the budget here only
-	// ever covers the one byte.
+	// touching forward semantics; the control dispatcher then sets
+	// its own fresh deadline for the op byte, so the budget here
+	// only ever covers the one byte.
 	setReadDeadline(s, time.Now().Add(joinReadTimeout))
 	kind, err := ReadKind(s)
 	clearReadDeadline(s)
 	if err != nil {
 		return fmt.Errorf("relay: read kind of relayed stream from %x: %w", from, err)
 	}
-	switch transport.StreamKind(kind) {
-	case transport.StreamControl:
-		return e.join.HandleAs(ctx, from, s)
-	default:
+	if kind != 0x01 {
 		e.logf("relayed stream kind 0x%02x from %x: no endpoint for it, closing", kind, from)
 		return fmt.Errorf("relay: no endpoint for relayed stream kind 0x%02x", kind)
 	}
+	return e.server.handleControlOp(ctx, from, s)
 }
 
 // relayEndpointStream combines the Endpoint's reader and writer into the
@@ -117,6 +124,6 @@ func (s *relayEndpointStream) SetWriteDeadline(t time.Time) error {
 }
 
 var (
-	_ Endpoint = (*joinRelayEndpoint)(nil)
+	_ Endpoint = (*controlRelayEndpoint)(nil)
 	_ Stream   = (*relayEndpointStream)(nil)
 )

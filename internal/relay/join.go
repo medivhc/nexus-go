@@ -60,7 +60,9 @@ func rosterVersion(store identity.Store, roster []core.Device) uint64 {
 // JoinHandler serves the manager side of the join protocol on one 0x01
 // control stream (DESIGN M6, R02/R62/R126/R129).
 //
-// Stream layout (after the kind byte, already consumed by the dispatcher):
+// Stream layout (after the kind byte, already consumed by the dispatcher,
+// and the op byte 0x01, consumed by the control dispatcher — see
+// roster_sync.go for the op table):
 //
 //	client -> Handshake (wire.Handshake: caps + version)
 //	client -> JoinRequest (node.proto: code, device_name, addrs)
@@ -275,7 +277,12 @@ type JoinOptions struct {
 	// ViaRelay, when set, forces the join through the relay at this
 	// address (dialViaAddr: no roster entry for the relay needed) and
 	// skips the direct attempt entirely, so a successful join proves
-	// the relay path works. Requires ManagerPeer.
+	// the relay path works. Requires ManagerPeer — for a first-time
+	// joiner the CLI fills it from --expect-peer (the manager PeerID
+	// the operator supplies out of band); the relay admits the
+	// not-yet-member joiner on the join marker, and the manager
+	// still decides admission on the join code (see roster_sync.go
+	// and Forwarder.Handle).
 	ViaRelay *netip.AddrPort
 	// ExpectPeer, when non-zero, is the manager PeerID the joiner
 	// expects (`nexus join --expect-peer`), and Join fails unless
@@ -434,7 +441,11 @@ func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPor
 		if opts.ManagerPeer == (core.PeerID{}) {
 			return nil, false, errors.New("join: --via-relay needs the manager's identity (not in the local roster; re-join from a device that already holds the roster, or join direct first)")
 		}
-		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer)
+		// The join marker (joinAttempt=true) lets the relay admit a
+		// first-time joiner that is not (yet) a roster member; for a
+		// re-join it is redundant (the member check passes anyway).
+		// Admission is still decided by the manager on the code.
+		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer, true)
 		if err != nil {
 			return nil, false, fmt.Errorf("join: dial manager via relay %s: %w", opts.ViaRelay, err)
 		}
@@ -473,6 +484,13 @@ func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.
 
 	if err := WriteKind(stream, byte(transport.StreamControl)); err != nil {
 		return nil, fmt.Errorf("join: write stream kind: %w", err)
+	}
+	// Control op byte (I2 Phase 1): 0x01 streams multiplex join,
+	// roster-sync and roster-notice behind one op byte; the join
+	// handler's own layout (Handshake, JoinRequest) is unchanged
+	// after it.
+	if err := writeControlOp(stream, controlOpJoin); err != nil {
+		return nil, fmt.Errorf("join: write control op: %w", err)
 	}
 	// The capability exchange M1 owns at the QUIC layer is mirrored here
 	// at the stream layer (wire.Handshake): the manager records the
@@ -524,7 +542,7 @@ func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.
 	if err := verifyExpectedManager(viaRelay, peer, &resp, opts); err != nil {
 		return nil, err
 	}
-	return toRosterEntry(&resp, self)
+	return toRosterEntry(&resp, self, peer)
 }
 
 // verifyExpectedManager checks the manager's identity against the
@@ -574,7 +592,7 @@ func rosterHasPeer(resp *nexusv1.JoinResponse, peer core.PeerID) bool {
 	return false
 }
 
-func toRosterEntry(resp *nexusv1.JoinResponse, self core.PeerID) (*identity.RosterEntry, error) {
+func toRosterEntry(resp *nexusv1.JoinResponse, self, manager core.PeerID) (*identity.RosterEntry, error) {
 	if resp.GetSelf() == nil {
 		return nil, errors.New("join: response has no self device")
 	}
@@ -601,6 +619,11 @@ func toRosterEntry(resp *nexusv1.JoinResponse, self core.PeerID) (*identity.Rost
 		Root:    append([]byte(nil), resp.GetRootPublicKey()...),
 		Roster:  roster,
 		Version: resp.GetRosterVersion(),
+		// manager is the authenticated connection peer: on a direct
+		// dial the manager's TLS certificate peer, on a relayed dial
+		// the relay-named target. The caller persists it so the
+		// roster syncer knows where to pull from.
+		Manager: manager,
 	}, nil
 }
 

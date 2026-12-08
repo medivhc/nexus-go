@@ -118,7 +118,7 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 	if err != nil {
 		return nil, fmt.Errorf("relay: dial relay %x: %w", relayID, err)
 	}
-	return establishRelayConn(ctx, conn, relayID, target)
+	return establishRelayConn(ctx, conn, relayID, target, false)
 }
 
 // DialViaAddr dials target via the relay at relayAddr, without any roster
@@ -127,12 +127,27 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 // forced --via-relay join path uses — a first-time joiner has no roster,
 // so no roster lookup can name the relay — and the primitive automatic
 // fallback would use for an out-of-roster relay.
+//
+// joinAttempt marks the establishment frame as a first-join attempt
+// (relayJoinMarker): the first relay hop admits a requester that is not
+// (yet) a roster member for a join stream only. It is true on the join
+// path, false for general relayed connections — a non-member must never
+// be able to open an arbitrary relayed connection through this
+// primitive.
 func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
-	return dialViaAddr(ctx, p.tr, relayAddr, target)
+	return dialViaAddr(ctx, p.tr, relayAddr, target, false)
+}
+
+// DialViaAddrJoin is DialViaAddr for a first join through a relay: the
+// establishment frame carries the join marker so the relay admits the
+// not-yet-member joiner. Admission itself is still decided by the
+// manager on the join code.
+func (p *PoolImpl) DialViaAddrJoin(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
+	return dialViaAddr(ctx, p.tr, relayAddr, target, true)
 }
 
 // dialViaAddr is DialViaAddr over an explicit transport.
-func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
+func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID, joinAttempt bool) (Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
@@ -145,14 +160,19 @@ func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, ta
 		conn.Close()
 		return nil, fmt.Errorf("relay: relay %s has no identity: %w", relayAddr, err)
 	}
-	return establishRelayConn(ctx, conn, relayID, target)
+	return establishRelayConn(ctx, conn, relayID, target, joinAttempt)
 }
 
 // establishRelayConn opens a 0x05 stream on an already-dialed connection
 // to a relay, establishes the relay session (first RelayFrame + ack), and
 // returns a Conn whose single logical stream carries bytes to the target.
 // On any failure it closes the connection it was handed.
-func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, target core.PeerID) (Conn, error) {
+//
+// joinAttempt marks the establishment frame as a first-join attempt
+// (relayJoinMarker, see roster_sync.go): the first relay hop admits a
+// requester that is not (yet) a roster member for a join stream only.
+// The join path passes true; every other caller passes false.
+func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, target core.PeerID, joinAttempt bool) (Conn, error) {
 	stream, err := conn.OpenStream(transport.StreamRelay)
 	if err != nil {
 		conn.Close()
@@ -163,8 +183,14 @@ func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, tar
 		stream.Close()
 		return nil, fmt.Errorf("relay: write stream kind: %w", err)
 	}
-	// Establishment frame: empty payload; the target selects the session.
-	if err := WriteFrame(stream, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...)}); err != nil {
+	// Establishment frame: empty payload for a member (the originator
+	// is the immediate peer); the join marker for a first-join
+	// attempt, consumed by the first relay hop (see Forwarder.Handle).
+	var payload []byte
+	if joinAttempt {
+		payload = []byte{relayJoinMarker}
+	}
+	if err := WriteFrame(stream, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...), Payload: payload}); err != nil {
 		conn.Close()
 		stream.Close()
 		return nil, fmt.Errorf("relay: write establishment frame: %w", err)

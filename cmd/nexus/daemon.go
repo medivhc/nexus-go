@@ -26,9 +26,18 @@ Start the daemon: listen for QUIC connections and serve the network.
   --listen <addr>   listen address (default :4433)
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
-join handler (new devices join with a code), 0x05 relay goes to the
-relay forwarder (roster members only). Other stream kinds are closed:
-their owners (terminal 0x02, service 0x03) land in later iterations.
+control dispatcher (join, roster-sync, roster-notice by op byte),
+0x05 relay goes to the relay forwarder (roster members only). Other
+stream kinds are closed: their owners (terminal 0x02, service 0x03)
+land in later iterations.
+
+Roster sync (I2 Phase 1): a member daemon pulls the roster from the
+manager on start, every 5 minutes, and whenever the manager notifies
+it of a change or connects to it; nexus devices --refresh pulls
+manually. On the manager the daemon also watches the roster version
+and best-effort notifies members after a change (revoke included).
+When the manager cannot be reached the last known roster is kept and
+the failure is logged, never silently treated as current.
 
 While running, the daemon writes ~/.nexus/daemon.json (pid, version,
 listen address) so nexus doctor can verify it is alive; the file is
@@ -134,11 +143,45 @@ func cmdDaemon(args []string) error {
 	}
 
 	logger := log.New(os.Stderr, "nexus: ", log.LstdFlags)
+	adapted := relay.AdaptTransport(tr)
 	srv := &relay.Server{
-		Transport: relay.AdaptTransport(tr),
+		Transport: adapted,
 		Store:     store,
 		Verifier:  joinCodeVerifier{store},
 		Self:      self,
+		Logger:    logger,
+	}
+	// Roster sync (I2 Phase 1): the syncer pulls from the recorded
+	// manager; the watcher pushes notices from the manager. The
+	// server reports manager connections and roster notices back to
+	// the syncer as pull triggers, and newly revoked peers lose their
+	// live connections through TerminatePeers.
+	pool := relay.NewPool(adapted, store, self)
+	syncer := &relay.Syncer{
+		Transport: adapted,
+		Store:     store,
+		Pool:      pool,
+		Self:      self,
+		Logger:    logger,
+		OnRevoked: srv.TerminatePeers,
+		OnStatus: func(st relay.SyncStatus) {
+			if err := writeSyncStatus(dir, st); err != nil {
+				logger.Printf("write sync status: %v", err)
+			}
+		},
+	}
+	if rec, err := store.Manager(); err == nil {
+		srv.ManagerPeer = rec.Peer
+	}
+	srv.OnManagerConn = syncer.Trigger
+	srv.OnRosterNotice = func(version uint64) {
+		syncer.Trigger()
+	}
+	watcher := &relay.RosterWatcher{
+		Transport: adapted,
+		Store:     store,
+		Self:      self,
+		Terminate: srv.TerminatePeers,
 		Logger:    logger,
 	}
 
@@ -151,6 +194,12 @@ func cmdDaemon(args []string) error {
 		logger.Println("shutting down")
 		cancel()
 	}()
+
+	// The syncer pulls on start and every 5 minutes (and on trigger);
+	// the watcher only acts on the managing device (it logs once and
+	// returns elsewhere), so starting both unconditionally is safe.
+	go syncer.Run(ctx)
+	go watcher.Run(ctx)
 
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)

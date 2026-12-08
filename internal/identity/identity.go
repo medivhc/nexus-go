@@ -62,11 +62,19 @@ func GenerateKey() (core.PeerID, ed25519.PrivateKey, error) {
 // recorded in the roster, the network root public key, the roster, and its
 // version. The network contact itself happens in M6 (rendezvous); identity
 // only verifies the root signature on what comes back.
+//
+// Manager is the PeerID of the managing device that admitted this entry
+// (filled in by relay.Join from the authenticated connection peer; the
+// local self-join path fills in self). Members persist it (FileStore
+// SetManager) so the roster syncer knows where to pull from; zero means
+// "unknown" (e.g. an entry built by an older binary) and the syncer
+// reports that instead of guessing.
 type RosterEntry struct {
 	Self    core.Device
 	Root    ed25519.PublicKey
 	Roster  []core.Device
 	Version uint64
+	Manager core.PeerID
 }
 
 // NewJoinCode returns a short join code (6+6 characters, unambiguous

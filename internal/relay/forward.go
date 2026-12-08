@@ -46,6 +46,13 @@ type Endpoint interface {
 // members. A non-member request is refused (status frame + log line) and
 // the stream is closed; nothing is forwarded.
 //
+// Exception (I2 Phase 1, first join via relay): a non-member requester
+// carrying the join marker (establishment payload [0x01]) is forwarded
+// when the target is a member. The marker grants passage only: the
+// terminating endpoint serves the join exchange, and the manager's
+// JoinHandler still decides admission on the join code. See Handle for
+// the invariant later endpoints (M4/M5) must uphold.
+//
 // A stream addressed to this node terminates at Endpoint. Any other target
 // is dialed (one hop); the downstream leg is established (its own ack)
 // before the requester is acked, so a successful DialVia means the path
@@ -97,7 +104,30 @@ func (f *Forwarder) Handle(ctx context.Context, conn Conn, stream Stream) error 
 	copy(target[:], fr.GetTargetPeerId())
 
 	if !isRosterMember(f.Store, requester) {
-		return f.refuse(stream, requester, "requester is not a roster member")
+		// First-join exception (I2 Phase 1): a requester that is not
+		// (yet) a roster member may still relay a JOIN attempt to a
+		// roster member, when the establishment frame carries the
+		// join marker (relayJoinMarker, one byte 0x01). The marker
+		// is consumed at this first hop — the originator stamp below
+		// overwrites the payload — and it grants passage only, never
+		// admission: the terminating endpoint serves join (0x01) to
+		// anyone, but the manager's JoinHandler still decides on the
+		// join code, and a non-manager target refuses for lack of a
+		// root key. Without the marker a non-member is refused as
+		// before.
+		//
+		// Security invariant for later iterations (M4/M5): the
+		// endpoint that terminates a relayed stream MUST check roster
+		// membership of `from` before serving any non-join kind
+		// (0x02 terminal, 0x03 service, ...). The marker lets the
+		// stream reach the target; it must never become a free pass
+		// to a non-join handler. Today the control endpoint refuses
+		// every non-0x01 kind outright, so the invariant holds by
+		// construction.
+		if len(fr.GetPayload()) != 1 || fr.GetPayload()[0] != relayJoinMarker {
+			return f.refuse(stream, requester, "requester is not a roster member")
+		}
+		f.logf("relayed join attempt from non-member %x to %x", requester, target)
 	}
 	if !isRosterMember(f.Store, target) {
 		return f.refuse(stream, requester, "target is not a roster member")

@@ -36,7 +36,10 @@ way in; inside the network there are no further gates.
                     relay) instead of dialing the manager direct, so a
                     successful join proves the relay path works. The
                     manager's identity must be in the local roster (a
-                    re-join); without it the relay cannot name its
+                    re-join) or supplied with --expect-peer (a first
+                    join: the relay admits the not-yet-member on the
+                    join marker, and the manager still decides on the
+                    code). Without either, the relay cannot name its
                     target and the join is refused.
   --expect-peer <hex>
                     expect the manager to be this PeerID (64 hex
@@ -178,11 +181,18 @@ func cmdJoin(args []string) error {
 	// The relay path needs the manager's identity (to name it in the
 	// relay establishment frame) and relay candidates; both come from
 	// the local roster when this device has joined before. A fresh
-	// device has neither, and the join stays direct-only.
+	// device has neither, and the join stays direct-only — unless the
+	// operator supplied the manager's identity with --expect-peer:
+	// that is the manager PeerID asserted out of band, and it names
+	// the relay target for a first join via relay (I2 Phase 1).
+	managerPeer := managerPeerFromRoster(store, managerAddr)
+	if managerPeer == (core.PeerID{}) {
+		managerPeer = expectPeer
+	}
 	adapted := relay.AdaptTransport(tr)
 	entry, err := relay.JoinWithOptions(ctx, adapted, []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(int(listenAddr.Port())), self, relay.JoinOptions{
 		Pool:                  relay.NewPool(adapted, store, self),
-		ManagerPeer:           managerPeerFromRoster(store, managerAddr),
+		ManagerPeer:           managerPeer,
 		ViaRelay:              viaRelay,
 		ExpectPeer:            expectPeer,
 		ExpectRootFingerprint: expectRootFingerprint,
@@ -192,6 +202,20 @@ func cmdJoin(args []string) error {
 	}
 	if err := store.ApplyJoinResult(*entry); err != nil {
 		return fmt.Errorf("save roster: %w", err)
+	}
+	// Record the manager for the roster syncer (I2 Phase 1): the entry
+	// names it (authenticated connection peer); fall back to the
+	// address match when an older peer left it blank. A missing
+	// record only disables syncing until a re-join, so a failure to
+	// write it warns instead of failing the join.
+	mgrPeer := entry.Manager
+	if mgrPeer == (core.PeerID{}) {
+		mgrPeer = managerPeerFromRoster(store, managerAddr)
+	}
+	if mgrPeer == (core.PeerID{}) {
+		fmt.Println("  warning: manager identity unknown; roster sync unavailable until re-join")
+	} else if err := store.SetManager(mgrPeer, managerAddrsFor(store, mgrPeer, managerAddr)); err != nil {
+		fmt.Printf("  warning: could not record manager for roster sync: %v\n", err)
 	}
 	fmt.Printf("joined network as %s (%s)\n", deviceName, shortHex(self))
 	fmt.Printf("  roster: %d devices, version %d\n", len(entry.Roster), entry.Version)
@@ -322,11 +346,29 @@ func parseManagerAddr(s string) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(addr.Unmap(), uint16(udp.Port)), nil
 }
 
+// managerAddrsFor returns the addresses to record for the manager:
+// its current roster addresses first (they track the manager
+// re-joining with new addresses), the --via address as fallback.
+func managerAddrsFor(store *identity.FileStore, peer core.PeerID, via netip.AddrPort) []netip.AddrPort {
+	if roster, err := store.Roster(); err == nil {
+		for _, d := range roster {
+			if d.PeerID == peer && len(d.Addrs) > 0 {
+				return append([]netip.AddrPort(nil), d.Addrs...)
+			}
+		}
+	}
+	return []netip.AddrPort{via}
+}
+
 // localAddrs returns this machine's non-loopback IPv4 addresses with the
 // given port, for advertising as candidate addresses. RFC1918 (LAN/mesh)
 // addresses come first so the printed manager address is the reachable
 // one on a normal machine. It never fails: worst case it returns
 // loopback.
+//
+// Docker bridge interfaces are excluded (I1 live-test catch: racknerd
+// advertised its own docker addresses and got CRYPTO_ERROR wrong peer
+// when peers dialed them).
 func localAddrs(port int) []string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -335,6 +377,9 @@ func localAddrs(port int) []string {
 	var private, other []string
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if skipDockerBridgeInterface(iface.Name) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -363,6 +408,14 @@ func localAddrs(port int) []string {
 		out = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	}
 	return out
+}
+
+// skipDockerBridgeInterface reports whether an interface name belongs to
+// a docker bridge network: the default bridge (docker0), user-defined
+// bridges (br-<id>), and veth pairs (veth<id>). Peers dialing those
+// addresses reach the local docker network, not this daemon.
+func skipDockerBridgeInterface(name string) bool {
+	return name == "docker0" || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "veth")
 }
 
 // parseAddrStrings parses candidate address strings, skipping bad ones.

@@ -7,12 +7,23 @@
 //     The caller writes the kind byte; OpenStream(kind) does NOT write it,
 //     and AcceptStream returns the stream with the kind byte still to read.
 //     The daemon reads the first byte to dispatch.
-//   - After the kind byte, a stream carries uvarint-length-prefixed protobuf
-//     frames (see frame.go). Join uses wire.Handshake then node.JoinRequest
-//     on a 0x01 stream; the manager answers with one status frame (join.go).
+//   - A 0x01 control stream carries one op byte after the kind byte (see
+//     roster_sync.go for the op table): 0x01 join, 0x02 roster-sync,
+//     0x03 roster-notice. The join handler's own layout is unchanged
+//     after the op byte.
+//   - After the kind byte (and op byte, on 0x01), a stream carries
+//     uvarint-length-prefixed protobuf frames (see frame.go). Join uses
+//     wire.Handshake then node.JoinRequest on a 0x01 stream; the manager
+//     answers with one status frame (join.go). Roster-sync uses a 9-byte
+//     request frame and a status frame carrying the version or the full
+//     roster + revocation list (roster_sync.go).
 //   - A 0x05 relay stream carries RelayFrames. The first frame establishes
 //     the session (target_peer_id); the relay answers with one status frame
 //     (ack/refuse) and then pumps RelayFrames both ways (forward.go).
+//     The establishment frame's payload carries the originator stamp
+//     (32 bytes, set by the first relay hop) — or, for a first-join
+//     attempt from a not-yet-member, the one-byte join marker (0x01),
+//     consumed at the first hop (see Forwarder.Handle).
 //
 // Trust model (SCOPE §2): a join code opens the door; inside the network
 // there are no gates. Relay admission only checks roster membership (R129).
@@ -65,7 +76,19 @@
 //     Pool.DialViaAny over the local roster's relay candidates, or forced
 //     via --via-relay (dial the relay by address, identity from its
 //     certificate). Both need the manager's PeerID from the local roster;
-//     a first-time joiner with no roster dials direct only.
+//     a first-time joiner with no roster dials direct only — unless it
+//     passes --via-relay with --expect-peer (the manager PeerID supplied
+//     out of band): the relay admits the not-yet-member on the join
+//     marker, and the manager still decides on the code (I2 Phase 1).
+//   - Roster sync (I2 Phase 1, roster_sync.go): the manager is the
+//     version authority; members pull via op 0x02 (version query, then a
+//     pull only when the manager is newer), on daemon start, every 5
+//     minutes, on trigger (manual refresh, roster notice, connection
+//     from the manager). The manager best-effort notifies members with
+//     op 0x03 after a roster change (RosterWatcher, dial-out). Revocation
+//     rides with the roster (the pull carries the revoked list, which
+//     JoinResponse cannot); newly revoked peers lose their live
+//     connections (Server.TerminatePeers).
 //   - SPK-1: quic-go v0.54.0 has no native multipath; relay paths are
 //     Path.Via=relay over application-level aggregation (DESIGN D1).
 package relay

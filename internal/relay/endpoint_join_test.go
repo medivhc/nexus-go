@@ -26,7 +26,9 @@ func TestServeRelayKindReadDeadline(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 
-	ep := &joinRelayEndpoint{join: &JoinHandler{}}
+	// The kind read fails before the server is ever consulted, so an
+	// empty Server suffices here.
+	ep := &controlRelayEndpoint{server: &Server{}}
 	done := make(chan error, 1)
 	go func() {
 		done <- ep.ServeRelay(context.Background(), core.PeerID{}, server, server)
