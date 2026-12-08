@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -30,6 +33,11 @@ func TestInviteIssuesCode(t *testing.T) {
 	})
 	if !strings.Contains(out, "valid for 10 minutes") {
 		t.Fatalf("invite output missing validity:\n%s", out)
+	}
+	// No daemon running, so no daemon.json: the manager address falls
+	// back to the default QUIC port.
+	if !strings.Contains(out, ":4433") {
+		t.Fatalf("invite output missing default :4433 manager address:\n%s", out)
 	}
 	m := regexp.MustCompile(`[A-Z2-9]{6}-[A-Z2-9]{6}`).FindString(out)
 	if m == "" {
@@ -124,4 +132,59 @@ func writeMemberHome(t *testing.T) string {
 	}
 	t.Setenv("NEXUS_HOME", home)
 	return home
+}
+
+// TestInviteUsesDaemonListenAddr: with a daemon running on a
+// non-default --listen port, invite prints that port (the same
+// address the roster and the Invite RPC report), not :4433.
+func TestInviteUsesDaemonListenAddr(t *testing.T) {
+	home := writeDoctorHome(t, true)
+	raw, err := json.Marshal(map[string]any{
+		"pid":          424242,
+		"listen_addr":  ":14433",
+		"control_addr": "127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "daemon.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := cmdInvite(nil); err != nil {
+			t.Fatalf("cmdInvite: %v", err)
+		}
+	})
+	if !strings.Contains(out, ":14433") {
+		t.Fatalf("invite output missing :14433 manager address:\n%s", out)
+	}
+	if strings.Contains(out, ":4433") {
+		t.Fatalf("invite output still prints the default :4433 despite daemon.json listen_addr :14433:\n%s", out)
+	}
+}
+
+// TestInviteFallsBackOnMalformedListenAddr: a daemon.json whose
+// listen_addr has no usable port falls back to the default instead
+// of printing a broken address.
+func TestInviteFallsBackOnMalformedListenAddr(t *testing.T) {
+	home := writeDoctorHome(t, true)
+	raw, err := json.Marshal(map[string]any{
+		"pid":          424242,
+		"listen_addr":  "not-an-address",
+		"control_addr": "127.0.0.1:1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "daemon.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := cmdInvite(nil); err != nil {
+			t.Fatalf("cmdInvite: %v", err)
+		}
+	})
+	if !strings.Contains(out, ":4433") {
+		t.Fatalf("invite output missing default :4433 manager address with malformed listen_addr:\n%s", out)
+	}
 }

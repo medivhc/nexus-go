@@ -281,6 +281,51 @@ func (n *NodeService) RotateRoot(ctx context.Context, req *connect.Request[nexus
 	}), nil
 }
 
+// Invite issues a fresh join code for the next device (R02, R62; I3
+// P5). Manager only: the same store call `nexus invite` uses
+// (IssueJoinCode, single-use, 10 minutes). The response carries the
+// manager peer id and root fingerprint so the joiner can verify with
+// --expect-peer, plus the manager's advertised addresses for
+// `nexus join <code> --via <addr>`.
+func (n *NodeService) Invite(ctx context.Context, req *connect.Request[nexusv1.InviteRequest]) (*connect.Response[nexusv1.InviteResponse], error) {
+	code, err := n.store.IssueJoinCode(10 * time.Minute)
+	if err != nil {
+		if errors.Is(err, identity.ErrNotManagingDevice) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("only the managing device can issue join codes; this device does not hold the root key"))
+		}
+		if errors.Is(err, identity.ErrNoRoot) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("this device is in no network"))
+		}
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("issue join code: %w", err))
+	}
+	root, err := n.store.Root()
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("read root key: %w", err))
+	}
+	self, _ := n.store.Self()
+	// Manager addresses: the roster self entry's addresses when known
+	// (the daemon's advertised addresses, passed via WithJoiner, as
+	// fallback).
+	addrs := append([]string(nil), n.addrs...)
+	if devices, err := n.store.Roster(); err == nil {
+		for _, d := range devices {
+			if d.PeerID == self && len(d.Addrs) > 0 {
+				addrs = addrs[:0]
+				for _, a := range d.Addrs {
+					addrs = append(addrs, a.String())
+				}
+				break
+			}
+		}
+	}
+	return connect.NewResponse(&nexusv1.InviteResponse{
+		Code:            code,
+		ManagerPeerId:   append([]byte(nil), self[:]...),
+		RootFingerprint: append([]byte(nil), root.Public...),
+		ManagerAddrs:    addrs,
+	}), nil
+}
+
 // managerAddrs prefers the manager's current addresses from the local
 // roster and falls back to the recorded (possibly stale) ones — the
 // same preference the roster syncer uses.

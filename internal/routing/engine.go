@@ -81,7 +81,11 @@ type RouteExplanation struct {
 	Destination string
 	Via         string // direct | relay | blocked (transit is I4)
 	Reason      string
-	RTT         time.Duration // 0 when not measured (I2 never probes for Explain)
+	// RTT is the measured round-trip to the destination device, set by
+	// ExplainProbed only. It stays 0 when nothing was dialled: the
+	// destination is local, blocked, public, or no Dialer is wired in
+	// (plain Explain never probes).
+	RTT time.Duration
 }
 
 // Resolved is the result of Resolve: the service (as known locally),
@@ -584,8 +588,8 @@ func (e *Engine) ListRules() []Rule {
 
 // Explain says where a destination goes and why (R41), from the roster
 // and the candidate paths only — it never dials. Via is direct, relay
-// or blocked (transit is I4). RTT is 0: I2 measures no RTT for
-// Explain; a measured RTT comes from a real dial (doctor) instead.
+// or blocked (transit is I4). RTT is always 0 here; a measured RTT
+// comes from ExplainProbed, which dials the destination device.
 func (e *Engine) Explain(dst string) (RouteExplanation, error) {
 	dst = strings.TrimSpace(dst)
 	if dst == "" {
@@ -664,4 +668,61 @@ func (e *Engine) Explain(dst string) (RouteExplanation, error) {
 		Destination: dst, Via: "direct",
 		Reason: "public name: default direct exit (I2 has no exit policy yet; .internal names never leave the network)",
 	}, nil
+}
+
+// ProbeTimeout bounds one ExplainProbed dial: the same budget as a
+// doctor peer-dial (3s). A dead peer fails fast instead of hanging
+// the path page that asked for the RTT.
+const ProbeTimeout = 3 * time.Second
+
+// ExplainProbed is Explain plus a measured RTT — the I3 ExplainRoute
+// RTT decision (a), recorded in I3-TASK.md §4: the RTT in
+// ExplainRouteResponse is a real dial timing, not a second probe RPC.
+//
+//   - Only a destination that Explain routes to a remote roster device
+//     is probed (direct: Dial; relay: DialViaAny — the same path the
+//     explanation names, through the Engine's Dialer). Local,
+//     blocked, public and IP-literal destinations are never dialled
+//     and keep RTT 0; a nil Dialer (tests, no network) also skips
+//     the probe.
+//   - A failed probe does not fail the call: Via and Reason stand, RTT
+//     stays 0, and the reason says the probe failed, so the console
+//     shows "no measurement" instead of a fake number.
+//   - Cost: one QUIC dial per ExplainRoute call (like one doctor
+//     peer-dial), bounded by ProbeTimeout and by the caller's ctx.
+//     Explain stays the pure, dial-free function for callers that
+//     only need the routing decision.
+func (e *Engine) ExplainProbed(ctx context.Context, dst string) (RouteExplanation, error) {
+	ex, err := e.Explain(dst)
+	if err != nil || e.Dialer == nil {
+		return ex, err
+	}
+	if ex.Via != "direct" && ex.Via != "relay" {
+		return ex, nil // blocked (or anything else): nothing to dial
+	}
+	parsed, ok := ParseInternalName(dst)
+	if !ok {
+		return ex, nil // public name / IP literal: no roster device
+	}
+	dev, found := e.deviceByName(parsed.Device)
+	if !found || dev.PeerID == e.Self || e.isRevoked(dev.PeerID) {
+		return ex, nil // unknown, local, or revoked: never dialled
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, ProbeTimeout)
+	defer cancel()
+	start := time.Now()
+	var conn relay.Conn
+	var perr error
+	if ex.Via == "relay" {
+		conn, _, perr = e.Dialer.DialViaAny(probeCtx, dev.PeerID)
+	} else {
+		conn, perr = e.Dialer.Dial(probeCtx, dev.PeerID, dev.Addrs)
+	}
+	if perr != nil {
+		ex.Reason += fmt.Sprintf(" (probe failed: %v)", perr)
+		return ex, nil
+	}
+	ex.RTT = time.Since(start)
+	conn.Close()
+	return ex, nil
 }

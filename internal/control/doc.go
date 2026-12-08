@@ -12,16 +12,20 @@
 //
 // Trust model (SCOPE §2: a gate before joining, none inside): there are
 // no accounts, roles or approvals inside the network. The loopback
-// listener is bound to 127.0.0.1 only; the R158 loopback token is NOT
-// yet implemented — any local process can call the loopback API, and
-// that gap is recorded as I4 debt in server.go, not papered over.
+// listener is bound to 127.0.0.1 only and requires the R158 loopback
+// token (token.go): the daemon generates a fresh token on every start,
+// writes it 0600 to ~/.nexus/control-token, and deletes it on graceful
+// stop; loopback callers send it as header X-Nexus-Loopback-Token.
+// The QUIC face never sees the token — network peers authenticate by
+// certificate PeerID (D4). The token is never logged, and a bad token
+// is answered only with "missing or invalid loopback token".
 // Methods that only the managing device may perform (Revoke,
-// RotateRoot) check the local store for the root private key and
+// RotateRoot, Invite) check the local store for the root private key and
 // refuse on members.
 //
 // Services are registered with RegisterNode / RegisterTerminal /
-// RegisterDirectory / RegisterRouting. M3 owns this file and
-// NodeService; TerminalService is M4's file, DirectoryService and
-// RoutingService are M5's. Nobody writes DoctorService, VaultService
-// or AgentService in I2.
+// RegisterDirectory / RegisterRouting / RegisterDoctor. M3 owns this
+// file and NodeService; TerminalService is M4's file, DirectoryService
+// and RoutingService are M5's, DoctorService is M3's (I3). Nobody
+// writes VaultService or AgentService in I3.
 package control

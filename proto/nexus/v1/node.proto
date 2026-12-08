@@ -24,6 +24,9 @@ service NodeService {
   rpc Revoke(RevokeRequest) returns (RevokeResponse);
   // RotateRoot rotates the root key (R75).
   rpc RotateRoot(RotateRootRequest) returns (RotateRootResponse);
+  // Invite issues a fresh join code for the next device (R02, R62;
+  // I3 P5). Manager only: same store call as `nexus invite`.
+  rpc Invite(InviteRequest) returns (InviteResponse);
 }
 
 message ListDevicesRequest {}
@@ -76,4 +79,18 @@ message RotateRootRequest {}
 message RotateRootResponse {
   bytes new_root_public_key = 1;
   uint64 roster_version = 2;
+}
+
+message InviteRequest {}
+
+message InviteResponse {
+  // Single-use join code, valid for 10 minutes (same as `nexus invite`).
+  string code = 1;
+  // Manager peer id (32 bytes) for --expect-peer verification.
+  bytes manager_peer_id = 2;
+  // Root public key, for the joiner to compare after joining.
+  bytes root_fingerprint = 3;
+  // Manager addresses for `nexus join <code> --via <addr>` (the
+  // daemon's advertised addresses; may be empty when unknown).
+  repeated string manager_addrs = 4;
 }

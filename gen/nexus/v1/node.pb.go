@@ -597,6 +597,115 @@ func (x *RotateRootResponse) GetRosterVersion() uint64 {
 	return 0
 }
 
+type InviteRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InviteRequest) Reset() {
+	*x = InviteRequest{}
+	mi := &file_nexus_v1_node_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InviteRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InviteRequest) ProtoMessage() {}
+
+func (x *InviteRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_node_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InviteRequest.ProtoReflect.Descriptor instead.
+func (*InviteRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_node_proto_rawDescGZIP(), []int{12}
+}
+
+type InviteResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Single-use join code, valid for 10 minutes (same as `nexus invite`).
+	Code string `protobuf:"bytes,1,opt,name=code,proto3" json:"code,omitempty"`
+	// Manager peer id (32 bytes) for --expect-peer verification.
+	ManagerPeerId []byte `protobuf:"bytes,2,opt,name=manager_peer_id,json=managerPeerId,proto3" json:"manager_peer_id,omitempty"`
+	// Root public key, for the joiner to compare after joining.
+	RootFingerprint []byte `protobuf:"bytes,3,opt,name=root_fingerprint,json=rootFingerprint,proto3" json:"root_fingerprint,omitempty"`
+	// Manager addresses for `nexus join <code> --via <addr>` (the
+	// daemon's advertised addresses; may be empty when unknown).
+	ManagerAddrs  []string `protobuf:"bytes,4,rep,name=manager_addrs,json=managerAddrs,proto3" json:"manager_addrs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InviteResponse) Reset() {
+	*x = InviteResponse{}
+	mi := &file_nexus_v1_node_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InviteResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InviteResponse) ProtoMessage() {}
+
+func (x *InviteResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_node_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InviteResponse.ProtoReflect.Descriptor instead.
+func (*InviteResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_node_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *InviteResponse) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *InviteResponse) GetManagerPeerId() []byte {
+	if x != nil {
+		return x.ManagerPeerId
+	}
+	return nil
+}
+
+func (x *InviteResponse) GetRootFingerprint() []byte {
+	if x != nil {
+		return x.RootFingerprint
+	}
+	return nil
+}
+
+func (x *InviteResponse) GetManagerAddrs() []string {
+	if x != nil {
+		return x.ManagerAddrs
+	}
+	return nil
+}
+
 var File_nexus_v1_node_proto protoreflect.FileDescriptor
 
 const file_nexus_v1_node_proto_rawDesc = "" +
@@ -633,7 +742,13 @@ const file_nexus_v1_node_proto_rawDesc = "" +
 	"\x11RotateRootRequest\"j\n" +
 	"\x12RotateRootResponse\x12-\n" +
 	"\x13new_root_public_key\x18\x01 \x01(\fR\x10newRootPublicKey\x12%\n" +
-	"\x0eroster_version\x18\x02 \x01(\x04R\rrosterVersion2\xa8\x03\n" +
+	"\x0eroster_version\x18\x02 \x01(\x04R\rrosterVersion\"\x0f\n" +
+	"\rInviteRequest\"\x9c\x01\n" +
+	"\x0eInviteResponse\x12\x12\n" +
+	"\x04code\x18\x01 \x01(\tR\x04code\x12&\n" +
+	"\x0fmanager_peer_id\x18\x02 \x01(\fR\rmanagerPeerId\x12)\n" +
+	"\x10root_fingerprint\x18\x03 \x01(\fR\x0frootFingerprint\x12#\n" +
+	"\rmanager_addrs\x18\x04 \x03(\tR\fmanagerAddrs2\xe5\x03\n" +
 	"\vNodeService\x12J\n" +
 	"\vListDevices\x12\x1c.nexus.v1.ListDevicesRequest\x1a\x1d.nexus.v1.ListDevicesResponse\x12D\n" +
 	"\tGetDevice\x12\x1a.nexus.v1.GetDeviceRequest\x1a\x1b.nexus.v1.GetDeviceResponse\x12J\n" +
@@ -641,7 +756,8 @@ const file_nexus_v1_node_proto_rawDesc = "" +
 	"\x04Join\x12\x15.nexus.v1.JoinRequest\x1a\x16.nexus.v1.JoinResponse\x12;\n" +
 	"\x06Revoke\x12\x17.nexus.v1.RevokeRequest\x1a\x18.nexus.v1.RevokeResponse\x12G\n" +
 	"\n" +
-	"RotateRoot\x12\x1b.nexus.v1.RotateRootRequest\x1a\x1c.nexus.v1.RotateRootResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
+	"RotateRoot\x12\x1b.nexus.v1.RotateRootRequest\x1a\x1c.nexus.v1.RotateRootResponse\x12;\n" +
+	"\x06Invite\x12\x17.nexus.v1.InviteRequest\x1a\x18.nexus.v1.InviteResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
 
 var (
 	file_nexus_v1_node_proto_rawDescOnce sync.Once
@@ -655,7 +771,7 @@ func file_nexus_v1_node_proto_rawDescGZIP() []byte {
 	return file_nexus_v1_node_proto_rawDescData
 }
 
-var file_nexus_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_nexus_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_nexus_v1_node_proto_goTypes = []any{
 	(*ListDevicesRequest)(nil),  // 0: nexus.v1.ListDevicesRequest
 	(*ListDevicesResponse)(nil), // 1: nexus.v1.ListDevicesResponse
@@ -669,28 +785,32 @@ var file_nexus_v1_node_proto_goTypes = []any{
 	(*RevokeResponse)(nil),      // 9: nexus.v1.RevokeResponse
 	(*RotateRootRequest)(nil),   // 10: nexus.v1.RotateRootRequest
 	(*RotateRootResponse)(nil),  // 11: nexus.v1.RotateRootResponse
-	(*Device)(nil),              // 12: nexus.v1.Device
+	(*InviteRequest)(nil),       // 12: nexus.v1.InviteRequest
+	(*InviteResponse)(nil),      // 13: nexus.v1.InviteResponse
+	(*Device)(nil),              // 14: nexus.v1.Device
 }
 var file_nexus_v1_node_proto_depIdxs = []int32{
-	12, // 0: nexus.v1.ListDevicesResponse.devices:type_name -> nexus.v1.Device
-	12, // 1: nexus.v1.GetDeviceResponse.device:type_name -> nexus.v1.Device
-	12, // 2: nexus.v1.InitNetworkResponse.self:type_name -> nexus.v1.Device
-	12, // 3: nexus.v1.JoinResponse.self:type_name -> nexus.v1.Device
-	12, // 4: nexus.v1.JoinResponse.roster:type_name -> nexus.v1.Device
+	14, // 0: nexus.v1.ListDevicesResponse.devices:type_name -> nexus.v1.Device
+	14, // 1: nexus.v1.GetDeviceResponse.device:type_name -> nexus.v1.Device
+	14, // 2: nexus.v1.InitNetworkResponse.self:type_name -> nexus.v1.Device
+	14, // 3: nexus.v1.JoinResponse.self:type_name -> nexus.v1.Device
+	14, // 4: nexus.v1.JoinResponse.roster:type_name -> nexus.v1.Device
 	0,  // 5: nexus.v1.NodeService.ListDevices:input_type -> nexus.v1.ListDevicesRequest
 	2,  // 6: nexus.v1.NodeService.GetDevice:input_type -> nexus.v1.GetDeviceRequest
 	4,  // 7: nexus.v1.NodeService.InitNetwork:input_type -> nexus.v1.InitNetworkRequest
 	6,  // 8: nexus.v1.NodeService.Join:input_type -> nexus.v1.JoinRequest
 	8,  // 9: nexus.v1.NodeService.Revoke:input_type -> nexus.v1.RevokeRequest
 	10, // 10: nexus.v1.NodeService.RotateRoot:input_type -> nexus.v1.RotateRootRequest
-	1,  // 11: nexus.v1.NodeService.ListDevices:output_type -> nexus.v1.ListDevicesResponse
-	3,  // 12: nexus.v1.NodeService.GetDevice:output_type -> nexus.v1.GetDeviceResponse
-	5,  // 13: nexus.v1.NodeService.InitNetwork:output_type -> nexus.v1.InitNetworkResponse
-	7,  // 14: nexus.v1.NodeService.Join:output_type -> nexus.v1.JoinResponse
-	9,  // 15: nexus.v1.NodeService.Revoke:output_type -> nexus.v1.RevokeResponse
-	11, // 16: nexus.v1.NodeService.RotateRoot:output_type -> nexus.v1.RotateRootResponse
-	11, // [11:17] is the sub-list for method output_type
-	5,  // [5:11] is the sub-list for method input_type
+	12, // 11: nexus.v1.NodeService.Invite:input_type -> nexus.v1.InviteRequest
+	1,  // 12: nexus.v1.NodeService.ListDevices:output_type -> nexus.v1.ListDevicesResponse
+	3,  // 13: nexus.v1.NodeService.GetDevice:output_type -> nexus.v1.GetDeviceResponse
+	5,  // 14: nexus.v1.NodeService.InitNetwork:output_type -> nexus.v1.InitNetworkResponse
+	7,  // 15: nexus.v1.NodeService.Join:output_type -> nexus.v1.JoinResponse
+	9,  // 16: nexus.v1.NodeService.Revoke:output_type -> nexus.v1.RevokeResponse
+	11, // 17: nexus.v1.NodeService.RotateRoot:output_type -> nexus.v1.RotateRootResponse
+	13, // 18: nexus.v1.NodeService.Invite:output_type -> nexus.v1.InviteResponse
+	12, // [12:19] is the sub-list for method output_type
+	5,  // [5:12] is the sub-list for method input_type
 	5,  // [5:5] is the sub-list for extension type_name
 	5,  // [5:5] is the sub-list for extension extendee
 	0,  // [0:5] is the sub-list for field type_name
@@ -708,7 +828,7 @@ func file_nexus_v1_node_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nexus_v1_node_proto_rawDesc), len(file_nexus_v1_node_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

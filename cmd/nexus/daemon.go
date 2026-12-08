@@ -11,8 +11,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/console"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/doctor"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/routing"
@@ -60,6 +62,13 @@ While running, the daemon writes ~/.nexus/daemon.json (pid, version,
 listen address) so nexus doctor can verify it is alive; the file is
 removed on graceful shutdown. SIGINT / SIGTERM shut the daemon down
 gracefully.
+
+R158 loopback token (I3): the daemon generates a fresh token on every
+start, writes it 0600 to ~/.nexus/control-token, and deletes it on
+graceful shutdown. The loopback control plane requires the token
+(header X-Nexus-Loopback-Token); the QUIC face does not use it. The
+token is never logged. Local callers (nexus CLI, nexus ui) read the
+file and send the header automatically.
 `
 
 // joinCodeVerifier adapts identity.FileStore's Check/ConsumeJoinCode to
@@ -256,15 +265,45 @@ func cmdDaemon(args []string) error {
 	// Control plane (I2 integration): one Connect handler serves the
 	// loopback listener (CLI/Web, via control.DialLocal) and, via
 	// relay.Server.ControlHTTP, QUIC 0x01 control streams from network
-	// peers. All four I2 services register here, on the mux M3 built,
+	// peers. All five I2/I3 services register here, on the mux M3 built,
 	// with the managers M4/M5 built — nothing is built twice.
 	// ListenLoopback picks a free loopback port; the actual address
 	// goes into daemon.json's control_addr.
+	//
+	// R158 (I3): the loopback listener requires a token that only this
+	// daemon run knows. Generate it fresh, write it 0600 for the
+	// local CLI / nexus ui to read, and delete it when the daemon
+	// stops (defer runs on every return path below, including
+	// start-up failures after this point). The token value is never
+	// logged. The QUIC face never sees it.
+	token, err := control.GenerateLoopbackToken()
+	if err != nil {
+		return err
+	}
+	if err := control.WriteLoopbackToken(dir, token); err != nil {
+		return err
+	}
+	defer control.RemoveLoopbackToken(dir)
 	ctrlSrv := control.New()
+	ctrlSrv.SetLoopbackToken(token)
 	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
 	ctrlSrv.RegisterTerminal(control.NewTerminalService(termMgr))
 	ctrlSrv.RegisterDirectory(control.NewDirectoryService(engine))
 	ctrlSrv.RegisterRouting(control.NewRoutingService(engine))
+	doctorRunner, err := doctor.NewRunner(doctor.Options{
+		HomeDir:   dir,
+		Store:     store,
+		Transport: tr,
+	})
+	if err != nil {
+		return fmt.Errorf("doctor runner: %w", err)
+	}
+	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner))
+	// Web console (M10, I3 integration): the daemon serves the built
+	// console at "/" on the loopback listener. Static files are not
+	// token-gated (see control.Server.SetConsoleHandler); every API
+	// call the console makes still carries the R158 token header.
+	ctrlSrv.SetConsoleHandler(console.Handler())
 	controlAddr, err := ctrlSrv.ListenLoopback(":0")
 	if err != nil {
 		return fmt.Errorf("control plane loopback: %w", err)

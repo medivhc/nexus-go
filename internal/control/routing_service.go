@@ -60,9 +60,14 @@ func (s *RoutingService) SetRule(ctx context.Context, req *connect.Request[nexus
 	return nil, connect.NewError(connect.CodeUnimplemented, errString("routing: SetRule is not implemented in I2; the rule engine (R150) lands in I4"))
 }
 
-// ExplainRoute says where a destination goes and why (R41).
+// ExplainRoute says where a destination goes and why (R41). The RTT
+// is measured: ExplainProbed dials the destination device and times
+// it (I3 decision (a) — see I3-TASK.md §4 and Engine.ExplainProbed).
+// Local, blocked and public destinations report RTT 0 (nothing to
+// dial); a failed probe keeps Via/Reason and reports RTT 0 with the
+// failure noted in the reason.
 func (s *RoutingService) ExplainRoute(ctx context.Context, req *connect.Request[nexusv1.ExplainRouteRequest]) (*connect.Response[nexusv1.ExplainRouteResponse], error) {
-	ex, err := s.engine.Explain(req.Msg.GetDst())
+	ex, err := s.engine.ExplainProbed(ctx, req.Msg.GetDst())
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}

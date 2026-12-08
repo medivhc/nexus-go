@@ -45,6 +45,8 @@ const (
 	NodeServiceRevokeProcedure = "/nexus.v1.NodeService/Revoke"
 	// NodeServiceRotateRootProcedure is the fully-qualified name of the NodeService's RotateRoot RPC.
 	NodeServiceRotateRootProcedure = "/nexus.v1.NodeService/RotateRoot"
+	// NodeServiceInviteProcedure is the fully-qualified name of the NodeService's Invite RPC.
+	NodeServiceInviteProcedure = "/nexus.v1.NodeService/Invite"
 )
 
 // NodeServiceClient is a client for the nexus.v1.NodeService service.
@@ -62,6 +64,9 @@ type NodeServiceClient interface {
 	Revoke(context.Context, *connect.Request[v1.RevokeRequest]) (*connect.Response[v1.RevokeResponse], error)
 	// RotateRoot rotates the root key (R75).
 	RotateRoot(context.Context, *connect.Request[v1.RotateRootRequest]) (*connect.Response[v1.RotateRootResponse], error)
+	// Invite issues a fresh join code for the next device (R02, R62;
+	// I3 P5). Manager only: same store call as `nexus invite`.
+	Invite(context.Context, *connect.Request[v1.InviteRequest]) (*connect.Response[v1.InviteResponse], error)
 }
 
 // NewNodeServiceClient constructs a client for the nexus.v1.NodeService service. By default, it
@@ -111,6 +116,12 @@ func NewNodeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(nodeServiceMethods.ByName("RotateRoot")),
 			connect.WithClientOptions(opts...),
 		),
+		invite: connect.NewClient[v1.InviteRequest, v1.InviteResponse](
+			httpClient,
+			baseURL+NodeServiceInviteProcedure,
+			connect.WithSchema(nodeServiceMethods.ByName("Invite")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -122,6 +133,7 @@ type nodeServiceClient struct {
 	join        *connect.Client[v1.JoinRequest, v1.JoinResponse]
 	revoke      *connect.Client[v1.RevokeRequest, v1.RevokeResponse]
 	rotateRoot  *connect.Client[v1.RotateRootRequest, v1.RotateRootResponse]
+	invite      *connect.Client[v1.InviteRequest, v1.InviteResponse]
 }
 
 // ListDevices calls nexus.v1.NodeService.ListDevices.
@@ -154,6 +166,11 @@ func (c *nodeServiceClient) RotateRoot(ctx context.Context, req *connect.Request
 	return c.rotateRoot.CallUnary(ctx, req)
 }
 
+// Invite calls nexus.v1.NodeService.Invite.
+func (c *nodeServiceClient) Invite(ctx context.Context, req *connect.Request[v1.InviteRequest]) (*connect.Response[v1.InviteResponse], error) {
+	return c.invite.CallUnary(ctx, req)
+}
+
 // NodeServiceHandler is an implementation of the nexus.v1.NodeService service.
 type NodeServiceHandler interface {
 	// ListDevices returns the roster (R03).
@@ -169,6 +186,9 @@ type NodeServiceHandler interface {
 	Revoke(context.Context, *connect.Request[v1.RevokeRequest]) (*connect.Response[v1.RevokeResponse], error)
 	// RotateRoot rotates the root key (R75).
 	RotateRoot(context.Context, *connect.Request[v1.RotateRootRequest]) (*connect.Response[v1.RotateRootResponse], error)
+	// Invite issues a fresh join code for the next device (R02, R62;
+	// I3 P5). Manager only: same store call as `nexus invite`.
+	Invite(context.Context, *connect.Request[v1.InviteRequest]) (*connect.Response[v1.InviteResponse], error)
 }
 
 // NewNodeServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -214,6 +234,12 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(nodeServiceMethods.ByName("RotateRoot")),
 		connect.WithHandlerOptions(opts...),
 	)
+	nodeServiceInviteHandler := connect.NewUnaryHandler(
+		NodeServiceInviteProcedure,
+		svc.Invite,
+		connect.WithSchema(nodeServiceMethods.ByName("Invite")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/nexus.v1.NodeService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case NodeServiceListDevicesProcedure:
@@ -228,6 +254,8 @@ func NewNodeServiceHandler(svc NodeServiceHandler, opts ...connect.HandlerOption
 			nodeServiceRevokeHandler.ServeHTTP(w, r)
 		case NodeServiceRotateRootProcedure:
 			nodeServiceRotateRootHandler.ServeHTTP(w, r)
+		case NodeServiceInviteProcedure:
+			nodeServiceInviteHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -259,4 +287,8 @@ func (UnimplementedNodeServiceHandler) Revoke(context.Context, *connect.Request[
 
 func (UnimplementedNodeServiceHandler) RotateRoot(context.Context, *connect.Request[v1.RotateRootRequest]) (*connect.Response[v1.RotateRootResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.NodeService.RotateRoot is not implemented"))
+}
+
+func (UnimplementedNodeServiceHandler) Invite(context.Context, *connect.Request[v1.InviteRequest]) (*connect.Response[v1.InviteResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.NodeService.Invite is not implemented"))
 }
