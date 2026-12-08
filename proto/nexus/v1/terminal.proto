@@ -12,7 +12,7 @@ service TerminalService {
   rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
   // Attach streams a session both ways: client stdin / resize in,
   // session output out. Each attached client is isolated (R08).
-  rpc Attach(stream AttachInput) returns (stream AttachOutput);
+  rpc Attach(stream AttachRequest) returns (stream AttachResponse);
   // Exec runs one command and returns structured output (R09, R19).
   rpc Exec(ExecRequest) returns (ExecResponse);
   // Resize changes a session's terminal size.
@@ -28,14 +28,14 @@ message OpenSessionResponse {
   string session_id = 1;
 }
 
-message AttachInput {
+message AttachRequest {
   string session_id = 1;
   bytes stdin = 2;
   int32 cols = 3;
   int32 rows = 4;
 }
 
-message AttachOutput {
+message AttachResponse {
   bytes data = 1;
   string stream = 2; // stdout | stderr
 }

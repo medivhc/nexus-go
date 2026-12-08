@@ -27,9 +27,10 @@ jobs:
         run: go test ./...
       - name: Proto codegen check
         run: |
-          go install github.com/bufbuild/buf/cmd/buf@latest
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-          go install connectrpc.com/connect/cmd/protoc-gen-connect-go@latest
+          # Pinned: @latest of these tools needs Go 1.26, project stays on 1.25.
+          go install github.com/bufbuild/buf/cmd/buf@v1.76.0
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
+          go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.18.1
           export PATH="$PATH:$(go env GOPATH)/bin"
           buf lint
           buf generate

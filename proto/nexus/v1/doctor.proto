@@ -9,7 +9,7 @@ option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
 // a failure never surfaces as a bare error code (R94, R134).
 service DoctorService {
   // RunChecks streams check events as they complete.
-  rpc RunChecks(RunChecksRequest) returns (stream CheckEvent);
+  rpc RunChecks(RunChecksRequest) returns (stream RunChecksResponse);
   // GetReport returns the latest completed report.
   rpc GetReport(GetReportRequest) returns (GetReportResponse);
 }
@@ -19,6 +19,10 @@ message CheckEvent {
   string status = 2; // pass | warn | fail
   string detail = 3;
   string hint = 4; // what to do next when not pass
+}
+
+message RunChecksResponse {
+  CheckEvent check = 1;
 }
 
 message RunChecksRequest {

@@ -11,7 +11,7 @@ service AgentService {
   // SubmitTask starts a long task.
   rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
   // TaskEvents streams progress events for a task.
-  rpc TaskEvents(TaskEventsRequest) returns (stream TaskEvent);
+  rpc TaskEvents(TaskEventsRequest) returns (stream TaskEventsResponse);
   // CancelTask stops a task; no stray processes are left behind.
   rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
   // AskHuman asks the owner a structured question (R139); the answer is
@@ -39,6 +39,10 @@ message TaskEvent {
   string type = 2; // started | progress | done | failed | cancelled
   string detail = 3;
   int64 at_unix = 4;
+}
+
+message TaskEventsResponse {
+  TaskEvent event = 1;
 }
 
 message TaskEventsRequest {

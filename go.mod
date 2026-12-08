@@ -2,7 +2,11 @@ module github.com/medivhc/nexus-go
 
 go 1.25.0
 
-require github.com/quic-go/quic-go v0.54.0
+require (
+	connectrpc.com/connect v1.18.1
+	github.com/quic-go/quic-go v0.54.0
+	google.golang.org/protobuf v1.36.6
+)
 
 require (
 	go.uber.org/mock v0.5.0 // indirect
