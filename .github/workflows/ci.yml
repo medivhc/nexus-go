@@ -36,6 +36,11 @@ jobs:
           chmod +x "$(go env GOPATH)/bin/buf"
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
           go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.18.1
+          # OpenAPI plugin (I3, M3): buf.gen.yaml also generates
+          # gen/openapi/nexus.swagger.json from the same protos.
+          # Pinned v2.27.2: it builds on Go 1.25 (verified in the
+          # sandbox); @latest may require a newer toolchain.
+          go install github.com/grpc-ecosystem/grpc-gateway/v2/protoc-gen-openapiv2@v2.27.2
           export PATH="$PATH:$(go env GOPATH)/bin"
           buf lint
           buf generate

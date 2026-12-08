@@ -1,0 +1,1730 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Nexus Go API",
+    "description": "Nexus Go control plane API (DESIGN M3): Node, Terminal, Directory, Routing, Doctor, Vault and Agent services over Connect (POST /nexus.v1.\u003cService\u003e/\u003cMethod\u003e). Generated from proto/nexus/v1/*.proto by buf generate; do not edit by hand.",
+    "version": "0.1.0"
+  },
+  "tags": [
+    {
+      "name": "AgentService"
+    },
+    {
+      "name": "DirectoryService"
+    },
+    {
+      "name": "DoctorService"
+    },
+    {
+      "name": "NodeService"
+    },
+    {
+      "name": "RoutingService"
+    },
+    {
+      "name": "TerminalService"
+    },
+    {
+      "name": "VaultService"
+    }
+  ],
+  "consumes": [
+    "application/json"
+  ],
+  "produces": [
+    "application/json"
+  ],
+  "paths": {
+    "/nexus.v1.AgentService/AskHuman": {
+      "post": {
+        "summary": "AskHuman asks the owner a structured question (R139); the answer is\ndata, and the question may wake the owner with a push.",
+        "operationId": "AgentService_AskHuman",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1AskHumanResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1AskHumanRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
+    "/nexus.v1.AgentService/CancelTask": {
+      "post": {
+        "summary": "CancelTask stops a task; no stray processes are left behind.",
+        "operationId": "AgentService_CancelTask",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1CancelTaskResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1CancelTaskRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
+    "/nexus.v1.AgentService/SubmitTask": {
+      "post": {
+        "summary": "SubmitTask starts a long task.",
+        "operationId": "AgentService_SubmitTask",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1SubmitTaskResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SubmitTaskRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
+    "/nexus.v1.AgentService/TaskEvents": {
+      "post": {
+        "summary": "TaskEvents streams progress events for a task.",
+        "operationId": "AgentService_TaskEvents",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1TaskEventsResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1TaskEventsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1TaskEventsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
+    "/nexus.v1.DirectoryService/ListServices": {
+      "post": {
+        "summary": "ListServices returns all published services.",
+        "operationId": "DirectoryService_ListServices",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListServicesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListServicesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DirectoryService"
+        ]
+      }
+    },
+    "/nexus.v1.DirectoryService/PublishService": {
+      "post": {
+        "summary": "PublishService publishes a local service (R37).",
+        "operationId": "DirectoryService_PublishService",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1PublishServiceResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1PublishServiceRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DirectoryService"
+        ]
+      }
+    },
+    "/nexus.v1.DirectoryService/Resolve": {
+      "post": {
+        "summary": "Resolve finds a service by name and returns usable paths to it.",
+        "operationId": "DirectoryService_Resolve",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ResolveResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ResolveRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DirectoryService"
+        ]
+      }
+    },
+    "/nexus.v1.DirectoryService/RevokeService": {
+      "post": {
+        "summary": "RevokeService withdraws a published service (R37).",
+        "operationId": "DirectoryService_RevokeService",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RevokeServiceResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RevokeServiceRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DirectoryService"
+        ]
+      }
+    },
+    "/nexus.v1.DoctorService/GetReport": {
+      "post": {
+        "summary": "GetReport returns the latest completed report.",
+        "operationId": "DoctorService_GetReport",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetReportResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GetReportRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DoctorService"
+        ]
+      }
+    },
+    "/nexus.v1.DoctorService/RunChecks": {
+      "post": {
+        "summary": "RunChecks streams check events as they complete.",
+        "operationId": "DoctorService_RunChecks",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1RunChecksResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1RunChecksResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RunChecksRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DoctorService"
+        ]
+      }
+    },
+    "/nexus.v1.NodeService/GetDevice": {
+      "post": {
+        "summary": "GetDevice returns one roster entry by human-readable name.",
+        "operationId": "NodeService_GetDevice",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetDeviceResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GetDeviceRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NodeService"
+        ]
+      }
+    },
+    "/nexus.v1.NodeService/InitNetwork": {
+      "post": {
+        "summary": "InitNetwork creates the network on the first device (R01) and returns\na join code for the next device.",
+        "operationId": "NodeService_InitNetwork",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1InitNetworkResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1InitNetworkRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NodeService"
+        ]
+      }
+    },
+    "/nexus.v1.NodeService/Join": {
+      "post": {
+        "summary": "Join enters the network with a short join code (R02, R62).",
+        "operationId": "NodeService_Join",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1JoinResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1JoinRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NodeService"
+        ]
+      }
+    },
+    "/nexus.v1.NodeService/ListDevices": {
+      "post": {
+        "summary": "ListDevices returns the roster (R03).",
+        "operationId": "NodeService_ListDevices",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListDevicesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListDevicesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NodeService"
+        ]
+      }
+    },
+    "/nexus.v1.NodeService/Revoke": {
+      "post": {
+        "summary": "Revoke removes a device from the roster (R18).",
+        "operationId": "NodeService_Revoke",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RevokeResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RevokeRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NodeService"
+        ]
+      }
+    },
+    "/nexus.v1.NodeService/RotateRoot": {
+      "post": {
+        "summary": "RotateRoot rotates the root key (R75).",
+        "operationId": "NodeService_RotateRoot",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RotateRootResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RotateRootRequest"
+            }
+          }
+        ],
+        "tags": [
+          "NodeService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/ExplainRoute": {
+      "post": {
+        "summary": "ExplainRoute says where a destination goes and why (R41).",
+        "operationId": "RoutingService_ExplainRoute",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ExplainRouteResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ExplainRouteRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/ListRules": {
+      "post": {
+        "summary": "ListRules returns the routing rules in priority order.",
+        "operationId": "RoutingService_ListRules",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListRulesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListRulesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/SetRule": {
+      "post": {
+        "summary": "SetRule adds or replaces one rule (R150).",
+        "operationId": "RoutingService_SetRule",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1SetRuleResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SetRuleRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/Simulate": {
+      "post": {
+        "summary": "Simulate computes the impact of a rule before it is applied (R110).",
+        "operationId": "RoutingService_Simulate",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1SimulateResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SimulateRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.TerminalService/Attach": {
+      "post": {
+        "summary": "Attach streams a session both ways: client stdin / resize in,\nsession output out. Each attached client is isolated (R08).",
+        "operationId": "TerminalService_Attach",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1AttachResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1AttachResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": " (streaming inputs)",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1AttachRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
+    "/nexus.v1.TerminalService/Exec": {
+      "post": {
+        "summary": "Exec runs one command and returns structured output (R09, R19).",
+        "operationId": "TerminalService_Exec",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ExecResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ExecRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
+    "/nexus.v1.TerminalService/OpenSession": {
+      "post": {
+        "summary": "OpenSession starts a persistent session on a device.",
+        "operationId": "TerminalService_OpenSession",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1OpenSessionResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1OpenSessionRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
+    "/nexus.v1.TerminalService/Resize": {
+      "post": {
+        "summary": "Resize changes a session's terminal size.",
+        "operationId": "TerminalService_Resize",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ResizeResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ResizeRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
+    "/nexus.v1.VaultService/GetSecret": {
+      "post": {
+        "summary": "GetSecret retrieves a secret by name.",
+        "operationId": "VaultService_GetSecret",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetSecretResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GetSecretRequest"
+            }
+          }
+        ],
+        "tags": [
+          "VaultService"
+        ]
+      }
+    },
+    "/nexus.v1.VaultService/ListSecrets": {
+      "post": {
+        "summary": "ListSecrets lists secret names (never values).",
+        "operationId": "VaultService_ListSecrets",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListSecretsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListSecretsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "VaultService"
+        ]
+      }
+    },
+    "/nexus.v1.VaultService/PutSecret": {
+      "post": {
+        "summary": "PutSecret stores a secret under a name.",
+        "operationId": "VaultService_PutSecret",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1PutSecretResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1PutSecretRequest"
+            }
+          }
+        ],
+        "tags": [
+          "VaultService"
+        ]
+      }
+    }
+  },
+  "definitions": {
+    "protobufAny": {
+      "type": "object",
+      "properties": {
+        "@type": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": {}
+    },
+    "rpcStatus": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/protobufAny"
+          }
+        }
+      }
+    },
+    "v1AskHumanRequest": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "type": "string",
+          "title": "confirm | single | multi | text"
+        }
+      }
+    },
+    "v1AskHumanResponse": {
+      "type": "object",
+      "properties": {
+        "answer": {
+          "type": "string"
+        }
+      }
+    },
+    "v1AttachRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "stdin": {
+          "type": "string",
+          "format": "byte"
+        },
+        "cols": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "rows": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "v1AttachResponse": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string",
+          "format": "byte"
+        },
+        "stream": {
+          "type": "string",
+          "title": "stdout | stderr"
+        }
+      }
+    },
+    "v1CancelTaskRequest": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        }
+      }
+    },
+    "v1CancelTaskResponse": {
+      "type": "object"
+    },
+    "v1CheckEvent": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "title": "pass | warn | fail"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "hint": {
+          "type": "string",
+          "title": "what to do next when not pass"
+        }
+      }
+    },
+    "v1Device": {
+      "type": "object",
+      "properties": {
+        "peerId": {
+          "type": "string",
+          "format": "byte"
+        },
+        "name": {
+          "type": "string",
+          "title": "human-readable name in \u003cname\u003e.internal"
+        },
+        "addrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "title": "candidate addresses, e.g. \"10.144.144.4:4433\""
+        },
+        "caps": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "G02 capability set, e.g. {\"multipath\": \"1\"}"
+        },
+        "version": {
+          "type": "string",
+          "title": "software version, e.g. \"0.1.0\""
+        },
+        "lastSeenUnix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "online": {
+          "type": "boolean"
+        }
+      },
+      "description": "Device is one node in the network (a machine, a phone, a relay).\npeer_id is the raw 32-byte ed25519 public key; identity == key."
+    },
+    "v1ExecRequest": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeoutMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1ExecResponse": {
+      "type": "object",
+      "properties": {
+        "stdout": {
+          "type": "string",
+          "format": "byte"
+        },
+        "stderr": {
+          "type": "string",
+          "format": "byte"
+        },
+        "exitCode": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "json": {
+          "type": "string",
+          "title": "structured JSON output (R19)"
+        }
+      }
+    },
+    "v1ExplainRouteRequest": {
+      "type": "object",
+      "properties": {
+        "dst": {
+          "type": "string"
+        }
+      }
+    },
+    "v1ExplainRouteResponse": {
+      "type": "object",
+      "properties": {
+        "destination": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "via": {
+          "type": "string",
+          "title": "direct | relay | transit | blocked"
+        },
+        "rttMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1GetDeviceRequest": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "v1GetDeviceResponse": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "$ref": "#/definitions/v1Device"
+        }
+      }
+    },
+    "v1GetReportRequest": {
+      "type": "object"
+    },
+    "v1GetReportResponse": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1CheckEvent"
+          }
+        },
+        "checkedAtUnix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "v1GetSecretRequest": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "v1GetSecretResponse": {
+      "type": "object",
+      "properties": {
+        "secret": {
+          "type": "string",
+          "format": "byte"
+        }
+      }
+    },
+    "v1Health": {
+      "type": "string",
+      "enum": [
+        "HEALTH_UNSPECIFIED",
+        "HEALTH_OK",
+        "HEALTH_DEGRADED",
+        "HEALTH_DOWN",
+        "HEALTH_UNKNOWN"
+      ],
+      "default": "HEALTH_UNSPECIFIED",
+      "description": "Shared types for all nexus.v1 services (DESIGN §3).\nHealth is always shown together with a text label, never by colour alone."
+    },
+    "v1InitNetworkRequest": {
+      "type": "object",
+      "properties": {
+        "deviceName": {
+          "type": "string"
+        }
+      }
+    },
+    "v1InitNetworkResponse": {
+      "type": "object",
+      "properties": {
+        "self": {
+          "$ref": "#/definitions/v1Device"
+        },
+        "joinCode": {
+          "type": "string"
+        }
+      }
+    },
+    "v1JoinRequest": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "deviceName": {
+          "type": "string"
+        },
+        "addrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "v1JoinResponse": {
+      "type": "object",
+      "properties": {
+        "self": {
+          "$ref": "#/definitions/v1Device"
+        },
+        "rootPublicKey": {
+          "type": "string",
+          "format": "byte"
+        },
+        "roster": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Device"
+          }
+        },
+        "rosterVersion": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
+    "v1ListDevicesRequest": {
+      "type": "object"
+    },
+    "v1ListDevicesResponse": {
+      "type": "object",
+      "properties": {
+        "devices": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Device"
+          }
+        },
+        "rosterVersion": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
+    "v1ListRulesRequest": {
+      "type": "object"
+    },
+    "v1ListRulesResponse": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Rule"
+          }
+        }
+      }
+    },
+    "v1ListSecretsRequest": {
+      "type": "object"
+    },
+    "v1ListSecretsResponse": {
+      "type": "object",
+      "properties": {
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "v1ListServicesRequest": {
+      "type": "object"
+    },
+    "v1ListServicesResponse": {
+      "type": "object",
+      "properties": {
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Service"
+          }
+        }
+      }
+    },
+    "v1OpenSessionRequest": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        }
+      }
+    },
+    "v1OpenSessionResponse": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      }
+    },
+    "v1Path": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "via": {
+          "type": "string",
+          "title": "direct | relay | transit"
+        },
+        "relay": {
+          "type": "string",
+          "format": "byte",
+          "title": "set when via is relay or transit"
+        },
+        "rttMs": {
+          "type": "string",
+          "format": "int64"
+        },
+        "loss": {
+          "type": "number",
+          "format": "double"
+        },
+        "metered": {
+          "type": "boolean"
+        },
+        "score": {
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "description": "Path is one usable route to a peer, with the measurements path\nselection scores on (R108)."
+    },
+    "v1PublishServiceRequest": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "$ref": "#/definitions/v1Service"
+        }
+      }
+    },
+    "v1PublishServiceResponse": {
+      "type": "object"
+    },
+    "v1PutSecretRequest": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "secret": {
+          "type": "string",
+          "format": "byte"
+        }
+      }
+    },
+    "v1PutSecretResponse": {
+      "type": "object"
+    },
+    "v1ResizeRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "cols": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "rows": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "v1ResizeResponse": {
+      "type": "object"
+    },
+    "v1ResolveRequest": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "v1ResolveResponse": {
+      "type": "object",
+      "properties": {
+        "service": {
+          "$ref": "#/definitions/v1Service"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Path"
+          }
+        }
+      }
+    },
+    "v1RevokeRequest": {
+      "type": "object",
+      "properties": {
+        "peerId": {
+          "type": "string",
+          "format": "byte"
+        }
+      }
+    },
+    "v1RevokeResponse": {
+      "type": "object",
+      "properties": {
+        "rosterVersion": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
+    "v1RevokeServiceRequest": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "v1RevokeServiceResponse": {
+      "type": "object"
+    },
+    "v1RotateRootRequest": {
+      "type": "object"
+    },
+    "v1RotateRootResponse": {
+      "type": "object",
+      "properties": {
+        "newRootPublicKey": {
+          "type": "string",
+          "format": "byte"
+        },
+        "rosterVersion": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
+    "v1Rule": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "cidr": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/definitions/v1RuleAction"
+        },
+        "priority": {
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "description": "Rule: app x domain/CIDR cross rule with a four-layer priority (R150)."
+    },
+    "v1RuleAction": {
+      "type": "string",
+      "enum": [
+        "RULE_ACTION_UNSPECIFIED",
+        "RULE_ACTION_DIRECT",
+        "RULE_ACTION_VIA",
+        "RULE_ACTION_BLOCK"
+      ],
+      "default": "RULE_ACTION_UNSPECIFIED"
+    },
+    "v1RunChecksRequest": {
+      "type": "object",
+      "properties": {
+        "includeRemote": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1RunChecksResponse": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "$ref": "#/definitions/v1CheckEvent"
+        }
+      }
+    },
+    "v1Service": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "title": "\u003cservice\u003e.\u003cdevice\u003e.internal"
+        },
+        "device": {
+          "type": "string"
+        },
+        "proto": {
+          "type": "string",
+          "title": "tcp / udp / http"
+        },
+        "port": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "health": {
+          "$ref": "#/definitions/v1Health"
+        }
+      },
+      "description": "Service is a published service, addressed as \u003cservice\u003e.\u003cdevice\u003e.internal."
+    },
+    "v1SetRuleRequest": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "$ref": "#/definitions/v1Rule"
+        }
+      }
+    },
+    "v1SetRuleResponse": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
+    "v1SimulateRequest": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "$ref": "#/definitions/v1Rule"
+        }
+      }
+    },
+    "v1SimulateResponse": {
+      "type": "object",
+      "properties": {
+        "affected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "v1SubmitTaskRequest": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "$ref": "#/definitions/v1Task"
+        }
+      }
+    },
+    "v1SubmitTaskResponse": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        }
+      }
+    },
+    "v1Task": {
+      "type": "object",
+      "properties": {
+        "goal": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "title": "declared tools only (tool sandbox)"
+        },
+        "maxSteps": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "timeoutMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1TaskEvent": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "title": "started | progress | done | failed | cancelled"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "atUnix": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1TaskEventsRequest": {
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        }
+      }
+    },
+    "v1TaskEventsResponse": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/definitions/v1TaskEvent"
+        }
+      }
+    }
+  }
+}

@@ -6,3 +6,16 @@ plugins:
   - local: protoc-gen-connect-go
     out: gen
     opt: paths=source_relative
+  # OpenAPI (I3, M3): one merged, importable spec for the whole API.
+  # generate_unbound_methods gives every RPC a POST path even though
+  # the protos carry no google.api.http annotations (Connect serves
+  # POST /<package>.<Service>/<Method> natively). Output lands under
+  # gen/ so the CI codegen check (git status --porcelain gen) covers
+  # it with no workflow change beyond installing the plugin.
+  - local: protoc-gen-openapiv2
+    out: gen/openapi
+    opt:
+      - allow_merge=true
+      - merge_file_name=nexus
+      - generate_unbound_methods=true
+      - openapi_configuration=tools/openapi.json

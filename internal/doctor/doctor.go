@@ -131,6 +131,10 @@ type Options struct {
 	// peer-dial is skipped with a warning: no concrete QUIC transport
 	// is wired in yet (M1 integration pending). Tests inject a fake.
 	Transport transport.Transport
+	// SkipRemote omits the peer-dial checks entirely (the DoctorService
+	// RunChecks include_remote=false case). Default false preserves the
+	// CLI behaviour: peer dials run whenever a transport is wired in.
+	SkipRemote bool
 	// ListenAddr is the daemon listen address probed by the listener
 	// check when daemon.json names none. Default ":4433".
 	ListenAddr string
@@ -145,6 +149,7 @@ type Runner struct {
 	homeDir     string
 	store       IdentityReader
 	transport   transport.Transport
+	skipRemote  bool
 	listenAddr  string
 	dialTimeout time.Duration
 	now         func() time.Time
@@ -198,6 +203,7 @@ func NewRunner(opts Options) (*Runner, error) {
 		homeDir:     homeDir,
 		store:       opts.Store,
 		transport:   opts.Transport,
+		skipRemote:  opts.SkipRemote,
 		listenAddr:  listenAddr,
 		dialTimeout: dialTimeout,
 		now:         now,
@@ -206,6 +212,20 @@ func NewRunner(opts Options) (*Runner, error) {
 
 // HomeDir returns the state directory this Runner reads.
 func (r *Runner) HomeDir() string { return r.homeDir }
+
+// WithSkipRemote returns a Runner with the same configuration that
+// omits the peer-dial checks (the DoctorService RunChecks
+// include_remote=false case). The original Runner is unchanged. The
+// copy shares the store and transport; Runner holds no mutable state
+// of its own, so the two are safe to use independently.
+func (r *Runner) WithSkipRemote() *Runner {
+	if r.skipRemote {
+		return r
+	}
+	cp := *r
+	cp.skipRemote = true
+	return &cp
+}
 
 // Run executes every check in order, calling emit as each one completes
 // (so the CLI can stream output), and returns the full report.
@@ -224,8 +244,10 @@ func (r *Runner) Run(ctx context.Context, emit func(Check)) Report {
 	run(rosterCheck)
 	run(r.checkRootKey())
 	run(r.checkListener())
-	for _, c := range r.checkPeerDial(ctx, roster) {
-		run(c)
+	if !r.skipRemote {
+		for _, c := range r.checkPeerDial(ctx, roster) {
+			run(c)
+		}
 	}
 	run(r.checkClock(roster))
 
