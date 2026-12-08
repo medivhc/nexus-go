@@ -337,6 +337,16 @@ func (t *quicTransport) Dial(ctx context.Context, peer core.PeerID, addrs []neti
 	return t.dial(ctx, peer, addrs, core.PathDirect, core.PeerID{})
 }
 
+// attemptTimeoutFor splits the remaining dial budget fairly across the
+// addresses still to try, so one unreachable address cannot starve the
+// rest (see dial). The last address gets whatever is left.
+func attemptTimeoutFor(remaining time.Duration, addrsLeft int) time.Duration {
+	if addrsLeft <= 0 {
+		return remaining
+	}
+	return remaining / time.Duration(addrsLeft)
+}
+
 // DialRelay dials the target peer through a relay's UDP endpoint: the
 // packets go to the relay's addresses, but the QUIC/TLS session is still
 // end-to-end with the target peer (the relay forwards raw UDP datagrams,
@@ -364,11 +374,29 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		return nil, err
 	}
 	var attempts []error
-	for _, ap := range addrs {
+	for i, ap := range addrs {
+		// Each candidate address gets a fair share of the remaining
+		// budget, not the whole context: with one shared deadline the
+		// first unreachable address (a stale LAN address, say) burns
+		// the entire timeout and no later address — including the
+		// reachable mesh one — is ever really tried. (Live-test catch,
+		// 2026-12-09: xc→NU failed on all 8 addresses because the
+		// first, 192.168.55.223, ate the doctor's whole 3s budget.)
+		attemptTimeout := 5 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				attempts = append(attempts, fmt.Errorf("%s: %w", ap, ctx.Err()))
+				continue
+			}
+			attemptTimeout = attemptTimeoutFor(remaining, len(addrs)-i)
+		}
+		actx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		start := time.Now()
-		qc, err := qt.Dial(ctx, net.UDPAddrFromAddrPort(ap), tlsConf, t.quicConfig())
+		qc, err := qt.Dial(actx, net.UDPAddrFromAddrPort(ap), tlsConf, t.quicConfig())
 		if err != nil {
 			attempts = append(attempts, fmt.Errorf("%s: %w", ap, err))
+			cancel()
 			continue
 		}
 		// The actual peer comes from the TLS certificate, never from
@@ -379,18 +407,21 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		if err != nil {
 			attempts = append(attempts, fmt.Errorf("%s: %w", ap, err))
 			_ = qc.CloseWithError(0, "no peer certificate")
+			cancel()
 			continue
 		}
 		c := newQuicConn(qc, t.self, actualPeer, via, relay)
-		if err := t.initiateHandshake(ctx, c); err != nil {
+		if err := t.initiateHandshake(actx, c); err != nil {
 			attempts = append(attempts, fmt.Errorf("%s: handshake: %w", ap, err))
 			_ = qc.CloseWithError(0, "handshake failed")
+			cancel()
 			continue
 		}
 		// Initial RTT sample: QUIC + app handshake duration. quic-go
 		// v0.54.0 exposes no RTT accessor, so M1 seeds Path.RTT from
 		// this and refines it via UpdateStats (M5/M6 probes).
 		c.setRTT(time.Since(start))
+		cancel()
 		return c, nil
 	}
 	return nil, fmt.Errorf("transport: dial peer %x: all %d addresses failed: %w", peer, len(addrs), errors.Join(attempts...))
