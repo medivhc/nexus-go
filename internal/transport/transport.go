@@ -6,7 +6,9 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"net/netip"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/quic-go/quic-go"
@@ -23,10 +25,25 @@ const (
 	StreamRelay    StreamKind = 0x05
 )
 
+// Stream is one QUIC stream. It is an interface — not quic.Stream —
+// because quic-go v0.54's quic.Stream is a concrete struct containing a
+// Mutex: returning it by value copies a lock (vet error) and it cannot be
+// faked in tests. The concrete *quic.Stream satisfies this interface;
+// implementations return it by pointer. (Step 0 amendment, found by M6
+// during I1; DESIGN M1 already specified `(Stream, error)`.)
+type Stream interface {
+	io.Reader
+	io.Writer
+	Close() error
+	StreamID() quic.StreamID
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
 // Conn is one QUIC connection to a peer, possibly over several paths.
 type Conn interface {
-	OpenStream(kind StreamKind) (quic.Stream, error)
-	AcceptStream(ctx context.Context) (quic.Stream, error)
+	OpenStream(kind StreamKind) (Stream, error)
+	AcceptStream(ctx context.Context) (Stream, error)
 	SendDatagram([]byte) error
 	// ReceiveDatagram receives one datagram. UDP service forwarding
 	// (M5) needs the receive side too; the scaffold only had Send.
