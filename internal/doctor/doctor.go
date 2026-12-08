@@ -1,0 +1,526 @@
+// Package doctor implements the local health checks behind `nexus doctor`
+// (DESIGN M11, SCOPE R94 one-click check, R149 local self-check, R134
+// connectivity diagnostics).
+//
+// A check returns a Check: a name, a status (pass | warn | fail, the same
+// vocabulary as proto/nexus/v1/doctor.proto CheckEvent), a human-readable
+// detail, and a hint — the next step in plain language. A failing check
+// must never surface as a bare error code (SCOPE §1 principle 5).
+//
+// The Runner is deliberately local and synchronous: it reads the state
+// directory, the identity store and the roster, probes the local daemon
+// listener, and dials roster peers through an injected transport.Transport.
+// It does NOT import the generated Connect code: the DoctorService Connect
+// server (RunChecks streaming / GetReport) is M3's work in I3; the local
+// checks here are what that service will call.
+//
+// Trust model (SCOPE §2): there are no roles, no approvals and no
+// per-item authorisation inside the network. Doctor only reports health;
+// it never gates an action.
+//
+// daemon.json — the daemon status file (M6 writes it, doctor reads it):
+//
+//	{
+//	  "pid": 1234,                 // daemon process id (informational in I1)
+//	  "version": "0.1.0",          // daemon binary version
+//	  "started_at_unix": 1730000000,
+//	  "listen_addr": ":4433",      // QUIC UDP listen address (default :4433)
+//	  "control_addr": "127.0.0.1:4434" // optional: M3 Connect control plane (TCP, loopback)
+//	}
+//
+// The listener check reads this file: missing file means "daemon not
+// running" (warn); a present file is verified by probing the address it
+// names — a TCP dial when control_addr is set, otherwise a UDP occupancy
+// probe (trying to bind the port: EADDRINUSE means something is
+// listening). The probe cannot prove the listener is *our* daemon, only
+// that the port is occupied; combined with a fresh daemon.json that is
+// the I1 signal.
+package doctor
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
+)
+
+// Status is a check outcome. It mirrors doctor.proto CheckEvent.status.
+type Status string
+
+const (
+	// StatusPass means the check is healthy.
+	StatusPass Status = "pass"
+	// StatusWarn means something deserves attention but is not broken.
+	StatusWarn Status = "warn"
+	// StatusFail means something is broken and needs action.
+	StatusFail Status = "fail"
+)
+
+// Check is the result of one health check.
+type Check struct {
+	Name   string `json:"name"`
+	Status Status `json:"status"`
+	Detail string `json:"detail"`
+	// Hint is the plain-language next step. Always set when Status is
+	// not pass; empty for passing checks.
+	Hint string `json:"hint,omitempty"`
+}
+
+// Report is a completed run of all checks.
+type Report struct {
+	Checks    []Check   `json:"checks"`
+	CheckedAt time.Time `json:"checked_at"`
+	Summary   string    `json:"summary"`
+	Passed    int       `json:"passed"`
+	Warned    int       `json:"warned"`
+	Failed    int       `json:"failed"`
+}
+
+// HasFailure reports whether any check failed (warns do not count).
+func (r Report) HasFailure() bool { return r.Failed > 0 }
+
+// summarize builds the human summary line and the counts for a report.
+func summarize(checks []Check) (summary string, passed, warned, failed int) {
+	for _, c := range checks {
+		switch c.Status {
+		case StatusPass:
+			passed++
+		case StatusWarn:
+			warned++
+		case StatusFail:
+			failed++
+		}
+	}
+	summary = fmt.Sprintf("%d passed, %d warning, %d failed", passed, warned, failed)
+	return summary, passed, warned, failed
+}
+
+// IdentityReader is the read side of identity.Store that doctor needs.
+// identity.Store itself satisfies this interface; doctor only depends on
+// the read methods so the checks stay independent of join/revoke logic.
+type IdentityReader interface {
+	Self() (core.PeerID, ed25519.PrivateKey)
+	Root() (identity.RootKey, error)
+	Roster() ([]core.Device, error)
+}
+
+// Options configures a Runner. Zero values are replaced with defaults by
+// NewRunner.
+type Options struct {
+	// HomeDir is the nexus state directory (~/.nexus, or $NEXUS_HOME).
+	// Empty means resolve it from the environment.
+	HomeDir string
+	// Store reads local identity / root key / roster. Required.
+	Store IdentityReader
+	// Transport dials roster peers for the peer-dial check. Nil means
+	// peer-dial is skipped with a warning: no concrete QUIC transport
+	// is wired in yet (M1 integration pending). Tests inject a fake.
+	Transport transport.Transport
+	// ListenAddr is the daemon listen address probed by the listener
+	// check when daemon.json names none. Default ":4433".
+	ListenAddr string
+	// DialTimeout bounds each peer dial. Default 3s.
+	DialTimeout time.Duration
+	// Now is the clock, injected for tests. Default time.Now.
+	Now func() time.Time
+}
+
+// Runner runs the I1 doctor checks.
+type Runner struct {
+	homeDir     string
+	store       IdentityReader
+	transport   transport.Transport
+	listenAddr  string
+	dialTimeout time.Duration
+	now         func() time.Time
+}
+
+// DefaultListenAddr is the daemon QUIC listen address (DESIGN §3 / task).
+const DefaultListenAddr = ":4433"
+
+// DefaultDialTimeout bounds each peer-dial probe.
+const DefaultDialTimeout = 3 * time.Second
+
+// ResolveHomeDir returns the nexus state directory: $NEXUS_HOME when set,
+// otherwise ~/.nexus.
+func ResolveHomeDir() (string, error) {
+	if dir := os.Getenv("NEXUS_HOME"); dir != "" {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot locate home directory: %w", err)
+	}
+	return filepath.Join(home, ".nexus"), nil
+}
+
+// NewRunner builds a Runner, applying defaults. Store is required.
+func NewRunner(opts Options) (*Runner, error) {
+	if opts.Store == nil {
+		return nil, errors.New("doctor: Store is required")
+	}
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		var err error
+		homeDir, err = ResolveHomeDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	listenAddr := opts.ListenAddr
+	if listenAddr == "" {
+		listenAddr = DefaultListenAddr
+	}
+	dialTimeout := opts.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = DefaultDialTimeout
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Runner{
+		homeDir:     homeDir,
+		store:       opts.Store,
+		transport:   opts.Transport,
+		listenAddr:  listenAddr,
+		dialTimeout: dialTimeout,
+		now:         now,
+	}, nil
+}
+
+// HomeDir returns the state directory this Runner reads.
+func (r *Runner) HomeDir() string { return r.homeDir }
+
+// Run executes every check in order, calling emit as each one completes
+// (so the CLI can stream output), and returns the full report.
+func (r *Runner) Run(ctx context.Context, emit func(Check)) Report {
+	checks := make([]Check, 0, 8)
+	run := func(c Check) {
+		checks = append(checks, c)
+		if emit != nil {
+			emit(c)
+		}
+	}
+
+	run(r.checkStateDir())
+	run(r.checkIdentity())
+	roster, rosterCheck := r.checkRoster()
+	run(rosterCheck)
+	run(r.checkRootKey())
+	run(r.checkListener())
+	for _, c := range r.checkPeerDial(ctx, roster) {
+		run(c)
+	}
+	run(r.checkClock(roster))
+
+	summary, passed, warned, failed := summarize(checks)
+	return Report{
+		Checks:    checks,
+		CheckedAt: r.now(),
+		Summary:   summary,
+		Passed:    passed,
+		Warned:    warned,
+		Failed:    failed,
+	}
+}
+
+// checkStateDir verifies the state directory exists and is writable.
+func (r *Runner) checkStateDir() Check {
+	const name = "state-dir"
+	info, err := os.Stat(r.homeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusFail,
+				Detail: fmt.Sprintf("state directory %s does not exist", r.homeDir),
+				Hint:   "run `nexus join <code>` to initialise this device and create its state directory"}
+		}
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("cannot stat state directory %s: %v", r.homeDir, err),
+			Hint:   "check that the path is readable and that the disk is not full or read-only"}
+	}
+	if !info.IsDir() {
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("state path %s exists but is not a directory", r.homeDir),
+			Hint:   fmt.Sprintf("move the file out of the way and run `nexus join <code>` to recreate %s", r.homeDir)}
+	}
+	// Prove writability with a temp file we remove again.
+	probe, err := os.CreateTemp(r.homeDir, ".doctor-write-test-*")
+	if err != nil {
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("state directory %s is not writable: %v", r.homeDir, err),
+			Hint:   "fix the permissions on the state directory (it must be writable by the user running nexus)"}
+	}
+	probe.Close()
+	os.Remove(probe.Name())
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("state directory %s exists and is writable", r.homeDir)}
+}
+
+// checkIdentity verifies the local identity key exists and parses.
+func (r *Runner) checkIdentity() Check {
+	const name = "identity"
+	id, priv := r.store.Self()
+	if len(priv) == 0 {
+		return Check{Name: name, Status: StatusFail,
+			Detail: "no local identity key found",
+			Hint:   "run `nexus join <code>` to create this device's identity"}
+	}
+	if len(priv) != ed25519.PrivateKeySize {
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("identity key has unexpected length %d (want %d)", len(priv), ed25519.PrivateKeySize),
+			Hint:   "the identity key file is corrupt; re-join with `nexus join <code>` to create a fresh identity"}
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	if !ed25519.PublicKey(id[:]).Equal(pub) {
+		return Check{Name: name, Status: StatusFail,
+			Detail: "identity key does not match the stored peer ID",
+			Hint:   "the identity files are inconsistent; re-join with `nexus join <code>` to create a fresh identity"}
+	}
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("identity key present (peer %x…)", id[:4])}
+}
+
+// checkRoster verifies the roster is readable and non-empty.
+func (r *Runner) checkRoster() ([]core.Device, Check) {
+	const name = "roster"
+	roster, err := r.store.Roster()
+	if err != nil {
+		return nil, Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("roster unreadable: %v", err),
+			Hint:   "the roster file is corrupt or unreadable; re-join with `nexus join <code>` to fetch a fresh roster"}
+	}
+	if len(roster) == 0 {
+		return roster, Check{Name: name, Status: StatusWarn,
+			Detail: "roster is empty — this device has not joined a network yet",
+			Hint:   "run `nexus join <code>` to join a network"}
+	}
+	return roster, Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("roster readable (%d device(s))", len(roster))}
+}
+
+// checkRootKey verifies the root public key exists and reports whether
+// this device holds the root private key (i.e. is a managing device).
+func (r *Runner) checkRootKey() Check {
+	const name = "root-key"
+	root, err := r.store.Root()
+	if err != nil {
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("root public key missing: %v", err),
+			Hint:   "run `nexus join <code>` to fetch the network root key"}
+	}
+	if len(root.Public) == 0 {
+		return Check{Name: name, Status: StatusFail,
+			Detail: "root public key is empty",
+			Hint:   "run `nexus join <code>` to fetch the network root key"}
+	}
+	if len(root.Private) > 0 {
+		return Check{Name: name, Status: StatusPass,
+			Detail: "root key present; this device holds the root private key (managing device)"}
+	}
+	return Check{Name: name, Status: StatusPass,
+		Detail: "root public key present; this device does not hold the root private key (not a managing device)"}
+}
+
+// daemonStatus is the ~/.nexus/daemon.json file M6's daemon writes while
+// it runs. See the package doc for the format.
+type daemonStatus struct {
+	PID           int    `json:"pid"`
+	Version       string `json:"version"`
+	StartedAtUnix int64  `json:"started_at_unix"`
+	ListenAddr    string `json:"listen_addr"`
+	ControlAddr   string `json:"control_addr"`
+}
+
+// checkListener verifies the daemon is listening, using the address named
+// in daemon.json (or the default listen address).
+func (r *Runner) checkListener() Check {
+	const name = "listener"
+	raw, err := os.ReadFile(filepath.Join(r.homeDir, "daemon.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: "daemon status file daemon.json not found — daemon does not appear to be running",
+				Hint:   "start the daemon so it writes daemon.json and listens for connections"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon status file unreadable: %v", err),
+			Hint:   "check the permissions on daemon.json, or restart the daemon to rewrite it"}
+	}
+	var st daemonStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon.json is malformed: %v", err),
+			Hint:   "delete the stale daemon.json and restart the daemon to rewrite it"}
+	}
+	listenAddr := st.ListenAddr
+	if listenAddr == "" {
+		listenAddr = r.listenAddr
+	}
+	if st.ControlAddr != "" {
+		return r.probeControlPlane(listenAddr, st.ControlAddr)
+	}
+	return r.probeUDPPort(listenAddr)
+}
+
+// probeControlPlane TCP-dials the daemon's M3 control plane (loopback).
+func (r *Runner) probeControlPlane(listenAddr, controlAddr string) Check {
+	const name = "listener"
+	d := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := d.Dial("tcp", controlAddr)
+	if err != nil {
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("daemon.json exists but the control plane %s does not answer: %v", controlAddr, err),
+			Hint:   "the daemon may have crashed while leaving daemon.json behind; restart the daemon"}
+	}
+	conn.Close()
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("daemon listening (QUIC %s, control plane %s)", listenAddr, controlAddr)}
+}
+
+// probeUDPPort checks whether the daemon's QUIC UDP port is occupied by
+// attempting to bind it: EADDRINUSE means something is listening.
+func (r *Runner) probeUDPPort(listenAddr string) Check {
+	const name = "listener"
+	addr, err := net.ResolveUDPAddr("udp", loopbackAddr(listenAddr))
+	if err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot resolve listen address %s: %v", listenAddr, err),
+			Hint:   "check the listen_addr in daemon.json (or the daemon's listen configuration)"}
+	}
+	pc, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return Check{Name: name, Status: StatusPass,
+				Detail: fmt.Sprintf("daemon listening on %s (UDP port occupied)", listenAddr)}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot probe listen address %s: %v", listenAddr, err),
+			Hint:   "check the listen_addr in daemon.json (or the daemon's listen configuration)"}
+	}
+	pc.Close()
+	return Check{Name: name, Status: StatusFail,
+		Detail: fmt.Sprintf("daemon.json exists but nothing is listening on %s", listenAddr),
+		Hint:   "the daemon may have exited while leaving daemon.json behind; restart the daemon"}
+}
+
+// loopbackAddr rewrites a wildcard listen address (":4433", "0.0.0.0:4433",
+// "[::]:4433") to the loopback address for probing.
+func loopbackAddr(listenAddr string) string {
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return listenAddr
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// checkPeerDial dials every online roster peer (except ourselves) through
+// the injected transport and reports one check per peer.
+func (r *Runner) checkPeerDial(ctx context.Context, roster []core.Device) []Check {
+	if r.transport == nil {
+		return []Check{{Name: "peer-dial", Status: StatusWarn,
+			Detail: "peer dial skipped: no transport wired in (QUIC transport integration pending)",
+			Hint:   "peer dialling needs the M1 transport; re-run after the transport is wired into the CLI"}}
+	}
+	selfID, _ := r.store.Self()
+	if roster == nil {
+		// Roster read failed; the roster check already reported it.
+		return []Check{{Name: "peer-dial", Status: StatusWarn,
+			Detail: "cannot dial peers: roster unreadable",
+			Hint:   "fix the roster first (see the roster check above), then re-run `nexus doctor`"}}
+	}
+	others := make([]core.Device, 0, len(roster))
+	for _, d := range roster {
+		if d.PeerID == selfID {
+			continue
+		}
+		others = append(others, d)
+	}
+	if len(others) == 0 {
+		return []Check{{Name: "peer-dial", Status: StatusPass,
+			Detail: "no peers in roster to dial"}}
+	}
+	online := make([]core.Device, 0, len(others))
+	for _, d := range others {
+		if d.Online {
+			online = append(online, d)
+		}
+	}
+	if len(online) == 0 {
+		return []Check{{Name: "peer-dial", Status: StatusWarn,
+			Detail: "no online peers in roster to dial",
+			Hint:   "when a peer comes online, re-run `nexus doctor` to verify you can reach it"}}
+	}
+	checks := make([]Check, 0, len(online))
+	for _, d := range online {
+		name := "peer-dial/" + string(d.Name)
+		if d.Name == "" {
+			name = fmt.Sprintf("peer-dial/%x", d.PeerID[:4])
+		}
+		if len(d.Addrs) == 0 {
+			checks = append(checks, Check{Name: name, Status: StatusFail,
+				Detail: fmt.Sprintf("peer %s has no candidate addresses", peerLabel(d)),
+				Hint:   fmt.Sprintf("the roster entry for %s has no addresses; ask the peer to re-join so its addresses are refreshed", peerLabel(d))})
+			continue
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, r.dialTimeout)
+		start := r.now()
+		conn, err := r.transport.Dial(dialCtx, d.PeerID, d.Addrs)
+		rtt := r.now().Sub(start)
+		cancel()
+		if err != nil {
+			checks = append(checks, Check{Name: name, Status: StatusFail,
+				Detail: fmt.Sprintf("dial to %s failed: %v", peerLabel(d), err),
+				Hint:   fmt.Sprintf("check that %s is online and that your network can reach it; if you just changed networks, wait a moment and re-run `nexus doctor`", peerLabel(d))})
+			continue
+		}
+		conn.Close()
+		checks = append(checks, Check{Name: name, Status: StatusPass,
+			Detail: fmt.Sprintf("dial to %s ok (rtt %s)", peerLabel(d), rtt.Round(time.Millisecond))})
+	}
+	return checks
+}
+
+// checkClock sanity-checks the local clock against roster LastSeen values:
+// a LastSeen more than an hour in the future means somebody's clock is off.
+func (r *Runner) checkClock(roster []core.Device) Check {
+	const name = "clock"
+	if roster == nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: "cannot verify clock: roster unreadable",
+			Hint:   "fix the roster first (see the roster check above), then re-run `nexus doctor`"}
+	}
+	now := r.now()
+	var future []string
+	for _, d := range roster {
+		if d.LastSeen.After(now.Add(time.Hour)) {
+			future = append(future, peerLabel(d))
+		}
+	}
+	if len(future) > 0 {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("LastSeen is more than 1h in the future for: %s", strings.Join(future, ", ")),
+			Hint:   "check the system clock on this device (and on the listed peers) — a skewed clock breaks certificates and handshakes"}
+	}
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("clock sane (%d roster device(s) checked)", len(roster))}
+}
+
+// peerLabel renders a device for human output.
+func peerLabel(d core.Device) string {
+	if d.Name != "" {
+		return string(d.Name)
+	}
+	return fmt.Sprintf("%x…", d.PeerID[:4])
+}
