@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
@@ -18,7 +19,7 @@ import (
 
 func init() { Register("join", cmdJoin) }
 
-const joinUsage = `usage: nexus join <code> [--via <addr>] [--name <device-name>]
+const joinUsage = `usage: nexus join <code> [--via <addr>] [--via-relay <addr>] [--name <device-name>] [--listen :4433]
 
 Join a network with a short join code (R02, R62). The code is the only
 way in; inside the network there are no further gates.
@@ -26,10 +27,27 @@ way in; inside the network there are no further gates.
   <code>            join code from the managing device (6+6 characters)
   --via <addr>      managing device address, host:port (default :4433
                     port when omitted). Also read from NEXUS_MANAGER.
-                    I1 simplification: the manager address is passed in;
+                    The host may be a hostname or an IP address. I1
+                    simplification: the manager address is passed in;
                     automatic discovery (rendezvous / LAN) is a later
                     iteration.
+  --via-relay <addr>
+                    join through the relay at this address (0x05 stream
+                    relay) instead of dialing the manager direct, so a
+                    successful join proves the relay path works. The
+                    manager's identity must be in the local roster (a
+                    re-join); without it the relay cannot name its
+                    target and the join is refused.
   --name <name>     this device's name (default: local hostname)
+  --listen <addr>   address this device will listen on when it later
+                    runs nexus daemon (default :4433); the candidate
+                    addresses advertised to the network use this port
+
+Without --via-relay the join dials direct first and, if that fails,
+falls back to the roster's relay candidates — but only when the local
+roster already holds a third relay-capable node besides us and the
+manager (a two-node roster has no candidates, so no fallback). A
+first-time joiner with an empty local roster always dials direct.
 
 On success the roster and the network root public key are written to the
 local state (~/.nexus, or $NEXUS_HOME).
@@ -44,7 +62,7 @@ func cmdJoin(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFlags(flags, "via", "name"); err != nil {
+	if err := checkFlags(flags, "via", "via-relay", "name", "listen"); err != nil {
 		return err
 	}
 	code := ""
@@ -65,6 +83,14 @@ func cmdJoin(args []string) error {
 	if err != nil {
 		return fmt.Errorf("bad manager address %q: %w", manager, err)
 	}
+	var viaRelay *netip.AddrPort
+	if flags["via-relay"] != "" {
+		ra, err := parseManagerAddr(flags["via-relay"])
+		if err != nil {
+			return fmt.Errorf("bad --via-relay address %q: %w", flags["via-relay"], err)
+		}
+		viaRelay = &ra
+	}
 
 	deviceName := flags["name"]
 	if deviceName == "" {
@@ -72,6 +98,17 @@ func cmdJoin(args []string) error {
 	}
 	if deviceName == "" {
 		return fmt.Errorf("no device name: pass --name <name>")
+	}
+
+	// The advertised candidate addresses use the port this device will
+	// listen on when it later runs nexus daemon (default :4433).
+	listen := flags["listen"]
+	if listen == "" {
+		listen = ":4433"
+	}
+	listenAddr, err := normalizeListenAddr(listen)
+	if err != nil {
+		return fmt.Errorf("bad --listen %q: %w", listen, err)
 	}
 
 	store, err := identity.DefaultStore()
@@ -90,7 +127,16 @@ func cmdJoin(args []string) error {
 	defer tr.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	entry, err := relay.Join(ctx, relay.AdaptTransport(tr), []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(4433), self)
+	// The relay path needs the manager's identity (to name it in the
+	// relay establishment frame) and relay candidates; both come from
+	// the local roster when this device has joined before. A fresh
+	// device has neither, and the join stays direct-only.
+	adapted := relay.AdaptTransport(tr)
+	entry, err := relay.JoinWithOptions(ctx, adapted, []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(int(listenAddr.Port())), self, relay.JoinOptions{
+		Pool:        relay.NewPool(adapted, store, self),
+		ManagerPeer: managerPeerFromRoster(store, managerAddr),
+		ViaRelay:    viaRelay,
+	})
 	if err != nil {
 		return err
 	}
@@ -99,7 +145,14 @@ func cmdJoin(args []string) error {
 	}
 	fmt.Printf("joined network as %s (%s)\n", deviceName, shortHex(self))
 	fmt.Printf("  roster: %d devices, version %d\n", len(entry.Roster), entry.Version)
-	fmt.Printf("  root:   %s\n", hex.EncodeToString(entry.Root[:8]))
+	// Full root public key fingerprint (hex, same value init prints on
+	// the managing device). I1 does not verify the manager's identity
+	// cryptographically (zero-PeerID dial trusts the returned root
+	// key), so the operator must compare this fingerprint with the one
+	// shown on the managing device before trusting the network; the
+	// cryptographic fix is an I4 item.
+	fmt.Printf("  root fingerprint (root public key): %s\n", hex.EncodeToString(entry.Root))
+	fmt.Println("  verify: compare this fingerprint with the one shown on the managing device (nexus init / nexus invite) and only continue using the network if they match")
 	return nil
 }
 
@@ -133,12 +186,50 @@ func parseMixedArgs(args []string) (pos []string, flags map[string]string, err e
 	return pos, flags, nil
 }
 
+// managerPeerFromRoster resolves a manager address to the PeerID the
+// local roster records for it, for the relay join path (the relay
+// establishment frame must name its target). It returns the zero PeerID
+// when the roster has no entry at that address — the join then stays
+// direct-only, or fails clearly when --via-relay forced the relay path.
+func managerPeerFromRoster(store *identity.FileStore, addr netip.AddrPort) core.PeerID {
+	roster, err := store.Roster()
+	if err != nil {
+		return core.PeerID{}
+	}
+	for _, d := range roster {
+		for _, a := range d.Addrs {
+			if a == addr {
+				return d.PeerID
+			}
+		}
+	}
+	return core.PeerID{}
+}
+
 // parseManagerAddr parses host[:port]; a bare host defaults to :4433.
+// The host may be a hostname (resolved via the system resolver) or an
+// IP literal. When resolution fails, the error from the old IP-only
+// parser is returned so the message stays stable for garbage input.
 func parseManagerAddr(s string) (netip.AddrPort, error) {
 	if a, err := netip.ParseAddrPort(s); err == nil {
 		return a, nil
 	}
-	return netip.ParseAddrPort(s + ":4433")
+	hostport := s
+	if _, _, err := net.SplitHostPort(s); err != nil {
+		hostport = s + ":4433"
+	}
+	udp, err := net.ResolveUDPAddr("udp", hostport)
+	if err != nil {
+		if _, origErr := netip.ParseAddrPort(s + ":4433"); origErr != nil {
+			return netip.AddrPort{}, origErr
+		}
+		return netip.AddrPort{}, err
+	}
+	addr, ok := netip.AddrFromSlice(udp.IP)
+	if !ok {
+		return netip.AddrPort{}, fmt.Errorf("resolved address %v is not a valid IP", udp.IP)
+	}
+	return netip.AddrPortFrom(addr.Unmap(), uint16(udp.Port)), nil
 }
 
 // localAddrs returns this machine's non-loopback IPv4 addresses with the

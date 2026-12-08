@@ -243,10 +243,11 @@ type memStore struct {
 	hasRoot bool
 	roster  []core.Device
 	version uint64
+	revoked map[core.PeerID]bool
 }
 
 func newMemStore(self core.PeerID, priv ed25519.PrivateKey, root identity.RootKey) *memStore {
-	return &memStore{self: self, priv: priv, root: root, hasRoot: true}
+	return &memStore{self: self, priv: priv, root: root, hasRoot: true, revoked: map[core.PeerID]bool{}}
 }
 
 func (s *memStore) Self() (core.PeerID, ed25519.PrivateKey) { return s.self, s.priv }
@@ -291,16 +292,27 @@ func (s *memStore) Revoke(peer core.PeerID) error {
 		if e.PeerID == peer {
 			s.roster = append(s.roster[:i], s.roster[i+1:]...)
 			s.version++
-			return nil
+			break
 		}
 	}
-	return fmt.Errorf("memStore: peer %x not in roster", peer)
+	// Recorded even for an unknown peer, as FileStore does: a revoked
+	// identity stays revoked if a signed entry for it shows up later.
+	s.revoked[peer] = true
+	return nil
 }
 
-func (s *memStore) RosterVersion() uint64 {
+// IsRevoked reports whether peer is in the revocation list (the
+// RevocationChecker extension the server consults in handleConn).
+func (s *memStore) IsRevoked(peer core.PeerID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.version
+	return s.revoked[peer]
+}
+
+func (s *memStore) RosterVersion() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.version, nil
 }
 
 // ImportJoin persists a Join result: root public key + roster + version.
@@ -318,6 +330,7 @@ func (s *memStore) ImportJoin(entry *identity.RosterEntry) {
 type codeEntry struct {
 	expires time.Time
 	revoked bool
+	used    bool
 }
 
 type memCodeBook struct {
@@ -342,15 +355,37 @@ func (b *memCodeBook) Revoke(code string) {
 	b.mu.Unlock()
 }
 
-func (b *memCodeBook) VerifyCode(code string) error {
+// CheckCode validates a code without consuming it.
+func (b *memCodeBook) CheckCode(code string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.checkLocked(code)
+}
+
+// ConsumeCode spends a code so it can never admit a second device.
+// It re-validates first, so a concurrent spend loses here.
+func (b *memCodeBook) ConsumeCode(code string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.checkLocked(code); err != nil {
+		return err
+	}
+	e := b.codes[code]
+	e.used = true
+	b.codes[code] = e
+	return nil
+}
+
+func (b *memCodeBook) checkLocked(code string) error {
 	e, ok := b.codes[code]
 	if !ok {
 		return errors.New("unknown join code")
 	}
 	if e.revoked {
 		return errors.New("join code revoked")
+	}
+	if e.used {
+		return errors.New("join code already used")
 	}
 	if time.Now().After(e.expires) {
 		return errors.New("join code expired")

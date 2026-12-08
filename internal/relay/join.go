@@ -18,20 +18,39 @@ import (
 // codes it issued (see doc.go): verification is code present, unexpired,
 // unrevoked. When M2 lands the root-bound code format, the check gains the
 // signature verification behind this same interface.
+//
+// Check and Consume are split on purpose: the handler checks the code,
+// signs the roster entry and sends the response, and consumes the code
+// only after the response is on the wire — so a failed response write
+// does not burn the code. Verify-then-send (one call that consumes)
+// has exactly that failure mode and must not be used here.
 type JoinCodeVerifier interface {
-	VerifyCode(code string) error
+	// CheckCode validates a code without consuming it; a code that
+	// passes is still usable.
+	CheckCode(code string) error
+	// ConsumeCode spends a code so it can never admit a second device.
+	// It re-validates first, so a concurrent spend loses here.
+	ConsumeCode(code string) error
 }
 
 // RosterVersioner is the optional Store extension reporting the roster
 // version. identity.Store does not expose it; JoinHandler uses it when
 // present and falls back to len(roster) otherwise.
+//
+// The signature matches identity.FileStore.RosterVersion
+// (uint64, error): an earlier (uint64) form never matched the store, so
+// the assertion always failed and every manager fell back to
+// len(roster) — which is how two managers of one network reported
+// different versions.
 type RosterVersioner interface {
-	RosterVersion() uint64
+	RosterVersion() (uint64, error)
 }
 
 func rosterVersion(store identity.Store, roster []core.Device) uint64 {
 	if v, ok := store.(RosterVersioner); ok {
-		return v.RosterVersion()
+		if n, err := v.RosterVersion(); err == nil {
+			return n
+		}
 	}
 	return uint64(len(roster))
 }
@@ -74,6 +93,30 @@ func (h *JoinHandler) Handle(ctx context.Context, conn Conn, stream Stream) erro
 	if err != nil {
 		return fmt.Errorf("join: unauthenticated peer: %w", err)
 	}
+	return h.HandleAs(ctx, peer, stream)
+}
+
+// HandleAs is Handle with the peer identity supplied directly. The
+// server's direct path calls Handle (identity from the QUIC connection);
+// the relay termination endpoint calls HandleAs with the requester named
+// in the relay establishment frame, because there the connection's peer
+// is the relay, not the joiner.
+//
+// Code lifecycle: check the code, sign the entry, send the response, and
+// only then consume the code — a response write that fails leaves the
+// code usable, so the joiner can retry with the same code. (The reverse
+// order — consume first — burns the code whenever the response is lost.)
+// The check-then-consume split admits a narrow race: two joins presenting
+// the same code at once can both pass Check; the second Consume then
+// fails, but the device is already admitted. That race needs a
+// check-and-consume under one lock to close, which cannot span the
+// sign-and-send round-trip; single-use still holds for every sequential
+// join, and a failed Consume after a sent response is logged, not
+// treated as a failed join.
+func (h *JoinHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Stream) error {
+	// Bound the opening reads: a peer that opens a stream and then goes
+	// silent must not hold this handler goroutine forever.
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 
 	fail := func(err error) error {
 		_ = WriteStatusFrame(stream, false, []byte(err.Error()))
@@ -93,13 +136,16 @@ func (h *JoinHandler) Handle(ctx context.Context, conn Conn, stream Stream) erro
 	if err := ReadFrame(stream, &req); err != nil {
 		return fmt.Errorf("join: read join request: %w", err)
 	}
+	// No further reads happen in this handler; lift the deadline before
+	// the (potentially slow) signing and response write.
+	clearReadDeadline(stream)
 	if req.GetCode() == "" {
 		return fail(errors.New("join: empty join code"))
 	}
 	if req.GetDeviceName() == "" {
 		return fail(errors.New("join: empty device name"))
 	}
-	if err := h.Verifier.VerifyCode(req.GetCode()); err != nil {
+	if err := h.Verifier.CheckCode(req.GetCode()); err != nil {
 		return fail(fmt.Errorf("join: code rejected: %w", err))
 	}
 
@@ -149,9 +195,38 @@ func (h *JoinHandler) Handle(ctx context.Context, conn Conn, stream Stream) erro
 		return fmt.Errorf("join: marshal response: %w", err)
 	}
 	if err := WriteStatusFrame(stream, true, b); err != nil {
+		// The response never reached the joiner: do NOT consume the
+		// code, so the same code still admits a retry.
 		return fmt.Errorf("join: write response: %w", err)
 	}
+	if err := h.Verifier.ConsumeCode(req.GetCode()); err != nil {
+		// The join already succeeded and the response is sent; the
+		// device is admitted. A failed consume (concurrent spend of
+		// the same code, or a revoke racing the join) is an anomaly
+		// to log, not a reason to report the join as failed.
+		h.logf("join code consume failed after success peer=%x: %v", peer, err)
+	}
 	return nil
+}
+
+// JoinOptions carries the optional relay path for joining. Join itself
+// takes none of it and always dials direct.
+type JoinOptions struct {
+	// Pool supplies relay candidates for automatic fallback, from the
+	// joiner's local roster (NewPool over the local store). Nil means
+	// no fallback: direct dial or nothing.
+	Pool *PoolImpl
+	// ManagerPeer is the manager's identity, needed to address a
+	// relayed dial at it (the establishment frame names the target).
+	// Zero means unknown, and relay fallback is unavailable: a
+	// first-time joiner that has never seen the manager cannot name
+	// it. Resolve it from the local roster when re-joining.
+	ManagerPeer core.PeerID
+	// ViaRelay, when set, forces the join through the relay at this
+	// address (dialViaAddr: no roster entry for the relay needed) and
+	// skips the direct attempt entirely, so a successful join proves
+	// the relay path works. Requires ManagerPeer.
+	ViaRelay *netip.AddrPort
 }
 
 // Join runs the joining side of the protocol (R02/R62): dial the manager,
@@ -170,7 +245,24 @@ func (h *JoinHandler) Handle(ctx context.Context, conn Conn, stream Stream) erro
 // Store.AddDevice and on the joining side when the entry is persisted
 // through a verifying store; the JoinResponse proto carries no per-entry
 // signature field.
+//
+// Join always dials direct. For the relay path use JoinWithOptions.
 func Join(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, code, deviceName string, addrs []string, self core.PeerID) (*identity.RosterEntry, error) {
+	return JoinWithOptions(ctx, tr, managerAddrs, code, deviceName, addrs, self, JoinOptions{})
+}
+
+// JoinWithOptions is Join with the optional relay path from opts:
+//
+//   - ViaRelay set: dial the manager through the relay at that address
+//     (0x05 stream relay, DialVia — never DialRelay, whose source-address
+//     behaviour is unverified) and skip the direct attempt.
+//   - Otherwise: try the manager addresses direct; if every direct dial
+//     fails and opts.Pool != nil and opts.ManagerPeer is known, fall back
+//     to Pool.DialViaAny over the roster's relay candidates. The pool
+//     excludes self and the target, so with only two nodes in the local
+//     roster there are no candidates and the fallback cannot trigger —
+//     it needs a third relay-capable node (e.g. racknerd) in the roster.
+func JoinWithOptions(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, code, deviceName string, addrs []string, self core.PeerID, opts JoinOptions) (*identity.RosterEntry, error) {
 	if len(managerAddrs) == 0 {
 		return nil, errors.New("join: no manager address (use --via <addr> or NEXUS_MANAGER)")
 	}
@@ -181,12 +273,47 @@ func Join(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, code
 		return nil, errors.New("join: empty device name")
 	}
 
-	conn, err := tr.Dial(ctx, core.PeerID{}, managerAddrs)
+	conn, err := dialManager(ctx, tr, managerAddrs, opts)
 	if err != nil {
-		return nil, fmt.Errorf("join: dial manager: %w", err)
+		return nil, err
 	}
 	defer conn.Close()
+	return joinOverConn(conn, code, deviceName, addrs, self)
+}
 
+// dialManager establishes the connection Join runs over: forced relay,
+// direct, or direct with relay fallback, per opts.
+func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, opts JoinOptions) (Conn, error) {
+	if opts.ViaRelay != nil {
+		if opts.ManagerPeer == (core.PeerID{}) {
+			return nil, errors.New("join: --via-relay needs the manager's identity (not in the local roster; re-join from a device that already holds the roster, or join direct first)")
+		}
+		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer)
+		if err != nil {
+			return nil, fmt.Errorf("join: dial manager via relay %s: %w", opts.ViaRelay, err)
+		}
+		return conn, nil
+	}
+
+	conn, err := tr.Dial(ctx, core.PeerID{}, managerAddrs)
+	if err == nil {
+		return conn, nil
+	}
+	directErr := err
+	if opts.Pool == nil || opts.ManagerPeer == (core.PeerID{}) {
+		return nil, fmt.Errorf("join: dial manager: %w", directErr)
+	}
+	relayConn, _, err := opts.Pool.DialViaAny(ctx, opts.ManagerPeer)
+	if err != nil {
+		return nil, fmt.Errorf("join: dial manager: direct failed (%v) and relay fallback failed (%w)", directErr, err)
+	}
+	return relayConn, nil
+}
+
+// joinOverConn runs the join exchange over an established connection
+// (direct or relayed): open the control stream, present the code, and
+// return the manager's answer.
+func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.PeerID) (*identity.RosterEntry, error) {
 	stream, err := conn.OpenStream(transport.StreamControl)
 	if err != nil {
 		return nil, fmt.Errorf("join: open control stream: %w", err)
@@ -214,7 +341,12 @@ func Join(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, code
 		return nil, fmt.Errorf("join: write join request: %w", err)
 	}
 
+	// Bound the wait for the manager's answer: stream reads do not watch
+	// ctx, so without a deadline a silent manager would hold this join
+	// past the caller's timeout.
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	body, err := ReadStatusFrame(stream)
+	clearReadDeadline(stream)
 	if err != nil {
 		return nil, fmt.Errorf("join: manager refused: %w", err)
 	}

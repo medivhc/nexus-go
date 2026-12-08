@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -37,6 +38,49 @@ func TestCheckFlags(t *testing.T) {
 	}
 	if err := checkFlags(map[string]string{"bogus": "x"}, "via", "name"); err == nil {
 		t.Fatal("expected unknown flag to be rejected")
+	}
+}
+
+func TestParseManagerAddrHostname(t *testing.T) {
+	// Hostname resolution (m3): localhost resolves, default port :4433.
+	a, err := parseManagerAddr("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.Addr().IsLoopback() || a.Port() != 4433 {
+		t.Fatalf("localhost = %v, want loopback:4433", a)
+	}
+	a, err = parseManagerAddr("localhost:9999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Port() != 9999 {
+		t.Fatalf("localhost:9999 port = %d, want 9999", a.Port())
+	}
+	// IP literals keep working exactly as before.
+	a, err = parseManagerAddr("10.0.0.4:1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Addr().String() != "10.0.0.4" || a.Port() != 1234 {
+		t.Fatalf("10.0.0.4:1234 = %v", a)
+	}
+	// Unresolvable garbage still errors (with the old IP-parser text).
+	if _, err := parseManagerAddr("not an addr"); err == nil {
+		t.Fatal("expected error for unresolvable manager address")
+	}
+	if _, err := parseManagerAddr("256.256.256.256"); err == nil {
+		t.Fatal("expected error for an invalid IP literal as hostname")
+	}
+}
+
+func TestJoinBadListen(t *testing.T) {
+	err := cmdJoin([]string{"ABCDEF-GHIJKL", "--via", "127.0.0.1:4433", "--listen", "bogus"})
+	if err == nil {
+		t.Fatal("expected error for bad --listen")
+	}
+	if got := err.Error(); !strings.Contains(got, "bad --listen") {
+		t.Fatalf("error = %v, want bad --listen", err)
 	}
 }
 

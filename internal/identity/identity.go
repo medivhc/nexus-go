@@ -86,11 +86,23 @@ func NewJoinCode(root RootKey, ttl time.Duration) (string, error) {
 		return "", errors.New("identity: join code TTL must be positive")
 	}
 	const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+	// Rejection sampling: 256 is not a multiple of len(alphabet) (31),
+	// so a plain byte%31 would make the first 8 symbols slightly more
+	// likely. Reject byte values >= 248 (= 256 - 256%31) and resample,
+	// so every symbol is equally likely.
+	limit := byte(256 - 256%len(alphabet)) // 248; byte values >= limit are rejected
 	b := make([]byte, 12)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
 	for i := range b {
+		for b[i] >= limit {
+			var one [1]byte
+			if _, err := rand.Read(one[:]); err != nil {
+				return "", err
+			}
+			b[i] = one[0]
+		}
 		b[i] = alphabet[int(b[i])%len(alphabet)]
 	}
 	return string(b[:6]) + "-" + string(b[6:]), nil

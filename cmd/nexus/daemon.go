@@ -36,14 +36,18 @@ removed on graceful shutdown. SIGINT / SIGTERM shut the daemon down
 gracefully.
 `
 
-// joinCodeVerifier adapts identity.FileStore.VerifyJoinCode to the
-// relay.JoinCodeVerifier interface (method name differs: VerifyCode).
+// joinCodeVerifier adapts identity.FileStore's Check/ConsumeJoinCode to
+// the relay.JoinCodeVerifier interface (method names differ).
 type joinCodeVerifier struct {
 	s *identity.FileStore
 }
 
-func (v joinCodeVerifier) VerifyCode(code string) error {
-	return v.s.VerifyJoinCode(code)
+func (v joinCodeVerifier) CheckCode(code string) error {
+	return v.s.CheckJoinCode(code)
+}
+
+func (v joinCodeVerifier) ConsumeCode(code string) error {
+	return v.s.ConsumeJoinCode(code)
 }
 
 // daemonStatus is the ~/.nexus/daemon.json file this daemon writes while

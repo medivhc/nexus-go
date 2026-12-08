@@ -2,11 +2,13 @@ package relay
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/transport"
@@ -196,5 +198,48 @@ func TestDialViaUnknownRelayRefused(t *testing.T) {
 	}
 	if _, _, err := pool.DialViaAny(context.Background(), unknown); err == nil {
 		t.Fatal("expected DialViaAny to unknown target to fail")
+	}
+}
+
+// TestFrameStreamSkipsEmptyFrames (m6): empty-payload RelayFrames carry
+// no bytes and must be skipped internally — a Read must return the next
+// non-empty payload, never (0, nil), so callers cannot spin on empty
+// reads.
+func TestFrameStreamSkipsEmptyFrames(t *testing.T) {
+	target, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		defer client.Close()
+		_ = WriteFrame(client, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...), Payload: nil})
+		_ = WriteFrame(client, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...), Payload: []byte{}})
+		_ = WriteFrame(client, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...), Payload: []byte("hi")})
+	}()
+	fs := newFrameStream(server, target)
+	buf := make([]byte, 64)
+	done := make(chan struct{})
+	var n int
+	var readErr error
+	go func() {
+		defer close(done)
+		n, readErr = fs.Read(buf)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("frameStream.Read did not return within 2s (spinning on empty frames?)")
+	}
+	if readErr != nil {
+		t.Fatalf("Read: %v", readErr)
+	}
+	if n == 0 {
+		t.Fatal("Read returned (0, nil): empty frames are not being skipped")
+	}
+	if string(buf[:n]) != "hi" {
+		t.Fatalf("Read = %q, want %q", buf[:n], "hi")
 	}
 }

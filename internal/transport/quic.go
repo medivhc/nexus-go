@@ -144,8 +144,14 @@ type quicTransport struct {
 	qt       *quic.Transport
 	listener *quic.Listener
 	closed   bool
-
-	acceptMu sync.Mutex // serializes Accept (listener + handshake)
+	// NOTE: there is deliberately NO acceptMu. Accept used to hold a
+	// mutex across ln.Accept AND the app-level handshake (up to
+	// HandshakeTimeout=10s), so one stalled handshake blocked every
+	// other inbound connection (review M3). quic-go's Listener.Accept
+	// is safe for concurrent use (it dequeues from an internal channel),
+	// so concurrent Accept calls each get their own connection and run
+	// their handshake independently. listener/closed are still read
+	// under t.mu — that is the only shared state Accept touches.
 }
 
 func (t *quicTransport) version() string {
@@ -325,26 +331,33 @@ func (t *quicTransport) ensureTransport() (*quic.Transport, error) {
 	return t.qt, nil
 }
 
-// Dial tries the addresses in order and returns the first connection that
-// completes both the QUIC handshake and the app-level Handshake exchange.
-// Every attempt's failure is recorded; when all fail the returned error
-// lists them all.
+// Dial tries all addresses in parallel (Happy Eyeballs) and returns
+// the first connection that completes both the QUIC handshake and the
+// app-level Handshake exchange. Every attempt's failure is recorded;
+// when all fail the returned error lists them all.
+//
+// Each attempt runs the full QUIC + app handshake against the parent
+// context: there is no per-address timeout slice. The sequential
+// fair-share budget it replaces starved the reachable address — with a
+// 3s budget across 8 addresses the first address got 375ms, less than
+// one QUIC+app handshake over a relay path (live test 2026-12-09:
+// xc→NU burned 375ms on each of the first two unreachable addresses
+// before the mesh path, ~13ms, was ever really tried). In parallel the
+// reachable address answers in one handshake time no matter how many
+// unreachable candidates precede it in the list.
+//
+// The parent context bounds the whole dial: when it is cancelled every
+// attempt stops. A connection that completes its handshake but loses
+// the race is closed, never leaked. If the parent context carries no
+// deadline, an overall 30s cap applies so a dial to all-blackhole
+// addresses cannot hang forever (the old sequential code bounded each
+// attempt at 5s in that case).
 //
 // A zero PeerID is join mode (M6): the manager's identity is not known
 // yet, so any ed25519 certificate is accepted and the actual peer is
 // learned from the certificate (see RemotePeerID). Join-only.
 func (t *quicTransport) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (Conn, error) {
 	return t.dial(ctx, peer, addrs, core.PathDirect, core.PeerID{})
-}
-
-// attemptTimeoutFor splits the remaining dial budget fairly across the
-// addresses still to try, so one unreachable address cannot starve the
-// rest (see dial). The last address gets whatever is left.
-func attemptTimeoutFor(remaining time.Duration, addrsLeft int) time.Duration {
-	if addrsLeft <= 0 {
-		return remaining
-	}
-	return remaining / time.Duration(addrsLeft)
 }
 
 // DialRelay dials the target peer through a relay's UDP endpoint: the
@@ -373,58 +386,151 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 	if err != nil {
 		return nil, err
 	}
+	// Overall cap when the caller set no deadline (see Dial).
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type attemptResult struct {
+		conn *quicConn
+		qc   *quic.Conn
+		rtt  time.Duration
+	}
+	winCh := make(chan attemptResult, 1)
+	var won atomic.Bool
+
+	var mu sync.Mutex
 	var attempts []error
-	for i, ap := range addrs {
-		// Each candidate address gets a fair share of the remaining
-		// budget, not the whole context: with one shared deadline the
-		// first unreachable address (a stale LAN address, say) burns
-		// the entire timeout and no later address — including the
-		// reachable mesh one — is ever really tried. (Live-test catch,
-		// 2026-12-09: xc→NU failed on all 8 addresses because the
-		// first, 192.168.55.223, ate the doctor's whole 3s budget.)
-		attemptTimeout := 5 * time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				attempts = append(attempts, fmt.Errorf("%s: %w", ap, ctx.Err()))
-				continue
+	// inFlight holds QUIC connections whose dial completed but whose
+	// app handshake is still running. When a winner is picked (or the
+	// dial is cancelled) these are closed at once, so a stalled loser
+	// handshake cannot linger: stream I/O does not watch the context,
+	// only the handshake deadlines bound it.
+	inFlight := make(map[*quic.Conn]struct{})
+	var wg sync.WaitGroup
+	for _, ap := range addrs {
+		wg.Add(1)
+		go func(ap netip.AddrPort) {
+			defer wg.Done()
+			start := time.Now()
+			qc, err := qt.Dial(dctx, net.UDPAddrFromAddrPort(ap), tlsConf, t.quicConfig())
+			if err != nil {
+				mu.Lock()
+				attempts = append(attempts, fmt.Errorf("%s: %w", ap, err))
+				mu.Unlock()
+				return
 			}
-			attemptTimeout = attemptTimeoutFor(remaining, len(addrs)-i)
+			// Register before the handshake so the winner sweep (or
+			// a cancel) can close this connection promptly.
+			mu.Lock()
+			inFlight[qc] = struct{}{}
+			alreadyWon := won.Load()
+			mu.Unlock()
+			if alreadyWon {
+				// Winner picked while this dial was in flight; do
+				// not run the handshake, just close.
+				mu.Lock()
+				delete(inFlight, qc)
+				mu.Unlock()
+				_ = qc.CloseWithError(0, "dial: lost race")
+				return
+			}
+			fail := func(err error) {
+				mu.Lock()
+				delete(inFlight, qc)
+				attempts = append(attempts, fmt.Errorf("%s: %w", ap, err))
+				mu.Unlock()
+				_ = qc.CloseWithError(0, "dial failed")
+			}
+			// The actual peer comes from the TLS certificate, never
+			// from what the caller expected: for a zero-PeerID (join)
+			// dial this is where the peer is learned; otherwise it
+			// re-confirms the PeerID VerifyPeerCertificate already
+			// enforced.
+			actualPeer, err := remotePeerFromState(qc, t.creds)
+			if err != nil {
+				fail(err)
+				return
+			}
+			c := newQuicConn(qc, t.self, actualPeer, via, relay)
+			if err := t.initiateHandshake(dctx, c); err != nil {
+				fail(fmt.Errorf("handshake: %w", err))
+				return
+			}
+			mu.Lock()
+			delete(inFlight, qc)
+			mu.Unlock()
+			if !won.CompareAndSwap(false, true) {
+				// Full handshake done but another address won the
+				// race: close, never leak the established connection.
+				_ = qc.CloseWithError(0, "dial: lost race")
+				return
+			}
+			winCh <- attemptResult{conn: c, qc: qc, rtt: time.Since(start)}
+		}(ap)
+	}
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+
+	// closeInFlight closes every registered in-flight connection
+	// except keep (the winner, if any). Called with mu held.
+	closeInFlight := func(keep *quic.Conn) {
+		for qc := range inFlight {
+			if qc != keep {
+				_ = qc.CloseWithError(0, "dial: superseded")
+			}
 		}
-		actx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		start := time.Now()
-		qc, err := qt.Dial(actx, net.UDPAddrFromAddrPort(ap), tlsConf, t.quicConfig())
-		if err != nil {
-			attempts = append(attempts, fmt.Errorf("%s: %w", ap, err))
-			cancel()
-			continue
-		}
-		// The actual peer comes from the TLS certificate, never from
-		// what the caller expected: for a zero-PeerID (join) dial this
-		// is where the peer is learned; otherwise it re-confirms the
-		// PeerID VerifyPeerCertificate already enforced.
-		actualPeer, err := remotePeerFromState(qc, t.creds)
-		if err != nil {
-			attempts = append(attempts, fmt.Errorf("%s: %w", ap, err))
-			_ = qc.CloseWithError(0, "no peer certificate")
-			cancel()
-			continue
-		}
-		c := newQuicConn(qc, t.self, actualPeer, via, relay)
-		if err := t.initiateHandshake(actx, c); err != nil {
-			attempts = append(attempts, fmt.Errorf("%s: handshake: %w", ap, err))
-			_ = qc.CloseWithError(0, "handshake failed")
-			cancel()
-			continue
-		}
+	}
+
+	select {
+	case win := <-winCh:
+		// Cancel the rest and close any in-flight loser connection
+		// before returning. Loser goroutines still running clean
+		// themselves up (their dial/handshake fails on the cancelled
+		// context, or they see won and close); dial does not wait
+		// for them, so a stalled loser cannot delay the winner.
+		cancel()
+		mu.Lock()
+		closeInFlight(win.qc)
+		mu.Unlock()
 		// Initial RTT sample: QUIC + app handshake duration. quic-go
 		// v0.54.0 exposes no RTT accessor, so M1 seeds Path.RTT from
 		// this and refines it via UpdateStats (M5/M6 probes).
-		c.setRTT(time.Since(start))
+		win.conn.setRTT(win.rtt)
+		return win.conn, nil
+	case <-doneCh:
+		mu.Lock()
+		defer mu.Unlock()
+		return nil, fmt.Errorf("transport: dial peer %x: all %d addresses failed: %w", peer, len(addrs), errors.Join(attempts...))
+	case <-ctx.Done():
 		cancel()
-		return c, nil
+		mu.Lock()
+		closeInFlight(nil)
+		mu.Unlock()
+		// Let the attempts record their failures before reporting:
+		// their dials fail promptly on the cancelled context, and
+		// the in-flight handshakes were just closed above, so this
+		// is fast — but bound it anyway so a stuck attempt cannot
+		// delay the (already expired) dial past 5s more.
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+		}
+		mu.Lock()
+		errs := append([]error{}, attempts...)
+		mu.Unlock()
+		if len(errs) == 0 {
+			return nil, fmt.Errorf("transport: dial peer %x: %w", peer, ctx.Err())
+		}
+		return nil, fmt.Errorf("transport: dial peer %x: %w (attempts so far: %w)", peer, ctx.Err(), errors.Join(errs...))
 	}
-	return nil, fmt.Errorf("transport: dial peer %x: all %d addresses failed: %w", peer, len(addrs), errors.Join(attempts...))
 }
 
 // Listen starts accepting QUIC connections on addr, reusing the single
@@ -464,23 +570,38 @@ func (t *quicTransport) Listen(addr netip.AddrPort) error {
 	return nil
 }
 
+// ErrClosed and ErrNotListening are the terminal Accept failures: the
+// transport will never accept again, so a server loop must stop (as
+// opposed to a failed handshake, after which it must keep serving —
+// a client that connects and aborts mid-handshake must not kill the
+// daemon; live-test catch 2026-12-09: a parallel-dial loser closed
+// with "dial: superseded" took the xc daemon down).
+var (
+	ErrClosed       = errors.New("transport: closed")
+	ErrNotListening = errors.New("transport: not listening; call Listen first")
+)
+
 // Accept returns the next inbound connection, after the server-side
 // Handshake exchange. The first stream a peer opens MUST be the control
 // handshake stream; anything else closes the connection. The peer's
 // PeerID is taken from its certificate, never from what it claims in the
 // handshake payload.
+//
+// Concurrent Accept calls are safe: quic-go's Listener.Accept is safe
+// for concurrent use, and each call runs its own handshake outside any
+// lock — a stalled handshake (up to HandshakeTimeout) on one connection
+// no longer blocks Accept for the rest (review M3). listener/closed
+// are snapshotted under t.mu; nothing else here is shared state.
 func (t *quicTransport) Accept(ctx context.Context) (Conn, error) {
-	t.acceptMu.Lock()
-	defer t.acceptMu.Unlock()
 	t.mu.Lock()
 	ln := t.listener
 	closed := t.closed
 	t.mu.Unlock()
 	if closed {
-		return nil, errors.New("transport: closed")
+		return nil, ErrClosed
 	}
 	if ln == nil {
-		return nil, errors.New("transport: not listening; call Listen first")
+		return nil, ErrNotListening
 	}
 	qc, err := ln.Accept(ctx)
 	if err != nil {

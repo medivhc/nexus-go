@@ -2,13 +2,23 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
+
+// RevocationChecker is the optional Store extension consulted by
+// handleConn: a store that implements it (FileStore does, via
+// IsRevoked) has its revocation list enforced on inbound connections.
+// A store without it keeps the old behaviour (no check).
+type RevocationChecker interface {
+	IsRevoked(core.PeerID) bool
+}
 
 // Server is the daemon-side dispatcher: it accepts connections, then
 // accepts streams on each and routes by the first kind byte (DESIGN §4):
@@ -48,17 +58,35 @@ func (s *Server) logf(format string, args ...any) {
 func (s *Server) init() {
 	s.once.Do(func() {
 		s.join = &JoinHandler{Store: s.Store, Verifier: s.Verifier, Logger: s.Logger}
+		// Local delivery for relay streams addressed to this node. An
+		// explicit Endpoint (tests, M4/M5 later) wins; otherwise the
+		// built-in join endpoint serves relayed joins (kind 0x01) and
+		// refuses other kinds. Without this default, joining via a
+		// relay could never complete: terminate() would refuse every
+		// relayed join for "no local relay endpoint".
+		endpoint := s.Endpoint
+		if endpoint == nil {
+			endpoint = &joinRelayEndpoint{join: s.join, Logger: s.Logger}
+		}
 		s.forward = &Forwarder{
 			Self:      s.Self,
 			Store:     s.Store,
 			Transport: s.Transport,
-			Endpoint:  s.Endpoint,
+			Endpoint:  endpoint,
 			Logger:    s.Logger,
 		}
 	})
 }
 
-// Serve runs the Accept loop until ctx ends or Accept fails.
+// Serve runs the Accept loop until ctx ends or the transport can no
+// longer accept. A failed handshake (a client that connects and aborts
+// mid-handshake — e.g. a parallel-dial loser the dialer closed with
+// "dial: superseded") is NOT fatal: it is logged and the loop keeps
+// serving. Only a done ctx or a terminal transport state (closed /
+// never listened) stops the loop. The 50ms pause on the error path
+// keeps a client that hammers failing handshakes from spinning the
+// loop. (Live-test catch 2026-12-09: the first version returned the
+// first Accept error, so one aborted handshake killed the xc daemon.)
 func (s *Server) Serve(ctx context.Context) error {
 	s.init()
 	for {
@@ -67,7 +95,16 @@ func (s *Server) Serve(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("relay: accept connection: %w", err)
+			if errors.Is(err, transport.ErrClosed) || errors.Is(err, transport.ErrNotListening) {
+				return fmt.Errorf("relay: accept connection: %w", err)
+			}
+			s.logf("accept failed (continuing): %v", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
 		}
 		go s.handleConn(ctx, conn)
 	}
@@ -75,6 +112,22 @@ func (s *Server) Serve(ctx context.Context) error {
 
 func (s *Server) handleConn(ctx context.Context, conn Conn) {
 	defer conn.Close()
+	// Revocation is enforced here, before any stream is served: a
+	// revoked peer's connection is closed without dispatch. Boundary,
+	// stated plainly: the QUIC handshake already completed before
+	// Accept returned, so this does NOT stop a revoked peer's TLS
+	// session from being established — it only withholds all stream
+	// service (0x01 join, 0x05 relay) on this node. Refusing the
+	// handshake itself is a transport-level hook and I4 work. (A
+	// revoked peer is also absent from the roster, so the Forwarder's
+	// membership check would refuse it anyway; this closes the door
+	// one step earlier, at the connection.)
+	if peer, err := conn.PeerID(); err == nil {
+		if rc, ok := s.Store.(RevocationChecker); ok && rc.IsRevoked(peer) {
+			s.logf("connection from revoked peer %x refused", peer)
+			return
+		}
+	}
 	for {
 		stream, err := conn.AcceptStream(ctx)
 		if err != nil {
@@ -86,7 +139,11 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 
 func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 	defer stream.Close()
+	// Bound the wait for the kind byte, as in the handlers: a stream
+	// opened and then left silent must not hold this goroutine forever.
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	kind, err := ReadKind(stream)
+	clearReadDeadline(stream)
 	if err != nil {
 		return
 	}

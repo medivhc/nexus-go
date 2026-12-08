@@ -17,6 +17,13 @@ import (
 // establishment frame for target; it returns the stream for reading the
 // relay's status answer.
 func openRelayStream(t *testing.T, hub *fakeHub, from *fakeTransport, dst string, target core.PeerID) Stream {
+	return openRelayStreamStamped(t, hub, from, dst, target, nil)
+}
+
+// openRelayStreamStamped is openRelayStream with an establishment-frame
+// payload (the originator stamp): it lets a test present a forged
+// originator and check that the relay does not believe it.
+func openRelayStreamStamped(t *testing.T, hub *fakeHub, from *fakeTransport, dst string, target core.PeerID, payload []byte) Stream {
 	t.Helper()
 	conn, err := from.Dial(context.Background(), core.PeerID{}, []netip.AddrPort{mustAddr(dst)})
 	if err != nil {
@@ -30,7 +37,7 @@ func openRelayStream(t *testing.T, hub *fakeHub, from *fakeTransport, dst string
 	if err := WriteKind(stream, byte(transport.StreamRelay)); err != nil {
 		t.Fatalf("write kind: %v", err)
 	}
-	if err := WriteFrame(stream, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...)}); err != nil {
+	if err := WriteFrame(stream, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...), Payload: payload}); err != nil {
 		t.Fatalf("write establishment frame: %v", err)
 	}
 	return stream
@@ -126,5 +133,23 @@ func TestForwarderRefusalLogged(t *testing.T) {
 			t.Fatalf("expected refusal log line, got: %q", lg.String())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestRelayIgnoresForgedOriginatorFromNonMember: an outsider that stamps
+// a member's PeerID into the establishment payload is still refused —
+// the membership check on the immediate (authenticated) peer runs first,
+// so a non-member's payload is never read as an identity.
+func TestRelayIgnoresForgedOriginatorFromNonMember(t *testing.T) {
+	n := setupRelayNet(t)
+	outsider := newFakeTransport(t, n.hub)
+	target := n.devs["target"].PeerID
+	// Forge the originator stamp as the (member) requester.
+	forged := append([]byte(nil), n.requester.self[:]...)
+	stream := openRelayStreamStamped(t, n.hub, outsider, "127.0.0.1:14452", target, forged)
+	if _, err := ReadStatusFrame(stream); err == nil {
+		t.Fatal("expected forged-originator relay request to be refused")
+	} else if !strings.Contains(err.Error(), "not a roster member") {
+		t.Fatalf("refusal should mention roster membership, got: %v", err)
 	}
 }

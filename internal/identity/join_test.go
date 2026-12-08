@@ -84,6 +84,39 @@ func TestJoinCodeSingleUseAndExpiry(t *testing.T) {
 	}
 }
 
+// TestJoinCodeCheckConsumeSplit: Check leaves the code usable (repeatable
+// and non-consuming); Consume spends it; a second Consume, and a Check
+// after Consume, both report already-used.
+func TestJoinCodeCheckConsumeSplit(t *testing.T) {
+	mgr := openTestStore(t)
+	if _, err := mgr.InitAsManager(); err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	code, err := mgr.IssueJoinCode(time.Hour)
+	if err != nil {
+		t.Fatalf("IssueJoinCode: %v", err)
+	}
+	// Check twice: still valid, still unspent.
+	for i := 0; i < 2; i++ {
+		if err := mgr.CheckJoinCode(code); err != nil {
+			t.Fatalf("check %d: %v", i, err)
+		}
+	}
+	if err := mgr.ConsumeJoinCode(code); err != nil {
+		t.Fatalf("consume: %v", err)
+	}
+	if err := mgr.CheckJoinCode(code); !errors.Is(err, ErrJoinCodeUsed) {
+		t.Fatalf("check after consume = %v, want ErrJoinCodeUsed", err)
+	}
+	if err := mgr.ConsumeJoinCode(code); !errors.Is(err, ErrJoinCodeUsed) {
+		t.Fatalf("second consume = %v, want ErrJoinCodeUsed", err)
+	}
+	// Consume of an unknown / expired / revoked code fails without effect.
+	if err := mgr.ConsumeJoinCode("AAAAAA-AAAAAA"); !errors.Is(err, ErrJoinCodeNotFound) {
+		t.Fatalf("consume unknown = %v, want ErrJoinCodeNotFound", err)
+	}
+}
+
 func TestJoinCodeNeedsManager(t *testing.T) {
 	plain := openTestStore(t) // never initialised as a manager
 	if _, err := plain.IssueJoinCode(time.Hour); !errors.Is(err, ErrNoRoot) {

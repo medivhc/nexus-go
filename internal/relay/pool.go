@@ -118,6 +118,41 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 	if err != nil {
 		return nil, fmt.Errorf("relay: dial relay %x: %w", relayID, err)
 	}
+	return establishRelayConn(ctx, conn, relayID, target)
+}
+
+// DialViaAddr dials target via the relay at relayAddr, without any roster
+// entry for the relay: the relay's identity is learned from its TLS
+// certificate (zero-PeerID dial, as in Join). This is the primitive the
+// forced --via-relay join path uses — a first-time joiner has no roster,
+// so no roster lookup can name the relay — and the primitive automatic
+// fallback would use for an out-of-roster relay.
+func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
+	return dialViaAddr(ctx, p.tr, relayAddr, target)
+}
+
+// dialViaAddr is DialViaAddr over an explicit transport.
+func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	conn, err := tr.Dial(ctx, core.PeerID{}, []netip.AddrPort{relayAddr})
+	if err != nil {
+		return nil, fmt.Errorf("relay: dial relay %s: %w", relayAddr, err)
+	}
+	relayID, err := conn.PeerID()
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("relay: relay %s has no identity: %w", relayAddr, err)
+	}
+	return establishRelayConn(ctx, conn, relayID, target)
+}
+
+// establishRelayConn opens a 0x05 stream on an already-dialed connection
+// to a relay, establishes the relay session (first RelayFrame + ack), and
+// returns a Conn whose single logical stream carries bytes to the target.
+// On any failure it closes the connection it was handed.
+func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, target core.PeerID) (Conn, error) {
 	stream, err := conn.OpenStream(transport.StreamRelay)
 	if err != nil {
 		conn.Close()
@@ -136,8 +171,13 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 	}
 	// The relay acks only after the downstream leg is up, so a returned
 	// Conn means the path is established end to end (R127 failover can
-	// rely on DialVia failing fast).
-	if _, err := ReadStatusFrame(stream); err != nil {
+	// rely on DialVia failing fast). The ack read is bounded by the same
+	// dial budget: stream reads do not watch ctx, so without a deadline
+	// a silent relay would hold this dial past its timeout.
+	setReadDeadline(stream, time.Now().Add(dialTimeout))
+	_, err = ReadStatusFrame(stream)
+	clearReadDeadline(stream)
+	if err != nil {
 		conn.Close()
 		stream.Close()
 		return nil, fmt.Errorf("relay: relay %x refused target %x: %w", relayID, target, err)
@@ -250,17 +290,15 @@ func newFrameStream(s Stream, target core.PeerID) *frameStream {
 }
 
 func (f *frameStream) Read(p []byte) (int, error) {
-	if len(f.leftover) == 0 {
+	// Skip empty-payload frames: they carry no bytes, and returning
+	// (0, nil) for one would make the caller spin on empty reads.
+	// Loop until a non-empty payload is buffered or the stream errors.
+	for len(f.leftover) == 0 {
 		var fr nexusv1.RelayFrame
 		if err := ReadFrame(f.s, &fr); err != nil {
 			return 0, err
 		}
 		f.leftover = fr.GetPayload()
-		if len(f.leftover) == 0 {
-			// An empty payload frame carries no bytes; report it as a
-			// zero-byte read rather than EOF so the caller retries.
-			return 0, nil
-		}
 	}
 	n := copy(p, f.leftover)
 	f.leftover = f.leftover[n:]
@@ -283,6 +321,17 @@ func (f *frameStream) Write(p []byte) (int, error) {
 }
 
 func (f *frameStream) Close() error { return f.s.Close() }
+
+// SetReadDeadline forwards a read deadline to the underlying stream when
+// it supports one (real QUIC streams do; a frameStream over a bare
+// io.ReadWriteCloser does not). It lets callers bound reads on a relayed
+// connection exactly as on a direct one; without support it is a no-op.
+func (f *frameStream) SetReadDeadline(t time.Time) error {
+	if ds, ok := f.s.(readDeadliner); ok {
+		return ds.SetReadDeadline(t)
+	}
+	return nil
+}
 
 // Ensure PoolImpl satisfies Pool.
 var _ Pool = (*PoolImpl)(nil)

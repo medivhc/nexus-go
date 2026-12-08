@@ -270,8 +270,12 @@ func (s *FileStore) AddDevice(d core.Device, sig []byte) error {
 // Revoke removes the peer from the roster (if present) and records the
 // PeerID in the revocation list. Revoking an unknown peer still records
 // it, so a later signed entry for that peer is refused. After this call
-// IsRevoked reports true and the peer's certificate is no longer trusted
-// (M1 checks IsRevoked via the store).
+// IsRevoked reports true. What takes effect immediately: roster removal,
+// relay refusal, and refusal to re-add the peer. What does NOT yet take
+// effect: the connection layer (QUIC handshake) does not check
+// revocation, so a revoked device's existing certificate is still
+// accepted at dial time — that check is an I4 follow-up item, not part
+// of this call.
 func (s *FileStore) Revoke(peer core.PeerID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

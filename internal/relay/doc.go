@@ -35,8 +35,11 @@
 //   - identity.Store now exposes RosterVersion() and ApplyJoinResult, and
 //     FileStore.IssueJoinCode/VerifyJoinCode implement the root-bound code
 //     registry the join handler needs. The JoinCodeVerifier interface
-//     (join.go) is satisfied by a 3-line adapter in cmd/nexus, not by the
-//     store itself (method name differs: VerifyJoinCode).
+//     (join.go) is CheckCode/ConsumeCode — check first, consume only after
+//     the response is sent, so a lost response does not burn the code —
+//     satisfied by a small adapter in cmd/nexus, not by the store itself
+//     (method names differ: Check/ConsumeJoinCode). RosterVersioner
+//     matches FileStore.RosterVersion's (uint64, error) signature.
 //   - Join dials with a zero PeerID: the joiner does not know the
 //     manager's PeerID yet. A zero PeerID means "accept any ed25519
 //     certificate and learn the peer from it" (M1 supports it;
@@ -54,8 +57,15 @@
 //     datagrams over relay are post-I1.
 //   - Peer Transit (R132) beyond one hop is structurally the same forward
 //     path but untested in I1; local delivery on the target (target == self)
-//     goes to an Endpoint hook, which the I1 daemon leaves unset (M4/M5
-//     plug it in later).
+//     goes to an Endpoint hook. The Server installs a built-in join
+//     endpoint by default (relayed 0x01 streams terminate at JoinHandler,
+//     which is what makes joining via a relay possible); an explicit
+//     Endpoint still wins, and M4/M5 plug theirs in later.
+//   - Joining via a relay (JoinWithOptions): direct first, then
+//     Pool.DialViaAny over the local roster's relay candidates, or forced
+//     via --via-relay (dial the relay by address, identity from its
+//     certificate). Both need the manager's PeerID from the local roster;
+//     a first-time joiner with no roster dials direct only.
 //   - SPK-1: quic-go v0.54.0 has no native multipath; relay paths are
 //     Path.Via=relay over application-level aggregation (DESIGN D1).
 package relay

@@ -174,6 +174,149 @@ func (c *memPacketConn) setReadDeadline(t time.Time) {
 }
 func (c *memPacketConn) SetWriteDeadline(_ time.Time) error { return nil }
 
+// --- routed in-memory network (per-address delivery) ---
+//
+// memPacketConn delivers to a fixed peer regardless of the destination
+// address, so it cannot model a blackhole address: packets to ANY
+// address reach the peer. routedMemConn delivers by destination address
+// through a shared network; an unregistered address silently drops
+// packets, like a blackhole / unreachable host (UDP send still reports
+// success — there is no reply to wait for).
+
+type memNetwork struct {
+	mu    sync.Mutex
+	conns map[string]*routedMemConn
+}
+
+func newMemNetwork() *memNetwork {
+	return &memNetwork{conns: map[string]*routedMemConn{}}
+}
+
+type routedMemConn struct {
+	mu           sync.Mutex
+	local        memAddr
+	net          *memNetwork
+	inbound      chan memPacket
+	closed       chan struct{}
+	closedFlag   bool
+	readDeadline time.Time
+	deadlineCh   chan struct{}
+}
+
+func (n *memNetwork) newConn(addr string) *routedMemConn {
+	c := &routedMemConn{
+		local:      memAddr{addr},
+		net:        n,
+		inbound:    make(chan memPacket, 1024),
+		closed:     make(chan struct{}),
+		deadlineCh: make(chan struct{}),
+	}
+	n.mu.Lock()
+	n.conns[addr] = c
+	n.mu.Unlock()
+	return c
+}
+
+func (c *routedMemConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		c.mu.Lock()
+		dl := c.readDeadline
+		dch := c.deadlineCh
+		c.mu.Unlock()
+		var timer *time.Timer
+		var tch <-chan time.Time
+		if !dl.IsZero() {
+			d := time.Until(dl)
+			if d <= 0 {
+				return 0, nil, &net.OpError{Op: "read", Net: "udp", Err: memTimeoutError{}}
+			}
+			timer = time.NewTimer(d)
+			tch = timer.C
+		}
+		select {
+		case pkt := <-c.inbound:
+			if timer != nil {
+				timer.Stop()
+			}
+			n := copy(p, pkt.data)
+			return n, pkt.src, nil
+		case <-c.closed:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, nil, net.ErrClosed
+		case <-tch:
+			return 0, nil, &net.OpError{Op: "read", Net: "udp", Err: memTimeoutError{}}
+		case <-dch:
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+	}
+}
+
+func (c *routedMemConn) WriteTo(p []byte, dst net.Addr) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+	}
+	c.net.mu.Lock()
+	peer, ok := c.net.conns[dst.String()]
+	c.net.mu.Unlock()
+	if !ok {
+		// Blackhole: no socket at this address. UDP send still
+		// succeeds; the packets are simply never answered.
+		return len(p), nil
+	}
+	select {
+	case <-peer.closed:
+		return 0, &net.OpError{Op: "write", Net: "udp", Err: net.ErrClosed}
+	default:
+	}
+	cp := make([]byte, len(p))
+	copy(cp, p)
+	select {
+	case peer.inbound <- memPacket{data: cp, src: c.local}:
+		return len(p), nil
+	default:
+		// UDP semantics: drop when the buffer is full.
+		return len(p), nil
+	}
+}
+
+func (c *routedMemConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closedFlag {
+		c.closedFlag = true
+		close(c.closed)
+	}
+	return nil
+}
+
+func (c *routedMemConn) LocalAddr() net.Addr { return c.local }
+func (c *routedMemConn) SetDeadline(t time.Time) error {
+	c.setReadDeadline(t)
+	return nil
+}
+
+func (c *routedMemConn) SetReadDeadline(t time.Time) error {
+	c.setReadDeadline(t)
+	return nil
+}
+
+func (c *routedMemConn) setReadDeadline(t time.Time) {
+	c.mu.Lock()
+	c.readDeadline = t
+	old := c.deadlineCh
+	c.deadlineCh = make(chan struct{})
+	c.mu.Unlock()
+	close(old)
+}
+
+func (c *routedMemConn) SetWriteDeadline(_ time.Time) error { return nil }
+
 // --- test credentials (ed25519 identity + self-signed cert) ---
 
 // testCredentials implements identity.Credentials for tests. The SAN
@@ -934,23 +1077,193 @@ func mustCert(t *testing.T, c *testCredentials) tls.Certificate {
 	return cert
 }
 
-func TestAttemptTimeoutFor(t *testing.T) {
-	// Regression (live test 2026-12-09): the dial budget must be split
-	// across candidate addresses; one unreachable address must not be
-	// able to consume the whole budget and starve the reachable one.
-	cases := []struct {
-		remaining time.Duration
-		left      int
-		want      time.Duration
-	}{
-		{3 * time.Second, 8, 375 * time.Millisecond},
-		{3 * time.Second, 1, 3 * time.Second},
-		{30 * time.Second, 8, 3750 * time.Millisecond},
-		{1 * time.Second, 3, 333333333 * time.Nanosecond},
+func TestDialParallelSkipsBlackhole(t *testing.T) {
+	// Regression (review m2 + acceptance m2): sequential dial with a
+	// fair-share budget gave the first of 8 addresses 375ms of a 3s
+	// budget — less than one QUIC+app handshake over a relay path —
+	// and xc→NU burned 764ms on two unreachable addresses before the
+	// mesh path (~13ms) was tried. Parallel dial must answer in one
+	// handshake time no matter how many blackholes precede the
+	// reachable address.
+	//
+	// The blackhole needs the routed network: a plain mem pair delivers
+	// packets to its peer whatever the destination address, so a
+	// "blackhole" address would still reach the server.
+	network := newMemNetwork()
+	srvPC := network.newConn("10.0.0.1:4242")
+	cliPC := network.newConn("10.0.0.2:5000")
+	srvCreds := newTestCredentials(t)
+	cliCreds := newTestCredentials(t)
+	server, err := New(Options{Credentials: srvCreds, PacketConn: srvPC})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		if got := attemptTimeoutFor(tc.remaining, tc.left); got != tc.want {
-			t.Errorf("attemptTimeoutFor(%v, %d) = %v, want %v", tc.remaining, tc.left, got, tc.want)
+	defer server.Close()
+	client, err := New(Options{Credentials: cliCreds, PacketConn: cliPC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	serverAddr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242)
+	if err := server.Listen(serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan Conn, 1)
+	go func() {
+		ctx, cancel := testCtx(t, 10*time.Second)
+		defer cancel()
+		c, err := server.Accept(ctx)
+		if err == nil {
+			accepted <- c
 		}
+	}()
+	blackhole := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 9}), 9999)
+	ctx, cancel := testCtx(t, 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	conn, err := client.Dial(ctx, srvCreds.peer, []netip.AddrPort{blackhole, serverAddr})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("dial with blackhole first address: %v", err)
+	}
+	defer conn.Close()
+	if conn.(*quicConn).RemotePeerID() != srvCreds.peer {
+		t.Fatalf("dialed peer %x, want server %x", conn.(*quicConn).RemotePeerID(), srvCreds.peer)
+	}
+	// Sequential dial would burn the whole 10s context (or 5s
+	// fair-share slice) on the blackhole before trying the server;
+	// parallel dial answers in one handshake time. 3s leaves ample
+	// headroom for -race / loaded CI.
+	if elapsed > 3*time.Second {
+		t.Fatalf("parallel dial took %v, want < 3s (blackhole must not serialize the dial)", elapsed)
+	}
+	select {
+	case c := <-accepted:
+		defer c.Close()
+		if c.(*quicConn).RemotePeerID() != cliCreds.peer {
+			t.Fatalf("server accepted wrong peer %x", c.(*quicConn).RemotePeerID())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never accepted the connection")
+	}
+	// No second connection arrives from the blackhole attempt: its
+	// packets were dropped, never answered.
+	ctx2, cancel2 := testCtx(t, 500*time.Millisecond)
+	defer cancel2()
+	if _, err := server.Accept(ctx2); err == nil {
+		t.Fatal("server accepted a second connection; the blackhole attempt leaked one")
+	}
+}
+
+type acceptOutcome struct {
+	conn Conn
+	err  error
+}
+
+func TestDialParallelLoserConnClosed(t *testing.T) {
+	// Two reachable servers, one dial: the first fully-established
+	// connection wins and the loser — which also completed its QUIC
+	// + app handshake — must be closed, never leaked.
+	//
+	// Zero-PeerID (join) dial: both servers carry different PeerIDs,
+	// so a dial expecting one of them would fail the other on the
+	// TLS binding before any connection could be established.
+	network := newMemNetwork()
+	aPC := network.newConn("10.0.0.1:4242")
+	bPC := network.newConn("10.0.0.3:4243")
+	cliPC := network.newConn("10.0.0.2:5000")
+	aCreds, bCreds, cliCreds := newTestCredentials(t), newTestCredentials(t), newTestCredentials(t)
+	newServer := func(creds *testCredentials, pc *routedMemConn, addr netip.AddrPort) *quicTransport {
+		t.Helper()
+		srv, err := New(Options{Credentials: creds, PacketConn: pc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Listen(addr); err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	addrA := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242)
+	addrB := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 3}), 4243)
+	serverA := newServer(aCreds, aPC, addrA)
+	defer serverA.Close()
+	serverB := newServer(bCreds, bPC, addrB)
+	defer serverB.Close()
+	acceptA := make(chan acceptOutcome, 1)
+	acceptB := make(chan acceptOutcome, 1)
+	for _, srv := range []struct {
+		tr *quicTransport
+		ch chan acceptOutcome
+	}{{serverA, acceptA}, {serverB, acceptB}} {
+		go func(tr *quicTransport, ch chan acceptOutcome) {
+			// Short Accept budget on purpose: a loser the client closes
+			// before this server even accepts it never yields a
+			// connection, so the outcome only arrives when this ctx
+			// expires — and it must expire inside the 5s collection
+			// wait below, or the test flakes. The winner's handshake
+			// completes in milliseconds on the memory network, so 3s
+			// is ample.
+			ctx, cancel := testCtx(t, 3*time.Second)
+			defer cancel()
+			c, err := tr.Accept(ctx)
+			ch <- acceptOutcome{conn: c, err: err}
+		}(srv.tr, srv.ch)
+	}
+	client, err := New(Options{Credentials: cliCreds, PacketConn: cliPC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := testCtx(t, 10*time.Second)
+	defer cancel()
+	conn, err := client.Dial(ctx, core.PeerID{}, []netip.AddrPort{addrA, addrB})
+	if err != nil {
+		t.Fatalf("parallel dial to two servers: %v", err)
+	}
+	defer conn.Close()
+	winner := conn.(*quicConn).RemotePeerID()
+	if winner != aCreds.peer && winner != bCreds.peer {
+		t.Fatalf("dialed peer %x, want one of the two servers", winner)
+	}
+	// Both servers saw an attempt (each yields a conn, or an Accept
+	// error if the client closed the loser before its app handshake
+	// finished). Collect both outcomes.
+	outcomes := make([]acceptOutcome, 0, 2)
+	for _, ch := range []chan acceptOutcome{acceptA, acceptB} {
+		select {
+		case o := <-ch:
+			outcomes = append(outcomes, o)
+		case <-time.After(5 * time.Second):
+			t.Fatal("a server never reported its accept outcome")
+		}
+	}
+	// Give the loser a moment to be closed, then exactly one
+	// server-side connection may still be open — and it must be the
+	// winner's side (its local peer is the peer the client dialed).
+	time.Sleep(time.Second)
+	open := 0
+	for _, o := range outcomes {
+		if o.conn == nil {
+			continue
+		}
+		defer o.conn.Close()
+		select {
+		case <-o.conn.(*quicConn).qc.Context().Done():
+			// closed: the losing side, as required
+		default:
+			open++
+			if o.conn.(*quicConn).LocalPeerID() != winner {
+				t.Fatalf("open server-side conn belongs to %x, want winner %x", o.conn.(*quicConn).LocalPeerID(), winner)
+			}
+		}
+	}
+	if open != 1 {
+		t.Fatalf("%d server-side connections still open, want exactly 1 (the winner); the loser leaked", open)
+	}
+	select {
+	case <-conn.(*quicConn).qc.Context().Done():
+		t.Fatal("winner connection closed")
+	default:
 	}
 }

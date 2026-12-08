@@ -109,6 +109,11 @@ func cmdInit(args []string) error {
 	fmt.Printf("  device:    %s (%s)\n", name, shortHex(self))
 	fmt.Printf("  join code: %s  (valid for 10 minutes)\n", code)
 	fmt.Printf("  manager:   %s\n", manager)
+	// Full root public key fingerprint (hex) — the same value a joining
+	// device prints after `nexus join`; compare the two before trusting
+	// the new device's membership (I1 fingerprint check; the
+	// cryptographic fix is an I4 item).
+	fmt.Printf("  root fingerprint (root public key): %s\n", hex.EncodeToString(root.Public))
 	fmt.Println("  next: run `nexus daemon` on this machine, then on the new device:")
 	fmt.Printf("        nexus join %s --via %s\n", code, manager)
 	return nil

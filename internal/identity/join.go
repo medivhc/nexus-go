@@ -12,6 +12,11 @@
 //     expiry, and that the code has not been used or revoked, then marks
 //     it used. A code is single-use: once verified, it can never admit a
 //     second device.
+//   - CheckJoinCode / ConsumeJoinCode split that step in two for callers
+//     that must not burn the code on a later failure (relay.JoinHandler:
+//     check first, sign and send the response, consume only after the
+//     response is on the wire). VerifyJoinCode is Check followed by
+//     Consume, kept for the local join path.
 //   - The joiner then receives the roster (RosterEntry) over the
 //     rendezvous and persists it with ApplyJoinResult.
 //
@@ -130,23 +135,10 @@ func (s *FileStore) IssueJoinCode(ttl time.Duration) (string, error) {
 	return code, nil
 }
 
-// VerifyJoinCode checks a presented code against the manager's issuance
-// records and, on success, marks it used so it can never admit a second
-// device. This runs on the managing device, called by the M6 rendezvous
-// when a joiner presents its code.
-func (s *FileStore) VerifyJoinCode(code string) error {
-	if err := ValidateJoinCodeFormat(code); err != nil {
-		return err
-	}
-	if _, err := s.Root(); err != nil {
-		return err // only the manager can verify: it holds the records
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, err := s.loadJoinCodesLocked()
-	if err != nil {
-		return err
-	}
+// checkJoinCodeRecord finds the stored record for code's hash and
+// validates it (revoked / already used / expired) without mutating it.
+// It is the shared check behind CheckJoinCode and ConsumeJoinCode.
+func checkJoinCodeRecord(f *joinCodeFile, code string) (*joinCodeRecord, error) {
 	h := joinCodeHash(code)
 	for i := range f.Codes {
 		if f.Codes[i].Hash != h {
@@ -155,16 +147,77 @@ func (s *FileStore) VerifyJoinCode(code string) error {
 		r := &f.Codes[i]
 		switch {
 		case r.Revoked:
-			return ErrJoinCodeRevoked
+			return nil, ErrJoinCodeRevoked
 		case r.Used:
-			return ErrJoinCodeUsed
+			return nil, ErrJoinCodeUsed
 		case time.Now().UnixMilli() > r.ExpiresUnixMs:
-			return ErrJoinCodeExpired
+			return nil, ErrJoinCodeExpired
 		}
-		r.Used = true
-		return s.saveJoinCodesLocked(f)
+		return r, nil
 	}
-	return ErrJoinCodeNotFound
+	return nil, ErrJoinCodeNotFound
+}
+
+// CheckJoinCode checks a presented code against the manager's issuance
+// records without consuming it: hash, expiry, unused, unrevoked. A code
+// that passes here is still usable; call ConsumeJoinCode once the join
+// it admitted has succeeded.
+func (s *FileStore) CheckJoinCode(code string) error {
+	if err := ValidateJoinCodeFormat(code); err != nil {
+		return err
+	}
+	if _, err := s.Root(); err != nil {
+		return err // only the manager can check: it holds the records
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.loadJoinCodesLocked()
+	if err != nil {
+		return err
+	}
+	_, err = checkJoinCodeRecord(f, code)
+	return err
+}
+
+// ConsumeJoinCode marks a presented code used so it can never admit a
+// second device. It re-validates the code first (revoked / already used /
+// expired / unknown all fail without mutating anything), so a concurrent
+// spend of the same code loses here instead of admitting twice.
+func (s *FileStore) ConsumeJoinCode(code string) error {
+	if err := ValidateJoinCodeFormat(code); err != nil {
+		return err
+	}
+	if _, err := s.Root(); err != nil {
+		return err // only the manager can consume: it holds the records
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := s.loadJoinCodesLocked()
+	if err != nil {
+		return err
+	}
+	r, err := checkJoinCodeRecord(f, code)
+	if err != nil {
+		return err
+	}
+	r.Used = true
+	return s.saveJoinCodesLocked(f)
+}
+
+// VerifyJoinCode checks a presented code against the manager's issuance
+// records and, on success, marks it used so it can never admit a second
+// device. This runs on the managing device, called by the M6 rendezvous
+// when a joiner presents its code.
+//
+// It is CheckJoinCode followed by ConsumeJoinCode: atomic enough for the
+// local join path (no network write in between). The network join handler
+// must not use it — a failed response write after VerifyJoinCode would
+// burn the code — and calls Check/Consume around the response instead.
+func (s *FileStore) VerifyJoinCode(code string) error {
+	if err := s.CheckJoinCode(code); err != nil {
+		return err
+	}
+	return s.ConsumeJoinCode(code)
 }
 
 // RevokeJoinCode invalidates an issued code before it is used.
@@ -194,8 +247,9 @@ func (s *FileStore) RevokeJoinCode(code string) error {
 // root public key, the roster, and the roster version).
 //
 // This is the manager-side / self-join path. A remote joiner talks to
-// the manager over the M6 rendezvous instead: the manager calls
-// VerifyJoinCode there, ships the RosterEntry, and the joiner persists it
+// the manager over the M6 rendezvous instead: the manager checks the
+// code, ships the RosterEntry, and consumes the code only after the
+// response is sent (see relay.JoinHandler), and the joiner persists it
 // with ApplyJoinCodeResult (see ApplyJoinResult). No network code lives in
 // this package.
 func (s *FileStore) Join(code string) (RosterEntry, error) {
