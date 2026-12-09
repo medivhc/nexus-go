@@ -446,7 +446,7 @@ func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPor
 		// first-time joiner that is not (yet) a roster member; for a
 		// re-join it is redundant (the member check passes anyway).
 		// Admission is still decided by the manager on the code.
-		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer, true)
+		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer, true, nil)
 		if err != nil {
 			return nil, false, fmt.Errorf("join: dial manager via relay %s: %w", opts.ViaRelay, err)
 		}
