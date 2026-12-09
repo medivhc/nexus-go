@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
@@ -12,7 +13,7 @@ import (
 // ServeStream is the server side of a 0x02 terminal stream: the kind
 // byte has already been read by the dispatcher (relay.Server or the
 // relay endpoint). It serves exactly one exchange — open, attach,
-// exec, or resize — and then returns, closing the stream.
+// exec, resize, or close — and then returns, closing the stream.
 //
 // Admission runs before any frame is read: the peer must be in the
 // local roster and not revoked. A refused peer gets an err frame with
@@ -52,6 +53,8 @@ func (m *Manager) ServeStream(ctx context.Context, peer core.PeerID, stream Stre
 		m.serveExec(ctx, peer, stream, f)
 	case "resize":
 		m.serveResize(ctx, peer, stream, f)
+	case "close":
+		m.serveClose(ctx, peer, stream, f)
 	default:
 		writeErrFrame(stream, fmt.Sprintf("unknown terminal frame type %q", f.Type))
 	}
@@ -89,6 +92,9 @@ func (m *Manager) openLocalFor(owner core.PeerID, command string, cols, rows int
 			if s.isDead() {
 				delete(m.sessions, id)
 				evicted = true
+				if err := removeJournal(journalPath(m.Dir, id)); err != nil {
+					m.logf("terminal: remove journal for evicted session %s: %v", id, err)
+				}
 				break
 			}
 		}
@@ -115,12 +121,15 @@ func (m *Manager) openLocalFor(owner core.PeerID, command string, cols, rows int
 		subs:     map[*subscriber]struct{}{},
 		handle:   handle,
 		ownerHex: ownerHex,
+		journal:  journalPath(m.Dir, id),
+		logf:     m.logf,
 	}
 	m.mu.Lock()
 	m.sessions[id] = s
 	m.mu.Unlock()
 	m.logf("terminal: opened session %s for peer %x (%q)", id, owner, command)
 	m.saveSoon()
+	m.pumpAdd()
 	go m.pumpSession(s, handle)
 	return id, nil
 }
@@ -244,35 +253,102 @@ func (m *Manager) serveExec(ctx context.Context, peer core.PeerID, stream Stream
 		return
 	}
 	timeout := ClampExecTimeout(time.Duration(f.TimeoutMs) * time.Millisecond)
-	res, err := m.Executor.RunExec(ctx, f.Argv, f.Env, timeout)
-	if err != nil {
-		writeErrFrame(stream, err.Error())
-		return
-	}
 	setFrameDeadline(stream, FrameTimeout)
 	defer clearFrameDeadline(stream)
-	for _, part := range []struct {
-		name string
-		data []byte
-	}{
-		{"stdout", res.Stdout},
-		{"stderr", res.Stderr},
-	} {
-		for off := 0; off < len(part.data); off += OutputChunkBytes {
-			end := off + OutputChunkBytes
-			if end > len(part.data) {
-				end = len(part.data)
-			}
-			if err := writeFrame(stream, &wireFrame{Type: "out", Stream: part.name, Seq: int64(off), Data: part.data[off:end]}); err != nil {
+	// Live output (I4 M4 polish): the executor streams chunks as they
+	// arrive and each becomes an "out" frame at once, instead of the
+	// old run-to-completion-then-send-all shape. The frame types and
+	// order are unchanged ("out"* then "res"), so an old client that
+	// collects "out" frames until "res" sees the same exchange, just
+	// earlier. A write error means the caller went away: stop the
+	// command by cancelling its context.
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	// Watch for the caller going away (I4 M9, remote-cancel fix):
+	// a silent command produces no writes, so a write error alone
+	// cannot notice the departure — the command would run to its
+	// timeout on this daemon after the caller gave up on it. The
+	// watcher reads the stream the client never writes to again
+	// and cancels the exec when the stream ends.
+	go m.watchExecClient(stream, cancelExec)
+	// RunExecStream runs in a goroutine: the frame writes happen on
+	// the caller's goroutine via the callback, and a write failure
+	// must stop the command — the callback cancels execCtx, which
+	// kills the process group through the executor's watchdog.
+	var writeErr error
+	var writeMu sync.Mutex
+	seq := map[string]int64{"stdout": 0, "stderr": 0}
+	resCh := make(chan execResultOrErr, 1)
+	go func() {
+		res, err := m.Executor.RunExecStream(execCtx, f.Argv, f.Env, timeout, func(streamName string, data []byte) {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			if writeErr != nil {
 				return
 			}
-		}
+			// Chunk at the wire size: a callback chunk is at most
+			// OutputChunkBytes already, but clamp anyway so no
+			// frame can exceed MaxFrameBytes.
+			for off := 0; off < len(data); off += OutputChunkBytes {
+				end := off + OutputChunkBytes
+				if end > len(data) {
+					end = len(data)
+				}
+				part := data[off:end]
+				if err := writeFrame(stream, &wireFrame{Type: "out", Stream: streamName, Seq: seq[streamName], Data: part}); err != nil {
+					writeErr = err
+					cancelExec()
+					return
+				}
+				seq[streamName] += int64(len(part))
+			}
+		})
+		resCh <- execResultOrErr{res, err}
+	}()
+	r := <-resCh
+	if r.err != nil {
+		writeErrFrame(stream, r.err.Error())
+		return
 	}
-	// Exec output is delivered after the command completes (chunked
-	// into 32 KiB frames), then the result frame. A long exec with no
-	// output sends nothing until it finishes — the caller's deadline
-	// is the exec timeout plus the exchange margin.
+	res := r.res
+	// A write failure mid-stream already cancelled the command; the
+	// result is moot and the stream is dead — do not try to send
+	// "res" on it.
+	writeMu.Lock()
+	failed := writeErr
+	writeMu.Unlock()
+	if failed != nil {
+		return
+	}
 	_ = writeFrame(stream, &wireFrame{Type: "res", Code: res.ExitCode, Timeout: res.Timeout, Truncated: res.Truncated})
+}
+
+type execResultOrErr struct {
+	res ExecResult
+	err error
+}
+
+// watchExecClient blocks reading the exec stream until the caller
+// goes away, then cancels the exec's context (which kills the
+// command's process group through the executor's watchdog). The
+// client sends nothing after the "exec" frame, so the first read
+// result — EOF or any error — means the caller is gone. The read has
+// no deadline: the entry set one (FrameTimeout) for the frame
+// exchange, and a firing read deadline would be misread as the caller
+// leaving and kill a healthy long exec; the exec's own timeout is
+// the bound. The watcher ends when the stream closes — ServeStream
+// closes it when serveExec returns — so it never outlives the
+// exchange.
+func (m *Manager) watchExecClient(stream Stream, cancel context.CancelFunc) {
+	_ = stream.SetReadDeadline(time.Time{})
+	for {
+		if _, err := readFrame(stream); err != nil {
+			cancel()
+			return
+		}
+		// The client never sends a frame after "exec"; ignore any
+		// stray frame and keep watching.
+	}
 }
 
 func (m *Manager) serveResize(ctx context.Context, peer core.PeerID, stream Stream, f *wireFrame) {
@@ -281,6 +357,30 @@ func (m *Manager) serveResize(ctx context.Context, peer core.PeerID, stream Stre
 		return
 	}
 	if err := m.Resize(ctx, f.ID, f.Cols, f.Rows); err != nil {
+		writeErrFrame(stream, err.Error())
+		return
+	}
+	setFrameDeadline(stream, FrameTimeout)
+	_ = writeFrame(stream, &wireFrame{Type: "ok"})
+	clearFrameDeadline(stream)
+}
+
+// serveClose is the server side of the 0x02 close frame (I4 M4
+// polish, proposal §4): close a session on this daemon. The session
+// must be local — a remote ref has no process here, and the caller
+// should close it on its owner instead. The kill flag is honoured
+// exactly like the local close: kill=true kills the process group
+// and marks dead at once, kill=false hangs up gracefully. A dead
+// session is a no-op that still replies "ok".
+func (m *Manager) serveClose(ctx context.Context, peer core.PeerID, stream Stream, f *wireFrame) {
+	m.mu.Lock()
+	s, ok := m.sessions[f.ID]
+	m.mu.Unlock()
+	if !ok || s.rec.Remote {
+		writeErrFrame(stream, "unknown session")
+		return
+	}
+	if err := m.closeLocal(s, f.Kill); err != nil {
 		writeErrFrame(stream, err.Error())
 		return
 	}

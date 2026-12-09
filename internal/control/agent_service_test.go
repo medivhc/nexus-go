@@ -1,0 +1,247 @@
+package control
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
+	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
+	"github.com/medivhc/nexus-go/internal/agent"
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/terminal"
+)
+
+// fakeAgentExec is the ExecRunner the AgentService tests drive: echo
+// steps return their text, sleep steps block on ctx (for the cancel
+// test), everything else returns a canned result.
+type fakeAgentExec struct {
+	sleepStarted chan struct{}
+}
+
+func (f *fakeAgentExec) ExecStream(ctx context.Context, req terminal.ExecRequest, onChunk func(stream string, data []byte)) (terminal.ExecResult, error) {
+	argv := req.Argv
+	if len(argv) >= 3 && argv[0] == "sh" && argv[1] == "-c" {
+		cmd := argv[2]
+		if strings.HasPrefix(cmd, "sleep ") {
+			if f.sleepStarted != nil {
+				select {
+				case f.sleepStarted <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-time.After(5 * time.Minute):
+				return terminal.ExecResult{Stdout: []byte("slept\n"), ExitCode: 0}, nil
+			case <-ctx.Done():
+				return terminal.ExecResult{ExitCode: -1}, ctx.Err()
+			}
+		}
+		if strings.HasPrefix(cmd, "echo ") {
+			out := strings.TrimPrefix(cmd, "echo ") + "\n"
+			if onChunk != nil {
+				onChunk("stdout", []byte(out))
+			}
+			return terminal.ExecResult{Stdout: []byte(out), ExitCode: 0}, nil
+		}
+	}
+	return terminal.ExecResult{Stdout: []byte("fake-exec\n"), ExitCode: 0}, nil
+}
+
+// testAgentServer mounts only the AgentService on an httptest server
+// (via the control Server's h2c handler) and returns a client for it.
+func testAgentServer(t *testing.T) (nexusv1connect.AgentServiceClient, *agent.Runner, *agent.QuestionStore) {
+	t.Helper()
+	dir := t.TempDir()
+	qs := agent.NewQuestionStore(dir + "/questions")
+	exec := &fakeAgentExec{sleepStarted: make(chan struct{}, 1)}
+	runner, err := agent.NewRunner(dir, exec, nil, qs)
+	if err != nil {
+		t.Fatalf("agent.NewRunner: %v", err)
+	}
+	srv := New()
+	srv.RegisterAgent(NewAgentService(runner, qs))
+	httpSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpSrv.Close)
+	return nexusv1connect.NewAgentServiceClient(httpSrv.Client(), httpSrv.URL), runner, qs
+}
+
+// TestAgentServiceSubmitAndEvents: a task submitted over Connect runs
+// and its events stream to done, with the live output in the
+// progress events.
+func TestAgentServiceSubmitAndEvents(t *testing.T) {
+	client, _, _ := testAgentServer(t)
+	ctx := context.Background()
+	resp, err := client.SubmitTask(ctx, connect.NewRequest(&nexusv1.SubmitTaskRequest{
+		Task: &nexusv1.Task{Goal: "echo service-hello", Tools: []string{"terminal_exec"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg.TaskId == "" {
+		t.Fatal("empty task id")
+	}
+	stream, err := client.TaskEvents(ctx, connect.NewRequest(&nexusv1.TaskEventsRequest{TaskId: resp.Msg.TaskId}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var types []string
+	var sawOutput bool
+	for stream.Receive() {
+		e := stream.Msg().Event
+		types = append(types, e.Type)
+		if strings.Contains(e.Detail, "service-hello") {
+			sawOutput = true
+		}
+		if e.Type == "done" {
+			break
+		}
+	}
+	if err := stream.Err(); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	joined := strings.Join(types, ",")
+	for _, want := range []string{"started", "progress", "done"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("event types %q miss %s", joined, want)
+		}
+	}
+	if !sawOutput {
+		t.Fatalf("event stream never carried the command output (types %q)", joined)
+	}
+}
+
+// TestAgentServiceCancel: a long task cancelled over Connect ends
+// cancelled, promptly.
+func TestAgentServiceCancel(t *testing.T) {
+	client, runner, _ := testAgentServer(t)
+	ctx := context.Background()
+	resp, err := client.SubmitTask(ctx, connect.NewRequest(&nexusv1.SubmitTaskRequest{
+		Task: &nexusv1.Task{Goal: "sleep 300", Tools: []string{"terminal_exec"}, TimeoutMs: 600000},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait until the sleep step is really running (the fake signals
+	// it), then cancel over the RPC.
+	_ = runner // the fake's signal is the proof; poll the task dir instead
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		sum, err := agent.LoadTask(runner.Dir, agent.TaskID(resp.Msg.TaskId))
+		if err == nil && len(sum.Events) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("task never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	start := time.Now()
+	if _, err := client.CancelTask(ctx, connect.NewRequest(&nexusv1.CancelTaskRequest{TaskId: resp.Msg.TaskId})); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("cancel took %v", time.Since(start))
+	}
+	sum, err := agent.LoadTask(runner.Dir, agent.TaskID(resp.Msg.TaskId))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Record.Status != "cancelled" {
+		t.Fatalf("status = %s, want cancelled", sum.Record.Status)
+	}
+}
+
+// TestAgentServiceSubmitRejectsUndeclaredTool: the sandbox fails
+// fast at the RPC, before any process starts.
+func TestAgentServiceSubmitRejectsUndeclaredTool(t *testing.T) {
+	client, _, _ := testAgentServer(t)
+	_, err := client.SubmitTask(context.Background(), connect.NewRequest(&nexusv1.SubmitTaskRequest{
+		Task: &nexusv1.Task{Goal: "tool:file_read {\"path\": \"/etc/hostname\"}", Tools: []string{"terminal_exec"}},
+	}))
+	if err == nil {
+		t.Fatal("expected an InvalidArgument rejection")
+	}
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument", connect.CodeOf(err))
+	}
+}
+
+// TestAgentServiceEventsUnknownTask: events for an unknown task are
+// NotFound, not an empty stream.
+func TestAgentServiceEventsUnknownTask(t *testing.T) {
+	client, _, _ := testAgentServer(t)
+	stream, err := client.TaskEvents(context.Background(), connect.NewRequest(&nexusv1.TaskEventsRequest{TaskId: "task-nope"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The error surfaces on Receive for a streaming call.
+	if stream.Receive() {
+		t.Fatal("expected no events for an unknown task")
+	}
+	if err := stream.Err(); err == nil {
+		t.Fatal("expected an error for an unknown task")
+	} else if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound", connect.CodeOf(err))
+	}
+}
+
+// TestAgentServiceAskHuman: a question asked over the RPC is
+// answered through the question file (the CLI path) and the RPC
+// returns the answer.
+func TestAgentServiceAskHuman(t *testing.T) {
+	client, _, qs := testAgentServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go qs.Watch(ctx)
+	ansCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := client.AskHuman(context.Background(), connect.NewRequest(&nexusv1.AskHumanRequest{
+			Question: "Deploy?",
+			Kind:     "single",
+			Options:  []string{"yes", "no"},
+		}))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		ansCh <- resp.Msg.Answer
+	}()
+	var qid string
+	deadline := time.Now().Add(10 * time.Second)
+	for qid == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("question never appeared")
+		}
+		list, _ := qs.List()
+		for _, q := range list {
+			if q.Status == "pending" {
+				qid = q.ID
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := agent.AnswerFile(qs.Dir, qid, "yes"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ans := <-ansCh:
+		if ans != "yes" {
+			t.Fatalf("answer = %q, want yes", ans)
+		}
+	case err := <-errCh:
+		t.Fatalf("AskHuman: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("AskHuman never returned")
+	}
+}
+
+// Ensure the fake satisfies the agent's ExecRunner.
+var _ agent.ExecRunner = (*fakeAgentExec)(nil)
+var _ = core.Service{}

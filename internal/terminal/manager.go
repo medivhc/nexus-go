@@ -5,6 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +48,29 @@ type Manager struct {
 	dirty    bool
 	lastSave time.Time
 	closed   bool
+	// closing is set by Close before it kills the sessions: a pump
+	// whose process dies during shutdown must NOT mark its session
+	// dead (see pumpSession) — the next Load rebirths it, and a
+	// graceful restart that marked every session dead would silently
+	// end the restart story the help text promises.
+	closing bool
+	// pumps tracks the pumpSession goroutines (one per live local
+	// session). Close waits for them: a pump appends the "[nexus:
+	// session process exited]" marker and saves after its process
+	// dies, and Close must not return (and the daemon must not exit
+	// and the test temp dir must not vanish) while a pump is still
+	// writing. Pumps are bounded: killing the handle closes its
+	// output, so a pump always ends after Close kills the sessions.
+	//
+	// This is a hand-rolled WaitGroup, not sync.WaitGroup: a rebirth
+	// goroutine can register its pump while Close is already
+	// waiting, and sync.WaitGroup forbids Add racing Wait at counter
+	// zero (caught live under -race). pumpCount/pumpsDone are
+	// guarded by m.mu; waitPumps re-reads after every close, so a
+	// pump that registers after the count hit zero is still waited
+	// for.
+	pumpCount int
+	pumpsDone chan struct{}
 	// loadFailed is set when Load cannot read sessions.json (corrupt
 	// file). While it is set, Save refuses to write: persisting the
 	// (empty) in-memory state would overwrite the corrupt file and
@@ -91,6 +117,13 @@ type session struct {
 	// ownerHex is rec.Owner (the peer that opened the session) as a
 	// string, for TerminatePeer without re-parsing.
 	ownerHex string
+	// journal is the scrollback journal path for this session (see
+	// journal.go); "" means journaling is off (tests that build a
+	// session without a Manager). logf reports journal failures;
+	// journalBroken stops retrying after the first failure.
+	journal       string
+	logf          func(format string, args ...any)
+	journalBroken bool
 }
 
 type subscriber struct {
@@ -148,6 +181,10 @@ func (s *session) isDead() bool {
 // first while over the cap) and offers it to every subscriber without
 // blocking (R08: a slow client never stalls the session or the others).
 // The chunk's Seq is stamped here, from the session's absolute offset.
+// The chunk is also written to the scrollback journal (see
+// journal.go), so a daemon crash loses nothing the kernel accepted —
+// a journal failure is logged once and journaling stops for this
+// session, but the session keeps running on the snapshot path.
 func (s *session) append(c chunk) {
 	s.mu.Lock()
 	c.Seq = s.seq
@@ -169,6 +206,23 @@ func (s *session) append(c chunk) {
 	}
 	for sub := range s.subs {
 		sub.send(c)
+	}
+	// The journal write stays under the session lock: it is the only
+	// way concurrent appends cannot journal out of Seq order (replay
+	// trusts file order). One open/write/close per chunk, on a lock
+	// terminal output already serialises through.
+	if s.journal != "" && !s.journalBroken {
+		if err := appendJournal(s.journal, c); err != nil {
+			s.journalBroken = true
+			if s.logf != nil {
+				// Log after unlocking: logf can call back into
+				// the Manager, and the lock order is Manager
+				// then session, never the reverse.
+				defer func() {
+					s.logf("terminal: journal for session %s failed (%v); scrollback now persists on the sessions.json snapshot path only", s.rec.ID, err)
+				}()
+			}
+		}
 	}
 	s.mu.Unlock()
 }
@@ -258,7 +312,7 @@ func (m *Manager) Load() error {
 		// an attach to it would hang forever after its scrollback
 		// (A2: the subscriber channel is only ever closed by the
 		// pump that no longer exists).
-		s := &session{rec: rec, subs: map[*subscriber]struct{}{}, ownerHex: rec.Owner, dead: rec.State == core.SessionDead}
+		s := &session{rec: rec, subs: map[*subscriber]struct{}{}, ownerHex: rec.Owner, dead: rec.State == core.SessionDead, journal: journalPath(m.Dir, rec.ID), logf: m.logf}
 		if len(rec.Scrollback) > 0 {
 			seq := int64(0)
 			for _, sc := range rec.Scrollback {
@@ -278,16 +332,97 @@ func (m *Manager) Load() error {
 	// goroutine on saveSoon until Load returns (and on any later
 	// slow step added to Load).
 	var locals []*session
+	var all []*session
 	for _, s := range m.sessions {
+		all = append(all, s)
 		if !s.rec.Remote && s.rec.State != core.SessionDead {
 			locals = append(locals, s)
 		}
 	}
 	m.mu.Unlock()
+	// Replay each session's journal on top of its snapshot: entries
+	// with Seq at or past the snapshot end are chunks the snapshot
+	// never saw (written after the last Save, or since a crash). This
+	// runs before rebirth spawns, so the restart marker lands after
+	// the replayed output in Seq order. A corrupt journal is a Load
+	// error, like a corrupt sessions file: silently dropping
+	// scrollback would hide the loss the journal exists to prevent.
+	// Journals with no session in the snapshot are orphans (their
+	// session was evicted); they are removed.
+	for _, s := range all {
+		if err := s.replayJournal(); err != nil {
+			return err
+		}
+	}
+	if err := m.removeOrphanJournals(); err != nil {
+		m.logf("terminal: remove orphan journals: %v", err)
+	}
 	// (Go vet note: the loop variable is captured per-iteration by
 	// the parameter, not by reference.)
 	for _, s := range locals {
 		go m.rebirth(s)
+	}
+	return nil
+}
+
+// replayJournal appends journal entries at or past the snapshot end
+// to the scrollback, in file order, under the same cap as append —
+// without re-journaling them and without notifying subscribers (none
+// exist yet at Load). Entries below the snapshot end are already in
+// sessions.json and are skipped.
+func (s *session) replayJournal() error {
+	entries, err := readJournal(s.journal)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range entries {
+		if e.Seq < s.seq {
+			continue
+		}
+		c := chunk{Stream: e.Stream, Seq: e.Seq, Data: e.Data}
+		// The entry's Seq is absolute; if it does not continue
+		// exactly from s.seq (a torn tail from a crash mid-write
+		// cannot happen — lines are single writes — but a
+		// hand-edited journal could), re-stamp it at the end so
+		// the scrollback stays contiguous.
+		if c.Seq != s.seq {
+			c.Seq = s.seq
+		}
+		if len(c.Data) > MaxScrollbackBytes {
+			trim := len(c.Data) - MaxScrollbackBytes
+			c.Data = append([]byte(nil), c.Data[trim:]...)
+			c.Seq += int64(trim)
+		}
+		s.scroll = append(s.scroll, c)
+		s.bytes += len(c.Data)
+		s.seq += int64(len(c.Data))
+		for len(s.scroll) > 0 && s.bytes > MaxScrollbackBytes {
+			s.bytes -= len(s.scroll[0].Data)
+			s.scroll = s.scroll[1:]
+		}
+	}
+	return nil
+}
+
+// removeOrphanJournals deletes scroll-*.journal files with no session
+// in the map (their session was evicted while the daemon was down).
+func (m *Manager) removeOrphanJournals() error {
+	matches, err := filepath.Glob(filepath.Join(m.Dir, "scroll-*.journal"))
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, path := range matches {
+		base := filepath.Base(path)
+		id := strings.TrimSuffix(strings.TrimPrefix(base, "scroll-"), ".journal")
+		if _, ok := m.sessions[id]; !ok {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -331,6 +466,7 @@ func (m *Manager) rebirth(s *session) {
 	s.append(chunk{Stream: "stderr", Data: []byte("[nexus: session restarted, process respawned — the original process did not survive the daemon restart]\n")})
 	m.logf("terminal: respawned session %s (%q)", s.rec.ID, s.rec.Command)
 	m.saveSoon()
+	m.pumpAdd()
 	go m.pumpSession(s, handle)
 }
 
@@ -340,19 +476,29 @@ func (m *Manager) rebirth(s *session) {
 // pump goroutine may start after TerminatePeer has already cleared
 // s.handle, and reading it then would dereference nil.
 func (m *Manager) pumpSession(s *session, h SessionHandle) {
+	defer m.pumpDone()
 	for c := range h.Out() {
 		s.append(c)
 		m.saveSoon()
 	}
 	waitErr := h.Wait()
+	closing := m.isClosing()
 	s.mu.Lock()
-	s.dead = true
-	s.rec.State = core.SessionDead
+	if !closing {
+		// A process that exits on its own ends the session. A
+		// process killed by Close (daemon shutdown) does NOT: the
+		// next Load rebirths it, and marking it dead here would
+		// silently end the restart story the help text promises.
+		s.dead = true
+		s.rec.State = core.SessionDead
+	}
 	if s.handle == h {
 		s.handle = nil
 	}
 	s.mu.Unlock()
-	s.append(chunk{Stream: "stderr", Data: []byte("[nexus: session process exited]\n")})
+	if !closing {
+		s.append(chunk{Stream: "stderr", Data: []byte("[nexus: session process exited]\n")})
+	}
 	// No more output will ever come: end every live delivery, so an
 	// attached client exits its attach instead of waiting forever
 	// on a dead session. The marker above was appended first, so
@@ -368,6 +514,10 @@ func (m *Manager) pumpSession(s *session, h SessionHandle) {
 	for _, sub := range subs {
 		sub.close()
 	}
+	if closing {
+		// Close saves after the pumps; nothing to persist here.
+		return
+	}
 	m.logf("terminal: session %s exited", s.rec.ID)
 	status := "finished"
 	exitCode := 0
@@ -382,6 +532,51 @@ func (m *Manager) pumpSession(s *session, h SessionHandle) {
 		ExitCode: exitCode,
 	})
 	m.saveSoon()
+}
+
+// isClosing reports whether Close has started killing the sessions.
+func (m *Manager) isClosing() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closing
+}
+
+// pumpAdd registers a new pumpSession goroutine. Called before the
+// `go` statement that starts it.
+func (m *Manager) pumpAdd() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pumpCount++
+	if m.pumpCount == 1 {
+		m.pumpsDone = make(chan struct{})
+	}
+}
+
+// pumpDone unregisters a pumpSession goroutine at its end.
+func (m *Manager) pumpDone() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pumpCount--
+	if m.pumpCount == 0 {
+		close(m.pumpsDone)
+	}
+}
+
+// waitPumps blocks until every registered pump has ended. It
+// re-reads the count after each close, so a pump that registers
+// while the count is momentarily zero is still waited for — the
+// case sync.WaitGroup cannot express.
+func (m *Manager) waitPumps() {
+	for {
+		m.mu.Lock()
+		n := m.pumpCount
+		done := m.pumpsDone
+		m.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		<-done
+	}
 }
 
 // StartFlush runs the periodic scrollback saver until ctx ends. The
@@ -432,6 +627,12 @@ func (m *Manager) Save() error {
 		return fmt.Errorf("terminal: refusing to save sessions: the sessions file failed to load (see the earlier error); fix or move %s, then restart the daemon", sessionsPath(m.Dir))
 	}
 	recs := make([]SessionRecord, 0, len(m.sessions))
+	// snapshotEnd records each session's Seq at snapshot time, so the
+	// journal truncation below drops exactly the entries the snapshot
+	// now holds — entries appended after the snapshot (higher Seq)
+	// stay journaled.
+	snapshotEnd := make(map[string]int64, len(m.sessions))
+	journals := make(map[string]string, len(m.sessions))
 	for _, s := range m.sessions {
 		s.mu.Lock()
 		rec := s.rec
@@ -439,6 +640,8 @@ func (m *Manager) Save() error {
 		for _, c := range s.scroll {
 			rec.Scrollback = append(rec.Scrollback, scrollbackChunk{Stream: c.Stream, Data: c.Data})
 		}
+		snapshotEnd[s.rec.ID] = s.seq
+		journals[s.rec.ID] = s.journal
 		s.mu.Unlock()
 		recs = append(recs, rec)
 	}
@@ -448,6 +651,31 @@ func (m *Manager) Save() error {
 	if err := saveSessions(m.Dir, recs); err != nil {
 		m.logf("terminal: save sessions: %v", err)
 		return err
+	}
+	// The snapshot now holds every entry below snapshotEnd: drop
+	// those journal lines. Appends that landed after the snapshot
+	// (higher Seq) are kept, so nothing written after the snapshot
+	// is lost even though it was not in it. The truncation runs
+	// under each session's lock — append writes the journal under
+	// the same lock, so an append cannot open the old inode across
+	// the atomic rename and be lost.
+	m.mu.Lock()
+	sessions := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+	for _, s := range sessions {
+		end, journal := snapshotEnd[s.rec.ID], journals[s.rec.ID]
+		if journal == "" {
+			continue
+		}
+		s.mu.Lock()
+		err := truncateJournal(journal, end)
+		s.mu.Unlock()
+		if err != nil {
+			m.logf("terminal: truncate journal for session %s: %v", s.rec.ID, err)
+		}
 	}
 	return nil
 }
@@ -482,6 +710,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
+	m.closing = true
 	var locals []*session
 	for _, s := range m.sessions {
 		if !s.rec.Remote {
@@ -497,6 +726,11 @@ func (m *Manager) Close() error {
 			_ = h.Kill()
 		}
 	}
+	// Wait for the pumps: each appends its session's exit marker and
+	// saves after its process dies. Returning first would let the
+	// daemon exit (or a test's temp dir vanish) mid-write, losing
+	// the marker and racing the snapshot's temp file.
+	m.waitPumps()
 	return m.Save()
 }
 
@@ -505,10 +739,20 @@ func (m *Manager) Close() error {
 // is the session-layer half of revocation propagation (I2-TASK.md §1
 // (b)), wired next to relay.Server.TerminatePeers on OnRevoked.
 //
-// What it cannot do: kill a process on the revoked peer itself. A
-// session this daemon opened on a revoked peer is marked dead locally;
-// the remote side refuses the next attach by its own admission check,
-// and the process there is out of reach.
+// What it cannot do — stated plainly, because it is easy to misread
+// revocation as remote control: it cannot kill a process on the
+// revoked peer's own machine. A session this daemon opened on a
+// revoked peer is marked dead locally, and the process there keeps
+// running until it exits on its own or its owner kills it. What the
+// revocation does buy on that side: the peer's daemon refuses the
+// next attach to that session (its own admission check), refuses new
+// sessions and execs from the revoked peer, and the live connection
+// is cut — so the process is orphaned and unreachable, not usable.
+// Killing it remotely would need a control channel to a peer that by
+// definition no longer trusts us; no such channel exists, and
+// inventing one would contradict the trust model (SCOPE §2: inside
+// the network there are no roles, and revocation is a local refusal,
+// not remote power over another device).
 func (m *Manager) TerminatePeer(peer core.PeerID) {
 	hexPeer := hex.EncodeToString(peer[:])
 	m.mu.Lock()

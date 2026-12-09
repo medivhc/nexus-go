@@ -81,6 +81,12 @@ func (s *Server) RegisterVault(h nexusv1connect.VaultServiceHandler) {
 	s.mux.Handle(pattern, handler)
 }
 
+// RegisterAgent mounts an AgentService handler (M9).
+func (s *Server) RegisterAgent(h nexusv1connect.AgentServiceHandler) {
+	pattern, handler := nexusv1connect.NewAgentServiceHandler(h)
+	s.mux.Handle(pattern, handler)
+}
+
 // SetLoopbackToken sets the R158 token the loopback listener requires.
 // Call it before ListenLoopback; the daemon generates a fresh token on
 // every start and writes it to ~/.nexus/control-token. An empty token

@@ -177,6 +177,13 @@ type Executor interface {
 	StartSession(ctx context.Context, command string, cols, rows int) (SessionHandle, error)
 	// RunExec runs argv with pipes and returns the bounded result.
 	RunExec(ctx context.Context, argv []string, env map[string]string, timeout time.Duration) (ExecResult, error)
+	// RunExecStream is RunExec with live output: onChunk is called
+	// for each output chunk as it arrives (stream "stdout"|"stderr"),
+	// before the result returns. A nil onChunk behaves exactly like
+	// RunExec. onChunk must not block: it runs on the pipe-copy
+	// goroutines, and a slow callback stalls the child (its pipe
+	// fills). The result still carries the full bounded lanes.
+	RunExecStream(ctx context.Context, argv []string, env map[string]string, timeout time.Duration, onChunk func(stream string, data []byte)) (ExecResult, error)
 }
 
 // SessionHandle is a running local session process.
@@ -191,6 +198,14 @@ type SessionHandle interface {
 	// Kill ends the process. Wait returns the exit error (nil for a
 	// clean exit) once the process is reaped.
 	Kill() error
+	// Hangup is the graceful close: SIGHUP to the process group
+	// (explicit — a bare master close never delivers it while the
+	// pump reads, see ptySession.Hangup) plus the master close. It
+	// does not kill the process group and does not mark the session
+	// dead; the pump does that when the process exits. A process
+	// that ignores SIGHUP keeps running — the caller retries with
+	// Kill.
+	Hangup() error
 	// Wait blocks until the process exits.
 	Wait() error
 	// Done closes when the process has exited and Out is drained.

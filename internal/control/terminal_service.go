@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -190,6 +191,87 @@ type execJSON struct {
 	ExitCode  int      `json:"exit_code"`
 	Timeout   bool     `json:"timeout"`
 	Truncated bool     `json:"truncated"`
+}
+
+// ExecStream is Exec with live output (I4 M4 polish): one message
+// per output chunk as it arrives, and a final message with
+// done=true carrying the final exit_code/timeout/truncated/json.
+// The client closing the stream cancels the execution: the handler
+// ctx cancels, the executor's watchdog kills the process group.
+// A remote command whose connection dies mid-exec reports
+// Unavailable with "outcome unknown", like Exec.
+func (s *TerminalService) ExecStream(ctx context.Context, req *connect.Request[nexusv1.ExecRequest], stream *connect.ServerStream[nexusv1.ExecResponse]) error {
+	timeoutMs := req.Msg.TimeoutMs
+	timeout := terminal.DefaultExecTimeout
+	if timeoutMs > 0 {
+		timeout = time.Duration(timeoutMs) * time.Millisecond
+	}
+	// The proto carries an untrusted timeout: clamp it (Mn3) so a
+	// remote caller cannot ask for an unbounded exec.
+	timeout = terminal.ClampExecTimeout(timeout)
+	// Send errors inside the callback are swallowed: the stream is
+	// already dead when they happen, and the handler ctx is
+	// cancelled on disconnect, which kills the command through the
+	// executor's watchdog. The callback runs on the executor's copy
+	// goroutines — one per pipe (stdout, stderr) — so two chunks
+	// can arrive at once: connect-go's ServerStream.Send is not
+	// safe for concurrent use, and the sends are serialised here
+	// (an unsynchronised pair raced the http2 writer and corrupted
+	// the stream — caught by -race in TestRunJSON). The final send
+	// below happens only after ExecStream returns, when the copy
+	// goroutines have finished, but it takes the same lock so the
+	// ordering is obvious.
+	var sendMu sync.Mutex
+	send := func(msg *nexusv1.ExecResponse) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(msg)
+	}
+	res, err := s.m.ExecStream(ctx, terminal.ExecRequest{
+		Device:  core.NodeID(req.Msg.Device),
+		Argv:    req.Msg.Argv,
+		Env:     req.Msg.Env,
+		Timeout: timeout,
+	}, func(streamName string, data []byte) {
+		msg := &nexusv1.ExecResponse{}
+		switch streamName {
+		case "stderr":
+			msg.Stderr = data
+		default:
+			msg.Stdout = data
+		}
+		_ = send(msg)
+	})
+	if err != nil {
+		return mapTerminalError(err)
+	}
+	doc, _ := json.Marshal(execJSON{
+		Argv:      req.Msg.Argv,
+		ExitCode:  res.ExitCode,
+		Timeout:   res.Timeout,
+		Truncated: res.Truncated,
+	})
+	return send(&nexusv1.ExecResponse{
+		ExitCode:  int32(res.ExitCode),
+		Json:      string(doc),
+		Done:      true,
+		Timeout:   res.Timeout,
+		Truncated: res.Truncated,
+	})
+}
+
+// CloseSession ends a session (I4 M4 polish). kill=true kills the
+// process group at once; kill=false hangs up gracefully (SIGHUP),
+// and a process that ignores it keeps running until retried with
+// kill=true. The session keeps its scrollback either way.
+func (s *TerminalService) CloseSession(ctx context.Context, req *connect.Request[nexusv1.CloseSessionRequest]) (*connect.Response[nexusv1.CloseSessionResponse], error) {
+	if req.Msg.SessionId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: close-session needs a session_id"))
+	}
+	if err := s.m.CloseSession(ctx, req.Msg.SessionId, req.Msg.Kill); err != nil {
+		return nil, mapTerminalError(err)
+	}
+	return connect.NewResponse(&nexusv1.CloseSessionResponse{}), nil
 }
 
 func (s *TerminalService) Resize(ctx context.Context, req *connect.Request[nexusv1.ResizeRequest]) (*connect.Response[nexusv1.ResizeResponse], error) {

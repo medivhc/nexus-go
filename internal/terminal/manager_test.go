@@ -2,6 +2,8 @@ package terminal
 
 import (
 	"context"
+	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -285,7 +287,245 @@ func TestTerminatePeer(t *testing.T) {
 	}
 }
 
+// TestTerminatePeerKillsProcessGroup (I4 M9, TerminatePeer fix): the
+// session's children must die with it. Before the fix Kill() only
+// killed the session leader and closed the pty master, relying on
+// the pty SIGHUP to reach the children — live (2026-12-09) a revoked
+// peer's `sleep 300` survived TerminatePeer while its leader died.
+// The test opens a real session owned by another peer, waits for its
+// `sleep` child to exist, terminates the peer, and requires the
+// whole group gone.
+func TestTerminatePeerKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process-group kill is only observable via pgrep on linux")
+	}
+	// Mirror production: daemons start under nohup, so SIGHUP is
+	// ignored in the daemon and inherited by every session child.
+	// The ignored disposition is set INSIDE the session command
+	// (trap "" HUP) rather than with signal.Ignore in the test
+	// process: signal.Reset only undoes Notify, not Ignore, so a
+	// process-wide Ignore would leak into every later test in this
+	// binary and make their session children ignore SIGHUP too
+	// (caught 2026-12-09: it broke TestCloseSessionHangup).
+	// The old Kill() relied on the pty SIGHUP on master close to
+	// kill the children, which is a no-op under an ignored SIGHUP
+	// — that is exactly how a revoked peer's `sleep 300` survived
+	// live.
+	dir := t.TempDir()
+	self := testPeer(1)
+	other := testPeer(2)
+	roster := newFakeRoster(
+		core.Device{PeerID: self, Name: "alpha"},
+		core.Device{PeerID: other, Name: "beta"},
+	)
+	m := testManager(t, dir, "alpha", self, roster, NewLocalExecutor(), nil)
+	// Two commands, like the live revoke case (`sh -c 'echo ...;
+	// sleep 300'`): the shell forks a `sleep` child and waits. A
+	// bare `sleep 56` would let the shell exec it directly (no child
+	// left to orphan) and the test would pass vacuously.
+	id, err := m.openLocalFor(other, "trap \"\" HUP; echo tp-marker; sleep 56", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasSleep := func() bool {
+		out, _ := exec.Command("pgrep", "-f", "sleep 56").Output()
+		return len(out) > 0
+	}
+	waitFor(t, 10*time.Second, hasSleep)
+	m.TerminatePeer(other)
+	waitFor(t, 10*time.Second, func() bool { return !hasSleep() })
+	m.mu.Lock()
+	sess := m.sessions[id]
+	m.mu.Unlock()
+	if sess == nil || !sess.isDead() {
+		t.Fatal("revoked peer's session was not marked dead")
+	}
+}
+
+// TestCloseSessionKillsProcessGroup (I4 M4 polish, proto CloseSession):
+// kill=true kills the whole group, including a child that ignores
+// SIGHUP (trap "" HUP, like a nohup'd daemon child) — the pty
+// hangup alone would leave it running.
+func TestCloseSessionKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process-group kill is only observable via pgrep on linux")
+	}
+	dir := t.TempDir()
+	self := testPeer(1)
+	other := testPeer(2)
+	roster := newFakeRoster(
+		core.Device{PeerID: self, Name: "alpha"},
+		core.Device{PeerID: other, Name: "beta"},
+	)
+	m := testManager(t, dir, "alpha", self, roster, NewLocalExecutor(), nil)
+	id, err := m.openLocalFor(other, "trap \"\" HUP; echo cs-marker; sleep 59", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasSleep := func() bool {
+		out, _ := exec.Command("pgrep", "-f", "[s]leep 59").Output()
+		return len(out) > 0
+	}
+	waitFor(t, 10*time.Second, hasSleep)
+	if err := m.CloseSession(context.Background(), id, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return !hasSleep() })
+	m.mu.Lock()
+	sess := m.sessions[id]
+	m.mu.Unlock()
+	if sess == nil || !sess.isDead() {
+		t.Fatal("closed session was not marked dead")
+	}
+}
+
+// TestCloseSessionHangup (I4 M4 polish, proto CloseSession):
+// kill=false sends SIGHUP only. A child with the default disposition
+// exits (and the session is marked dead by its pump); a child that
+// ignores SIGHUP keeps running and the session stays live, until a
+// kill=true retry ends it.
+func TestCloseSessionHangup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("SIGHUP behaviour is only observable via pgrep on linux")
+	}
+	dir := t.TempDir()
+	self := testPeer(1)
+	other := testPeer(2)
+	roster := newFakeRoster(
+		core.Device{PeerID: self, Name: "alpha"},
+		core.Device{PeerID: other, Name: "beta"},
+	)
+	m := testManager(t, dir, "alpha", self, roster, NewLocalExecutor(), nil)
+
+	// A plain sleep honours SIGHUP: hangup ends it.
+	id, err := m.openLocalFor(other, "sleep 58", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has58 := func() bool {
+		out, _ := exec.Command("pgrep", "-f", "[s]leep 58").Output()
+		return len(out) > 0
+	}
+	waitFor(t, 10*time.Second, has58)
+	if err := m.CloseSession(context.Background(), id, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return !has58() })
+	m.mu.Lock()
+	sess := m.sessions[id]
+	m.mu.Unlock()
+	if sess == nil || !sess.isDead() {
+		t.Fatal("hung-up session was not marked dead")
+	}
+
+	// A child that ignores SIGHUP survives the hangup: the close
+	// returns without error, the process stays, the session stays
+	// live — and a kill=true retry ends it.
+	id2, err := m.openLocalFor(other, "trap \"\" HUP; sleep 57", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has57 := func() bool {
+		out, _ := exec.Command("pgrep", "-f", "[s]leep 57").Output()
+		return len(out) > 0
+	}
+	waitFor(t, 10*time.Second, has57)
+	if err := m.CloseSession(context.Background(), id2, false); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if !has57() {
+		t.Fatal("SIGHUP-ignoring child died on hangup, want it to survive until kill=true")
+	}
+	m.mu.Lock()
+	sess2 := m.sessions[id2]
+	m.mu.Unlock()
+	if sess2 == nil || sess2.isDead() {
+		t.Fatal("hung-up session with a live process was marked dead")
+	}
+	if err := m.CloseSession(context.Background(), id2, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return !has57() })
+}
+
 // TestOpenUnknownDevice fails clearly.
+// TestJournalReplaysAfterCrash (I4 M4 polish): a daemon killed
+// without a clean Save loses no scrollback. The test opens a session
+// that prints a marker, waits for the marker to land, then rewrites
+// sessions.json with the session record but an EMPTY scrollback —
+// the snapshot a crash just before the marker would have left —
+// and loads a fresh Manager on the same directory: the journal must
+// restore the marker. (The fresh Manager's rebirth re-runs the
+// command, which is fine: the marker is already in the journal.)
+func TestJournalReplaysAfterCrash(t *testing.T) {
+	dir := t.TempDir()
+	self := core.PeerID{1}
+	roster := newFakeRoster(core.Device{PeerID: self, Name: "self"})
+	m1 := NewManager(dir, "self", self, roster, NewLocalExecutor(), nil)
+	id, err := m1.Open(context.Background(), "self", "echo journal-marker-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait for the marker to reach the scrollback (and the journal).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		found := false
+		for _, rec := range m1.List() {
+			if rec.ID != id {
+				continue
+			}
+			for _, sc := range rec.Scrollback {
+				if strings.Contains(string(sc.Data), "journal-marker-123") {
+					found = true
+				}
+			}
+		}
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("marker never reached the scrollback")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Simulate the stale snapshot a crash would leave: the session
+	// record survives, its scrollback does not. Deliberately do NOT
+	// call m1.Save or m1.Close — that is the crash.
+	recs, err := loadSessions(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range recs {
+		recs[i].Scrollback = nil
+	}
+	if err := saveSessions(dir, recs); err != nil {
+		t.Fatal(err)
+	}
+	// The journal must hold the marker even though the snapshot lost it.
+	m2 := NewManager(dir, "self", self, roster, NewLocalExecutor(), nil)
+	if err := m2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, rec := range m2.List() {
+		if rec.ID != id {
+			continue
+		}
+		for _, sc := range rec.Scrollback {
+			if strings.Contains(string(sc.Data), "journal-marker-123") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("journal did not restore the marker after the simulated crash")
+	}
+	// Clean up the still-running first session's process.
+	_ = m1.Close()
+	_ = m2.Close()
+}
+
 func TestOpenUnknownDevice(t *testing.T) {
 	dir := t.TempDir()
 	self := testPeer(1)

@@ -92,6 +92,7 @@ type fakeHandle struct {
 	input   bytes.Buffer
 	resize  []struct{ cols, rows int }
 	killed  bool
+	hungup  bool
 	waitErr error
 	once    sync.Once
 }
@@ -133,6 +134,16 @@ func (h *fakeHandle) Kill() error {
 	return nil
 }
 
+// Hangup records the hangup without exiting: a fake has no real
+// process to SIGHUP, so the test decides when the process "exits" by
+// calling exit() itself.
+func (h *fakeHandle) Hangup() error {
+	h.mu.Lock()
+	h.hungup = true
+	h.mu.Unlock()
+	return nil
+}
+
 func (h *fakeHandle) Wait() error {
 	<-h.done
 	h.mu.Lock()
@@ -171,6 +182,25 @@ func (e *fakeExecutor) RunExec(ctx context.Context, argv []string, env map[strin
 		return e.execFunc(ctx, argv, env, timeout)
 	}
 	return ExecResult{Stdout: []byte("fake-exec"), ExitCode: 0}, nil
+}
+
+// RunExecStream is RunExec with the live callback: the fake has no
+// live output, so it delivers the result lanes through onChunk at
+// once — the same contract the real executor keeps (every output
+// byte goes through onChunk exactly once; the returned lanes are the
+// bounded totals).
+func (e *fakeExecutor) RunExecStream(ctx context.Context, argv []string, env map[string]string, timeout time.Duration, onChunk func(stream string, data []byte)) (ExecResult, error) {
+	res, err := e.RunExec(ctx, argv, env, timeout)
+	if err != nil || onChunk == nil {
+		return res, err
+	}
+	if len(res.Stdout) > 0 {
+		onChunk("stdout", res.Stdout)
+	}
+	if len(res.Stderr) > 0 {
+		onChunk("stderr", res.Stderr)
+	}
+	return res, nil
 }
 
 func (e *fakeExecutor) lastHandle() *fakeHandle {

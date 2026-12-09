@@ -20,7 +20,7 @@ import (
 )
 
 // Client is the shared Connect client for the local daemon (M3): one
-// struct carrying all six I2/I3/I4 services, built once and handed to the
+// struct carrying all seven I2/I3/I4 services, built once and handed to the
 // CLI commands. M4/M5's CLI uses this helper — it reads daemon.json,
 // it does not reach into any module's internals — so the loopback
 // address lives in exactly one place.
@@ -36,6 +36,7 @@ type Client struct {
 	Routing   nexusv1connect.RoutingServiceClient
 	Doctor    nexusv1connect.DoctorServiceClient
 	Vault     nexusv1connect.VaultServiceClient
+	Agent     nexusv1connect.AgentServiceClient
 
 	baseURL string
 }
@@ -45,7 +46,7 @@ type Client struct {
 func (c *Client) BaseURL() string { return c.baseURL }
 
 // NewClient builds a Client for baseURL (e.g. "http://127.0.0.1:4434").
-// A nil httpClient uses http.DefaultClient. All six service clients
+// A nil httpClient uses http.DefaultClient. All seven service clients
 // share the one HTTP client, so one Client is one daemon connection.
 func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 	if httpClient == nil {
@@ -58,6 +59,7 @@ func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 		Routing:   nexusv1connect.NewRoutingServiceClient(httpClient, baseURL),
 		Doctor:    nexusv1connect.NewDoctorServiceClient(httpClient, baseURL),
 		Vault:     nexusv1connect.NewVaultServiceClient(httpClient, baseURL),
+		Agent:     nexusv1connect.NewAgentServiceClient(httpClient, baseURL),
 		baseURL:   baseURL,
 	}
 }
