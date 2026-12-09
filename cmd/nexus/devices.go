@@ -150,6 +150,9 @@ func refreshRoster(s *identity.FileStore) (bool, error) {
 	} else {
 		fmt.Printf("refreshed roster to version %d (%d devices)\n", res.Version, res.Devices)
 	}
+	if res.UnsignedResponse {
+		fmt.Println("warning: manager sent an unsigned roster; accepted per the legacy trust model (upgrade the manager to a build that signs responses)")
+	}
 	return true, nil
 }
 

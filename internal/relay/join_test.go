@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
+	"google.golang.org/protobuf/proto"
 )
 
 // managerFixture is a manager daemon listening on a fake transport, with
@@ -1214,5 +1217,327 @@ loop:
 	}
 	if joined != 1 {
 		t.Fatalf("manager roster holds %d of the two concurrent joiners, want 1", joined)
+	}
+}
+
+// ---- JoinResponse signatures (I4, legacy 3) ----
+
+// joinOverConnPair returns a client/server fakeConn pair: the client
+// presents as clientID, the server as serverID.
+func joinOverConnPair(clientID, serverID core.PeerID) (client, server *fakeConn) {
+	client = newFakeConn(clientID, serverID)
+	server = newFakeConn(serverID, clientID)
+	client.remote = server
+	server.remote = client
+	return client, server
+}
+
+// serveJoinOnce runs the server side of one join exchange on conn:
+// it reads kind/op/handshake/request and answers with resp.
+func serveJoinOnce(t *testing.T, conn *fakeConn, resp *nexusv1.JoinResponse) {
+	t.Helper()
+	stream, err := conn.AcceptStream(context.Background())
+	if err != nil {
+		t.Errorf("serve join: accept stream: %v", err)
+		return
+	}
+	defer stream.Close()
+	kind, err := ReadKind(stream)
+	if err != nil {
+		t.Errorf("serve join: read kind: %v", err)
+		return
+	}
+	if kind != byte(transport.StreamControl) {
+		t.Errorf("serve join: kind = %d, want control", kind)
+		return
+	}
+	var op [1]byte
+	if _, err := io.ReadFull(stream, op[:]); err != nil {
+		t.Errorf("serve join: read op: %v", err)
+		return
+	}
+	if op[0] != controlOpJoin {
+		t.Errorf("serve join: op = %d, want join", op[0])
+		return
+	}
+	var hs nexusv1.Handshake
+	if err := ReadFrame(stream, &hs); err != nil {
+		t.Errorf("serve join: read handshake: %v", err)
+		return
+	}
+	var req nexusv1.JoinRequest
+	if err := ReadFrame(stream, &req); err != nil {
+		t.Errorf("serve join: read request: %v", err)
+		return
+	}
+	b, err := proto.Marshal(resp)
+	if err != nil {
+		t.Errorf("serve join: marshal response: %v", err)
+		return
+	}
+	if err := WriteStatusFrame(stream, true, b); err != nil {
+		t.Errorf("serve join: write response: %v", err)
+		return
+	}
+}
+
+// joinOverConnCase runs one joinOverConn against a canned response
+// and returns its result. opts carries the expectations; identified
+// is the pre-flight result (nil when none ran).
+func joinOverConnCase(t *testing.T, f *signTestFixture, resp *nexusv1.JoinResponse, opts JoinOptions, viaRelay bool, identified *IdentifyResult) (*identity.RosterEntry, error) {
+	t.Helper()
+	client, server := joinOverConnPair(f.other.PeerID, f.manager.PeerID)
+	go serveJoinOnce(t, server, resp)
+	return joinOverConn(client, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14434"}, f.other.PeerID, opts, viaRelay, identified)
+}
+
+func TestJoinVerifiesSignedResponse(t *testing.T) {
+	f := setupSignFixture(t)
+	entry, err := joinOverConnCase(t, f, f.signed(t), JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil)
+	if err != nil {
+		t.Fatalf("signed join failed: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+}
+
+func TestJoinRejectsTamperedRoster(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.Roster[0].Name = "mallory"
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("tampered roster accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("tamper error = %v, want a signature complaint", err)
+	}
+}
+
+func TestJoinRejectsSwappedRosterSignatures(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.RosterSignatures[0], resp.RosterSignatures[1] = resp.RosterSignatures[1], resp.RosterSignatures[0]
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("swapped roster signatures accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("swap error = %v, want a signature complaint", err)
+	}
+}
+
+func TestJoinRejectsResponseSignedByWrongKey(t *testing.T) {
+	f := setupSignFixture(t)
+	// A relay that substitutes a whole response signed by another
+	// manager: the roster signatures verify under the substituted
+	// root, but the response signature does not verify under the
+	// expected manager — the join must fail.
+	attacker := setupSignFixture(t)
+	resp := attacker.signed(t)
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("response signed by another manager accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("wrong-key error = %v, want a signature complaint", err)
+	}
+}
+
+func TestJoinRejectsUnsignedResponseWithExpectation(t *testing.T) {
+	f := setupSignFixture(t)
+	if _, err := joinOverConnCase(t, f, f.unsigned(t), JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("unsigned response with --expect-peer accepted")
+	} else if !strings.Contains(err.Error(), "unsigned") {
+		t.Fatalf("unsigned error = %v, want an unsigned complaint", err)
+	}
+	// The root-fingerprint form fails closed the same way.
+	if _, err := joinOverConnCase(t, f, f.unsigned(t), JoinOptions{ExpectRootFingerprint: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("unsigned response with --expect-root-fingerprint accepted")
+	}
+}
+
+func TestJoinAcceptsUnsignedResponseWithoutExpectation(t *testing.T) {
+	f := setupSignFixture(t)
+	var logged []string
+	opts := JoinOptions{Logf: func(format string, args ...any) { logged = append(logged, format) }}
+	entry, err := joinOverConnCase(t, f, f.unsigned(t), opts, false, nil)
+	if err != nil {
+		t.Fatalf("unsigned response without expectation rejected: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+	if len(logged) != 1 {
+		t.Fatalf("downgrade logged %d times, want 1", len(logged))
+	}
+}
+
+func TestJoinRejectsUnsignedResponseWhenIdentified(t *testing.T) {
+	f := setupSignFixture(t)
+	identified := &IdentifyResult{Manager: f.manager.PeerID, Root: append([]byte(nil), f.root.Public...)}
+	if _, err := joinOverConnCase(t, f, f.unsigned(t), JoinOptions{}, false, identified); err == nil {
+		t.Fatal("unsigned response from an identified manager accepted")
+	} else if !strings.Contains(err.Error(), "unsigned") {
+		t.Fatalf("identified-unsigned error = %v, want an unsigned complaint", err)
+	}
+}
+
+func TestJoinViaRelayVerifiesSignedResponse(t *testing.T) {
+	f := setupSignFixture(t)
+	// Relay path, valid signed response: the anchor is the expected
+	// manager, and the join succeeds.
+	entry, err := joinOverConnCase(t, f, f.signed(t), JoinOptions{ManagerPeer: f.manager.PeerID, ExpectPeer: f.manager.PeerID}, true, nil)
+	if err != nil {
+		t.Fatalf("signed relayed join failed: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+	// Relay path, relay-substituted response (signed by another
+	// manager): refused.
+	attacker := setupSignFixture(t)
+	resp := attacker.signed(t)
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ManagerPeer: f.manager.PeerID, ExpectPeer: f.manager.PeerID}, true, nil); err == nil {
+		t.Fatal("relay-substituted response accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("relay-substitution error = %v, want a signature complaint", err)
+	}
+}
+
+// ---- old manager x new joiner (compat, full Join level) ----
+
+// startCannedOldManager serves canned JoinResponses built by
+// buildResp on a fresh fake transport, and closes identify streams
+// without answering — a pre-I4 manager for compat tests. The server
+// learns the joiner's PeerID from the connection; it never checks
+// or consumes join codes (the test's code book is the authority).
+func startCannedOldManager(t *testing.T, hub *fakeHub, buildResp func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse) (tr *fakeTransport, addr netip.AddrPort) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	tr = newFakeTransport(t, hub)
+	addr = mustAddr("127.0.0.1:14530")
+	if err := tr.Listen(addr); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = tr.Close()
+	})
+	go func() {
+		for {
+			conn, err := tr.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func(conn Conn) {
+				defer conn.Close()
+				for {
+					stream, err := conn.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					go serveCannedStream(stream, conn, buildResp)
+				}
+			}(conn)
+		}
+	}()
+	return tr, addr
+}
+
+func serveCannedStream(stream Stream, conn Conn, buildResp func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse) {
+	defer stream.Close()
+	kind, err := ReadKind(stream)
+	if err != nil || kind != byte(transport.StreamControl) {
+		return
+	}
+	var op [1]byte
+	if _, err := io.ReadFull(stream, op[:]); err != nil {
+		return
+	}
+	if op[0] == controlOpIdentify {
+		// Old manager: no identify service. Close without
+		// answering; the client's read deadline fails the exchange.
+		return
+	}
+	if op[0] != controlOpJoin {
+		return
+	}
+	var hs nexusv1.Handshake
+	if err := ReadFrame(stream, &hs); err != nil {
+		return
+	}
+	var req nexusv1.JoinRequest
+	if err := ReadFrame(stream, &req); err != nil {
+		return
+	}
+	peer, err := conn.PeerID()
+	if err != nil {
+		return
+	}
+	b, err := proto.Marshal(buildResp(peer, &req))
+	if err != nil {
+		return
+	}
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
+	_ = WriteStatusFrame(stream, true, b)
+	clearWriteDeadline(stream)
+}
+
+// unsignedCannedResponse builds an unsigned JoinResponse for the
+// joiner: self from the request, roster [manager, self], the
+// fixture's root. No signature fields — exactly what an old
+// manager sends.
+func unsignedCannedResponse(f *signTestFixture) func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse {
+	return func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse {
+		addrs := []string{"127.0.0.1:14434"}
+		if len(req.GetAddrs()) > 0 {
+			addrs = req.GetAddrs()
+		}
+		self := core.Device{
+			PeerID: peer, Name: core.NodeID(req.GetDeviceName()),
+			Addrs: []netip.AddrPort{mustAddr(addrs[0])},
+			Caps:  DefaultCaps(), Version: Version, LastSeen: time.Now(), Online: true,
+		}
+		return &nexusv1.JoinResponse{
+			Self:          deviceToProto(self),
+			RootPublicKey: append([]byte(nil), f.root.Public...),
+			Roster:        devicesToProto([]core.Device{f.manager, self}),
+			RosterVersion: 2,
+		}
+	}
+}
+
+func TestJoinOldManagerWithExpectationFailsFast(t *testing.T) {
+	f := setupSignFixture(t)
+	hub := newFakeHub()
+	mgrTr, addr := startCannedOldManager(t, hub, unsignedCannedResponse(f))
+	codes := newMemCodeBook()
+	codes.Issue("AAAAAA-AAAAAA", 10*time.Minute)
+	// Join with --expect-peer against the old manager: the identify
+	// pre-flight is required and the old manager cannot answer it,
+	// so the join fails BEFORE the code is presented — the code
+	// stays usable.
+	joinerTr := newFakeTransport(t, hub)
+	if _, err := JoinWithOptions(context.Background(), joinerTr, []netip.AddrPort{addr}, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14434"}, joinerTr.self, JoinOptions{ExpectPeer: mgrTr.self}); err == nil {
+		t.Fatal("join with --expect-peer against an old manager succeeded")
+	} else if !strings.Contains(err.Error(), "identify") {
+		t.Fatalf("old-manager error = %v, want an identify complaint", err)
+	}
+	if err := codes.CheckCode("AAAAAA-AAAAAA"); err != nil {
+		t.Fatalf("code should still be usable after the refused join, CheckCode = %v", err)
+	}
+}
+
+func TestJoinOldManagerWithoutExpectationDowngrades(t *testing.T) {
+	f := setupSignFixture(t)
+	hub := newFakeHub()
+	mgrTr, addr := startCannedOldManager(t, hub, unsignedCannedResponse(f))
+	var logged []string
+	joinerTr := newFakeTransport(t, hub)
+	entry, err := JoinWithOptions(context.Background(), joinerTr, []netip.AddrPort{addr}, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14434"}, joinerTr.self, JoinOptions{ManagerPeer: mgrTr.self, Logf: func(format string, args ...any) { logged = append(logged, format) }})
+	if err != nil {
+		t.Fatalf("join without expectation against an old manager failed: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+	if len(logged) != 1 {
+		t.Fatalf("downgrade logged %d times, want 1", len(logged))
 	}
 }

@@ -1332,6 +1332,18 @@
             "type": "string"
           },
           "description": "Manager addresses for `nexus join \u003ccode\u003e --via \u003caddr\u003e` (the\ndaemon's advertised addresses; may be empty when unknown)."
+        },
+        "relayPeerId": {
+          "type": "string",
+          "format": "byte",
+          "description": "Manager-recommended relay for a first join through the relay\n(I4, legacy 7): the first relay-capable roster member other\nthan the manager itself; empty when there is none, in which\ncase the joiner stays direct-only."
+        },
+        "relayAddrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Candidate addresses of that relay (same string form as\nmanager_addrs)."
         }
       }
     },
@@ -1372,6 +1384,19 @@
         "rosterVersion": {
           "type": "string",
           "format": "uint64"
+        },
+        "responseSignature": {
+          "type": "string",
+          "format": "byte",
+          "title": "Manager device-key signature over this response (I4, legacy 3):\ned25519.Sign(manager device key,\n  \"nexus-go/join-response/v1\\x00\" || root_public_key ||\n  uvarint(roster_version) || concat_i(sha256(roster_signatures[i]))).\nIt binds root + version + every per-entry signature, so the\nresponse as a whole cannot be replaced or spliced across\nnetworks. A manager that predates this field sends neither it\nnor roster_signatures; a joiner with an expectation set"
+        },
+        "rosterSignatures": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "byte"
+          },
+          "description": "Per-entry root signatures, one per roster[i] in order (I4,\nlegacy 3): ed25519.Sign(root key, DeviceSigningBytes(v2,\nroster[i])). The joiner verifies each against\nroot_public_key; a tampered entry or a swapped pair of\nsignatures fails the join / sync."
         }
       }
     },

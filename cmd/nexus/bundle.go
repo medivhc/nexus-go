@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/relay"
 )
 
 // Invite bundle (I4, legacy 7): a single copy-pasteable string that
@@ -126,24 +127,8 @@ func parseBundlePeer(s, what string) (core.PeerID, error) {
 	return id, nil
 }
 
-// selectRelay returns the first relay-capable roster member excluding
-// self that has addresses — the relay `nexus invite` puts in the
-// bundle — or false when there is none. Relay-capable means the
-// member's caps carry relay=1 (DefaultCaps gives it to every member).
-// Roster order is join order, so the choice is deterministic for a
-// given roster.
+// selectRelay is the CLI's name for relay.SelectRelay (shared with
+// the Invite RPC, so both recommend the same relay).
 func selectRelay(roster []core.Device, self core.PeerID) (core.Device, bool) {
-	for _, d := range roster {
-		if d.PeerID == self {
-			continue
-		}
-		if d.Caps["relay"] != "1" {
-			continue
-		}
-		if len(d.Addrs) == 0 {
-			continue
-		}
-		return d, true
-	}
-	return core.Device{}, false
+	return relay.SelectRelay(roster, self)
 }

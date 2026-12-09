@@ -40,12 +40,13 @@ import (
 //
 // What it proves: the responder holds the device key for the claimed
 // manager PeerID, and the root public key it reports is the one it
-// signed for this nonce. What it does NOT prove (that needs the proto
-// change in m2-security-proto-proposal.md): that the JoinResponse that
-// follows comes from the same manager — the response itself is still
-// unsigned. Identify closes the burn-on-mismatch half (the joiner
-// checks before presenting the code) and the relay-path manager-auth
-// half; response-content authenticity is the proto half.
+// signed for this nonce. What it does NOT prove: that the JoinResponse
+// that follows comes from the same manager — that is the response
+// signatures' job (I4, legacy 3: response_signature +
+// roster_signatures, verified in joinOverConn). Identify closes the
+// burn-on-mismatch half (the joiner checks before presenting the
+// code) and the relay-path manager-auth half; response-content
+// authenticity is the proto half.
 //
 // The exchange is open to anyone, including non-members: it is the
 // pre-join step, and everything it reveals (manager PeerID, root public

@@ -64,6 +64,24 @@ message JoinResponse {
   bytes root_public_key = 2;
   repeated Device roster = 3;
   uint64 roster_version = 4;
+  // Manager device-key signature over this response (I4, legacy 3):
+  // ed25519.Sign(manager device key,
+  //   "nexus-go/join-response/v1\x00" || root_public_key ||
+  //   uvarint(roster_version) || concat_i(sha256(roster_signatures[i]))).
+  // It binds root + version + every per-entry signature, so the
+  // response as a whole cannot be replaced or spliced across
+  // networks. A manager that predates this field sends neither it
+  // nor roster_signatures; a joiner with an expectation set
+  // (--expect-peer / --expect-root-fingerprint) refuses such a
+  // response, a joiner without one accepts it per the legacy trust
+  // model and logs the downgrade.
+  bytes response_signature = 5;
+  // Per-entry root signatures, one per roster[i] in order (I4,
+  // legacy 3): ed25519.Sign(root key, DeviceSigningBytes(v2,
+  // roster[i])). The joiner verifies each against
+  // root_public_key; a tampered entry or a swapped pair of
+  // signatures fails the join / sync.
+  repeated bytes roster_signatures = 6;
 }
 
 message RevokeRequest {
@@ -93,4 +111,12 @@ message InviteResponse {
   // Manager addresses for `nexus join <code> --via <addr>` (the
   // daemon's advertised addresses; may be empty when unknown).
   repeated string manager_addrs = 4;
+  // Manager-recommended relay for a first join through the relay
+  // (I4, legacy 7): the first relay-capable roster member other
+  // than the manager itself; empty when there is none, in which
+  // case the joiner stays direct-only.
+  bytes relay_peer_id = 5;
+  // Candidate addresses of that relay (same string form as
+  // manager_addrs).
+  repeated string relay_addrs = 6;
 }

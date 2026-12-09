@@ -242,6 +242,11 @@ func cmdJoin(args []string) error {
 		ExpectRelay:           expectRelay,
 		ExpectPeer:            expectPeer,
 		ExpectRootFingerprint: expectRootFingerprint,
+		// Downgrade notes (e.g. an unsigned response accepted
+		// from an old manager) print to the operator.
+		Logf: func(format string, args ...any) {
+			fmt.Printf("  note: "+format+"\n", args...)
+		},
 	})
 	if err != nil {
 		return err
@@ -281,13 +286,14 @@ func cmdJoin(args []string) error {
 		fmt.Printf("  manager identity verified against %s\n", verified)
 		return nil
 	}
-	// I1 does not verify the manager's identity cryptographically
-	// (zero-PeerID dial trusts the returned root key), so the
-	// operator must compare this fingerprint with the one shown on
-	// the managing device before trusting the network; pass
-	// --expect-peer with the manager's PeerID (or
-	// --expect-root-fingerprint with the fingerprint) to have the
-	// join check it before persisting anything.
+	// Without an expectation the join accepts an unsigned response
+	// from an old manager per the legacy trust model (a "note:"
+	// line above says so when that happens); a signed response is
+	// verified regardless. So the operator must still compare this
+	// fingerprint with the one shown on the managing device before
+	// trusting the network; pass --expect-peer with the manager's
+	// PeerID (or --expect-root-fingerprint with the fingerprint)
+	// to have the join refuse an unsigned answer outright.
 	fmt.Println("  verify: compare this fingerprint with the one shown on the managing device (nexus init / nexus invite) and only continue using the network if they match")
 	return nil
 }

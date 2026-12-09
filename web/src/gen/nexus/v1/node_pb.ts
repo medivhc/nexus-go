@@ -308,6 +308,34 @@ export class JoinResponse extends Message<JoinResponse> {
    */
   rosterVersion = protoInt64.zero;
 
+  /**
+   * Manager device-key signature over this response (I4, legacy 3):
+   * ed25519.Sign(manager device key,
+   *   "nexus-go/join-response/v1\x00" || root_public_key ||
+   *   uvarint(roster_version) || concat_i(sha256(roster_signatures[i]))).
+   * It binds root + version + every per-entry signature, so the
+   * response as a whole cannot be replaced or spliced across
+   * networks. A manager that predates this field sends neither it
+   * nor roster_signatures; a joiner with an expectation set
+   * (--expect-peer / --expect-root-fingerprint) refuses such a
+   * response, a joiner without one accepts it per the legacy trust
+   * model and logs the downgrade.
+   *
+   * @generated from field: bytes response_signature = 5;
+   */
+  responseSignature = new Uint8Array(0);
+
+  /**
+   * Per-entry root signatures, one per roster[i] in order (I4,
+   * legacy 3): ed25519.Sign(root key, DeviceSigningBytes(v2,
+   * roster[i])). The joiner verifies each against
+   * root_public_key; a tampered entry or a swapped pair of
+   * signatures fails the join / sync.
+   *
+   * @generated from field: repeated bytes roster_signatures = 6;
+   */
+  rosterSignatures: Uint8Array[] = [];
+
   constructor(data?: PartialMessage<JoinResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -320,6 +348,8 @@ export class JoinResponse extends Message<JoinResponse> {
     { no: 2, name: "root_public_key", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 3, name: "roster", kind: "message", T: Device, repeated: true },
     { no: 4, name: "roster_version", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+    { no: 5, name: "response_signature", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 6, name: "roster_signatures", kind: "scalar", T: 12 /* ScalarType.BYTES */, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): JoinResponse {
@@ -551,6 +581,24 @@ export class InviteResponse extends Message<InviteResponse> {
    */
   managerAddrs: string[] = [];
 
+  /**
+   * Manager-recommended relay for a first join through the relay
+   * (I4, legacy 7): the first relay-capable roster member other
+   * than the manager itself; empty when there is none, in which
+   * case the joiner stays direct-only.
+   *
+   * @generated from field: bytes relay_peer_id = 5;
+   */
+  relayPeerId = new Uint8Array(0);
+
+  /**
+   * Candidate addresses of that relay (same string form as
+   * manager_addrs).
+   *
+   * @generated from field: repeated string relay_addrs = 6;
+   */
+  relayAddrs: string[] = [];
+
   constructor(data?: PartialMessage<InviteResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -563,6 +611,8 @@ export class InviteResponse extends Message<InviteResponse> {
     { no: 2, name: "manager_peer_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 3, name: "root_fingerprint", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 4, name: "manager_addrs", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 5, name: "relay_peer_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 6, name: "relay_addrs", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): InviteResponse {

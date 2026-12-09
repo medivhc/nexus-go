@@ -63,12 +63,16 @@ import (
 // not tell "revoked" from "absent from the roster", and IsRevoked would
 // stay false for a revoked peer even after syncing.
 //
-// Trust boundary (unchanged from I1): roster entries carry no per-device
-// root signature (I4 item). Distribution trusts the manager's
-// authenticated QUIC channel. What the client does check: the pulled
-// root public key must match the one already stored (a roster from a
-// different network is refused), and a pulled version older than the
-// local version is refused, never written.
+// Trust boundary (since I4): the pull response is a signed
+// JoinResponse — per-entry root signatures plus the manager
+// device-key signature over the whole response — and the syncer
+// verifies both before applying (see verifyJoinResponse). An
+// unsigned response from an old manager is accepted per the legacy
+// trust model (and logged); a signed-but-bad response is refused.
+// What the client also checks: the pulled root public key must
+// match the one already stored (a roster from a different network
+// is refused), and a pulled version older than the local version
+// is refused, never written.
 //
 // Push shape (I2-TASK.md §1 allows pull-only if push cannot be done):
 // push IS implemented, in two layers since I4 (legacy 6). The primary
@@ -255,15 +259,12 @@ func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stre
 	if !ok {
 		return h.fail(stream, peer, errors.New("roster-sync: requester is not in the roster"))
 	}
-	root, err := h.Store.Root()
+	// Signed response (I4, legacy 3): the same signed JoinResponse
+	// the joiner gets, so the syncer verifies the pulled roster
+	// exactly like a join verifies its answer (see response_sign.go).
+	resp, err := signJoinResponse(h.Store, self, roster, version)
 	if err != nil {
-		return h.fail(stream, peer, fmt.Errorf("roster-sync: read root: %w", err))
-	}
-	resp := &nexusv1.JoinResponse{
-		Self:          deviceToProto(self),
-		RootPublicKey: []byte(root.Public),
-		Roster:        devicesToProto(roster),
-		RosterVersion: version,
+		return h.fail(stream, peer, fmt.Errorf("roster-sync: sign response: %w", err))
 	}
 	respBytes, err := proto.Marshal(resp)
 	if err != nil {
@@ -316,6 +317,12 @@ type RosterFetch struct {
 	Version uint64
 	Entry   identity.RosterEntry
 	Revoked []core.PeerID
+	// UnsignedResponse is true when the manager's pull response
+	// carried no signatures (old manager): the roster was accepted
+	// per the legacy trust model, not verified. The caller logs
+	// the downgrade; a response with signatures present but bad
+	// is never returned — it is an error, not a downgrade.
+	UnsignedResponse bool
 }
 
 // dialManagerForSync dials the manager for a sync exchange: direct
@@ -430,6 +437,17 @@ func parsePullResponse(body []byte, self, manager core.PeerID) (*RosterFetch, er
 	if err := proto.Unmarshal(respBytes, &resp); err != nil {
 		return nil, fmt.Errorf("roster-sync: bad pull response (roster proto): %w", err)
 	}
+	// Verify the pull response's signatures (I4, legacy 3): same
+	// rules as a join answer, except the pull has no expectation to
+	// fail closed on — an unsigned response from an old manager is
+	// accepted per the legacy trust model (revocation convergence
+	// must not stall during the upgrade window) and reported via
+	// UnsignedResponse for the caller to log; a signed-but-bad
+	// response is refused here.
+	unsigned := len(resp.GetRosterSignatures()) == 0 && len(resp.GetResponseSignature()) == 0
+	if err := verifyJoinResponse(&resp, manager, false, false, nil); err != nil {
+		return nil, fmt.Errorf("roster-sync: bad pull response: %w", err)
+	}
 	count, err := binary.ReadUvarint(r)
 	if err != nil {
 		return nil, fmt.Errorf("roster-sync: bad pull response (revoked count): %w", err)
@@ -456,7 +474,7 @@ func parsePullResponse(body []byte, self, manager core.PeerID) (*RosterFetch, er
 		return nil, fmt.Errorf("roster-sync: bad pull response: %w", err)
 	}
 	entry.Manager = manager
-	return &RosterFetch{Version: resp.GetRosterVersion(), Entry: *entry, Revoked: revoked}, nil
+	return &RosterFetch{Version: resp.GetRosterVersion(), Entry: *entry, Revoked: revoked, UnsignedResponse: unsigned}, nil
 }
 
 // --- one-shot refresh (CLI + syncer share it) ---
@@ -474,6 +492,10 @@ type SyncResult struct {
 	// the local list did not (empty when Current, or when nothing new
 	// was revoked). The caller terminates live connections from them.
 	NewlyRevoked []core.PeerID
+	// UnsignedResponse is true when the pull response carried no
+	// signatures (old manager): the roster was accepted per the
+	// legacy trust model. The caller logs the downgrade.
+	UnsignedResponse bool
 }
 
 // resolveManagerAddrs returns the manager's current addresses: the
@@ -548,7 +570,7 @@ func RefreshOnce(ctx context.Context, tr Transport, store identity.Store, pool *
 			newly = append(newly, p)
 		}
 	}
-	return SyncResult{Version: fetch.Version, Devices: len(fetch.Entry.Roster), NewlyRevoked: newly}, nil
+	return SyncResult{Version: fetch.Version, Devices: len(fetch.Entry.Roster), NewlyRevoked: newly, UnsignedResponse: fetch.UnsignedResponse}, nil
 }
 
 // revokedSet reads the store's revocation list when it exposes one;
@@ -695,6 +717,9 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 			s.logf("roster sync: already current at version %d", res.Version)
 		} else {
 			s.logf("roster sync: pulled version %d (%d devices)", res.Version, res.Devices)
+		}
+		if res.UnsignedResponse {
+			s.logf("roster sync: manager sent an unsigned roster; accepted per the legacy trust model (upgrade the manager to a build that signs responses)")
 		}
 	}
 	st := s.status

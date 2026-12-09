@@ -256,11 +256,13 @@ func (h *JoinHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Str
 	if err != nil {
 		return fail(fmt.Errorf("join: read roster: %w", err))
 	}
-	resp := &nexusv1.JoinResponse{
-		Self:          deviceToProto(dev),
-		RootPublicKey: []byte(root.Public),
-		Roster:        devicesToProto(roster),
-		RosterVersion: rosterVersion(h.Store, roster),
+	// Signed response (I4, legacy 3): per-entry root signatures
+	// plus the manager device-key signature over the whole
+	// response, so a relay in the middle cannot substitute roster
+	// contents (see response_sign.go).
+	resp, err := signJoinResponse(h.Store, dev, roster, rosterVersion(h.Store, roster))
+	if err != nil {
+		return fail(fmt.Errorf("join: sign response: %w", err))
 	}
 	b, err := proto.Marshal(resp)
 	if err != nil {
@@ -323,6 +325,10 @@ type JoinOptions struct {
 	// learned from its certificate (the previous behaviour).
 	// ExpectRelay is ignored when ViaRelay is unset.
 	ExpectRelay core.PeerID
+	// Logf, when non-nil, receives downgrade notes from the join
+	// (e.g. an unsigned response accepted from an old manager).
+	// Nil means silent. It never carries secrets.
+	Logf func(format string, args ...any)
 	// ExpectPeer, when non-zero, is the manager PeerID the joiner
 	// expects (`nexus join --expect-peer`), and Join fails unless
 	// the manager proves to be that identity. It is the PeerID form
@@ -383,10 +389,12 @@ type JoinOptions struct {
 //
 // The returned RosterEntry is verified structurally (self matches our
 // identity, root key is 32 bytes, every roster peer_id is 32 bytes).
-// Roster-entry root signatures are checked on the manager side by
-// Store.AddDevice and on the joining side when the entry is persisted
-// through a verifying store; the JoinResponse proto carries no per-entry
-// signature field.
+// Since I4 the JoinResponse also carries per-entry root signatures
+// plus a manager device-key signature over the whole response, and
+// joinOverConn verifies both before anything is returned (see
+// verifyJoinResponse); an unsigned response from an old manager is
+// refused when an expectation was set, else accepted per the legacy
+// trust model and logged.
 //
 // With opts.ExpectPeer set, the manager's identity is additionally
 // verified (see JoinOptions.ExpectPeer) before anything is returned,
@@ -542,10 +550,10 @@ func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPor
 // for the fingerprint form, which is only checkable from the response).
 // identified, when non-nil, is the result of the identify pre-flight:
 // the response's root public key must match the identified root, so a
-// relay that substitutes a different root in the response is caught
-// (the JoinResponse itself is still unsigned — see the proto proposal —
-// so this cross-check binds the response to the identified manager
-// without proving the response's roster contents).
+// relay that substitutes a different root in the response is caught.
+// Since I4 the response is also signed (see verifyJoinResponse below),
+// so this cross-check is defence in depth, not the only check on the
+// response's roster contents.
 func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.PeerID, opts JoinOptions, viaRelay bool, identified *IdentifyResult) (*identity.RosterEntry, error) {
 	stream, err := conn.OpenStream(transport.StreamControl)
 	if err != nil {
@@ -621,7 +629,40 @@ func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.
 	if identified != nil && !bytes.Equal(resp.GetRootPublicKey(), identified.Root) {
 		return nil, fmt.Errorf("join: manager identity mismatch: identified root fingerprint %x, response root fingerprint %x", identified.Root, resp.GetRootPublicKey())
 	}
+	// Verify the response signatures (I4, legacy 3): the roster
+	// contents must carry the root's per-entry signatures and the
+	// response as a whole must carry the manager's device-key
+	// signature, so a relay in the middle cannot substitute roster
+	// contents even though TLS ends at the relay. The anchor is
+	// the identified manager, else the expected manager, else the
+	// direct TLS peer, else the roster-recorded manager on a
+	// relayed dial. An unsigned response is refused when an
+	// expectation was set (or the manager authenticated via
+	// identify); without one it is accepted per the legacy trust
+	// model and logged (old manager, rolling upgrade).
+	if err := verifyJoinResponse(&resp, responseAnchor(opts, identified, viaRelay, peer), opts.ExpectPeer != (core.PeerID{}) || opts.ExpectRootFingerprint != (core.PeerID{}), identified != nil, opts.Logf); err != nil {
+		return nil, fmt.Errorf("join: %w", err)
+	}
 	return toRosterEntry(&resp, self, peer)
+}
+
+// responseAnchor picks the verification key for a JoinResponse's
+// response_signature: the manager the identify pre-flight
+// authenticated, else the manager the joiner expected, else the
+// directly authenticated TLS peer, else the roster-recorded
+// manager on a relayed dial (the dial target the relay was told
+// to reach).
+func responseAnchor(opts JoinOptions, identified *IdentifyResult, viaRelay bool, connPeer core.PeerID) core.PeerID {
+	if identified != nil {
+		return identified.Manager
+	}
+	if opts.ExpectPeer != (core.PeerID{}) {
+		return opts.ExpectPeer
+	}
+	if !viaRelay {
+		return connPeer
+	}
+	return opts.ManagerPeer
 }
 
 // verifyExpectedManager checks the manager's identity against the
