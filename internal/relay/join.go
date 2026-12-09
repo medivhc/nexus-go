@@ -83,27 +83,52 @@ type JoinHandler struct {
 	// codeMu guards codeLocks: one mutex per join code, so two joins
 	// presenting the same code are serialised through the whole
 	// check → admit → send → consume sequence (N2). Different codes
-	// never block each other. The map only grows by one entry per
-	// distinct code ever presented; entries are never removed, which
-	// is the safe choice — removing a lock while a waiter may still
-	// hold a reference to it would reopen the race.
+	// never block each other. Entries are reference-counted and
+	// removed when the last holder releases (I4, legacy 9): a lock
+	// is only deleted when no waiter holds a reference to it, so a
+	// new arrival after the delete creates a fresh lock and can
+	// never race a waiter on the deleted one.
 	codeMu    sync.Mutex
-	codeLocks map[string]*sync.Mutex
+	codeLocks map[string]*codeLock
 }
 
-// lockForCode returns the mutex serialising joins that present code.
-func (h *JoinHandler) lockForCode(code string) *sync.Mutex {
+// codeLock is one per-code mutex plus its holder count. The count is
+// guarded by the handler's codeMu, not by the mutex itself.
+type codeLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockForCode returns the mutex serialising joins that present code,
+// incrementing its holder count. The caller must release it with
+// releaseCodeLock when done (after unlocking).
+func (h *JoinHandler) lockForCode(code string) *codeLock {
 	h.codeMu.Lock()
 	defer h.codeMu.Unlock()
 	if h.codeLocks == nil {
-		h.codeLocks = make(map[string]*sync.Mutex)
+		h.codeLocks = make(map[string]*codeLock)
 	}
 	l, ok := h.codeLocks[code]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &codeLock{}
 		h.codeLocks[code] = l
 	}
+	l.refs++
 	return l
+}
+
+// releaseCodeLock drops one holder reference; when the last holder
+// releases, the entry is deleted so the map does not grow by one
+// entry per distinct code ever presented.
+func (h *JoinHandler) releaseCodeLock(code string, l *codeLock) {
+	h.codeMu.Lock()
+	defer h.codeMu.Unlock()
+	l.refs--
+	if l.refs <= 0 {
+		if cur, ok := h.codeLocks[code]; ok && cur == l {
+			delete(h.codeLocks, code)
+		}
+	}
 }
 
 func (h *JoinHandler) logf(format string, args ...any) {
@@ -182,10 +207,13 @@ func (h *JoinHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Str
 	// Serialise joins presenting this code (N2): the whole
 	// check → admit → send → consume sequence runs under the
 	// per-code mutex, so a concurrent second joiner cannot slip
-	// through Check while the first is still being admitted.
+	// through Check while the first is still being admitted. The
+	// holder count is released when this handler returns, so the
+	// map entry is removed once no waiter holds the code.
 	codeMu := h.lockForCode(req.GetCode())
-	codeMu.Lock()
-	defer codeMu.Unlock()
+	codeMu.mu.Lock()
+	defer codeMu.mu.Unlock()
+	defer h.releaseCodeLock(req.GetCode(), codeMu)
 	if req.GetDeviceName() == "" {
 		return fail(errors.New("join: empty device name"))
 	}

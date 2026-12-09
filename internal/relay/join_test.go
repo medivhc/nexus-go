@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -409,6 +410,98 @@ func TestJoinCodeNotConsumedOnWriteFailure(t *testing.T) {
 		t.Fatal("expected code to be spent after the successful join")
 	} else if !strings.Contains(err.Error(), "already used") {
 		t.Fatalf("error should mention already used, got: %v", err)
+	}
+}
+
+// driveJoin runs one join exchange against handler over a net.Pipe
+// and returns the client's verdict: nil when the manager's status
+// frame says ok, the refusal error otherwise.
+func driveJoin(t *testing.T, handler *JoinHandler, peer core.PeerID, code, name string) error {
+	t.Helper()
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() {
+		defer client.Close()
+		if err := WriteFrame(client, &nexusv1.Handshake{Caps: DefaultCaps(), Version: Version, DeviceName: name}); err != nil {
+			done <- err
+			return
+		}
+		if err := WriteFrame(client, &nexusv1.JoinRequest{Code: code, DeviceName: name, Addrs: []string{"127.0.0.1:14434"}}); err != nil {
+			done <- err
+			return
+		}
+		_, err := ReadStatusFrame(client)
+		done <- err
+	}()
+	_ = handler.HandleAs(context.Background(), peer, server)
+	return <-done
+}
+
+func codeLocksLen(h *JoinHandler) int {
+	h.codeMu.Lock()
+	defer h.codeMu.Unlock()
+	return len(h.codeLocks)
+}
+
+// TestCodeLocksCleanedUp (I4, legacy 9): the per-code lock map is
+// reference-counted, so entries disappear when the last holder
+// releases — the map no longer grows by one entry per distinct code
+// ever presented. Sequential joins with distinct codes leave the map
+// empty, and a concurrent double-spend (two joiners, one code) still
+// admits exactly one device while leaving the map empty afterwards.
+func TestCodeLocksCleanedUp(t *testing.T) {
+	m := setupManager(t, 10*time.Minute)
+	handler := &JoinHandler{Store: m.store, Verifier: m.codes}
+	for _, c := range []string{"AAAAAA-AAAAAA", "BBBBBB-BBBBBB"} {
+		m.codes.Issue(c, 10*time.Minute)
+	}
+	joiner1 := newFakeTransport(t, m.hub)
+	joiner2 := newFakeTransport(t, m.hub)
+	if err := driveJoin(t, handler, joiner1.self, "AAAAAA-AAAAAA", "laptop-1"); err != nil {
+		t.Fatalf("first join: %v", err)
+	}
+	if err := driveJoin(t, handler, joiner2.self, "BBBBBB-BBBBBB", "laptop-2"); err != nil {
+		t.Fatalf("second join: %v", err)
+	}
+	if n := codeLocksLen(handler); n != 0 {
+		t.Fatalf("codeLocks has %d entries after two sequential joins, want 0", n)
+	}
+
+	// Concurrent double-spend: two joiners present the same code at
+	// once. The per-code mutex serialises them, so exactly one is
+	// admitted and the other is refused as already used.
+	m.codes.Issue("CCCCCC-CCCCCC", 10*time.Minute)
+	joiner3 := newFakeTransport(t, m.hub)
+	joiner4 := newFakeTransport(t, m.hub)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, j := range []*fakeTransport{joiner3, joiner4} {
+		wg.Add(1)
+		go func(i int, j *fakeTransport) {
+			defer wg.Done()
+			errs[i] = driveJoin(t, handler, j.self, "CCCCCC-CCCCCC", "laptop-3")
+		}(i, j)
+	}
+	wg.Wait()
+	var ok, refused int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case strings.Contains(err.Error(), "already used"):
+			refused++
+		default:
+			t.Fatalf("concurrent join error = %v, want nil or already used", err)
+		}
+	}
+	if ok != 1 || refused != 1 {
+		t.Fatalf("concurrent double-spend: %d admitted, %d refused, want 1 and 1", ok, refused)
+	}
+	waitCodeSpent(t, m.codes, "CCCCCC-CCCCCC")
+	if n := codeLocksLen(handler); n != 0 {
+		t.Fatalf("codeLocks has %d entries after the concurrent joins, want 0", n)
 	}
 }
 
