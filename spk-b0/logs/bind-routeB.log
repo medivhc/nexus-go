@@ -1,0 +1,108 @@
+===== bind route B start 2026-12-09T13:31:55Z =====
+go version go1.25.5 linux/amd64
+go 1.25.0
+	golang.org/x/mobile v0.0.0-20260821151724-5c0595f4cdbb // indirect
+--- bind WITHOUT -androidapi ---
+/home/appen/spk2-b0/bin-B/gomobile: ANDROID_NDK_HOME specifies /home/appen/android-sdk/ndk/29.0.14206865, which is unusable: unsupported API version 16 (not in 21..35)
+bind-noflag-exit=1
+noflag: NO AAR
+--- bind WITH -androidapi=24 ---
+bind-api24-exit=0
+-rw-rw-r-- 1 appen appen 6220792 12月  9 21:32 mobilebind-api24.aar
+--- AAR verify (api24 artifact; noflag too if present) ---
+== mobilebind-api24.aar
+Archive:  mobilebind-api24.aar
+  Length      Date    Time    Name
+---------  ---------- -----   ----
+      149  1980-00-00 00:00   AndroidManifest.xml
+       58  1980-00-00 00:00   proguard.txt
+    11142  1980-00-00 00:00   classes.jar
+  3555936  1980-00-00 00:00   jni/armeabi-v7a/libgojni.so
+  2777528  1980-00-00 00:00   jni/arm64-v8a/libgojni.so
+  2634868  1980-00-00 00:00   jni/x86/libgojni.so
+  2862480  1980-00-00 00:00   jni/x86_64/libgojni.so
+        0  1980-00-00 00:00   R.txt
+        0  1980-00-00 00:00   res/
+---------                     -------
+ 11842161                     9 files
+-rw-rw-r-- 1 appen appen 2777528 12月 31  1979 jni/arm64-v8a/libgojni.so
+-rw-rw-r-- 1 appen appen 3555936 12月 31  1979 jni/armeabi-v7a/libgojni.so
+-rw-rw-r-- 1 appen appen 2862480 12月 31  1979 jni/x86_64/libgojni.so
+-rw-rw-r-- 1 appen appen 2634868 12月 31  1979 jni/x86/libgojni.so
+classes/go/error.class
+classes/go/Seq$GoObject.class
+classes/go/Seq$GoRef.class
+classes/go/Seq$GoRefQueue$1.class
+classes/go/Seq$GoRefQueue.class
+classes/go/Seq$Proxy.class
+classes/go/Seq$Ref.class
+classes/go/Seq$RefMap.class
+classes/go/Seq$RefTracker.class
+classes/go/Seq.class
+classes/go/Universe$proxyerror.class
+classes/go/Universe.class
+classes/mobilebind/Mobilebind.class
+classes/mobilebind/NodeInfo.class
+--- javap mobilebind.NodeInfo
+Compiled from "NodeInfo.java"
+public final class mobilebind.NodeInfo implements go.Seq$Proxy {
+  public final int incRefnum();
+  public mobilebind.NodeInfo(java.lang.String, java.lang.String);
+  mobilebind.NodeInfo(int);
+  public final native java.lang.String getName();
+  public final native void setName(java.lang.String);
+  public final native java.lang.String getVersion();
+  public final native void setVersion(java.lang.String);
+  public native java.lang.String describe();
+  public native java.lang.String health();
+  public native void setHealth(java.lang.String);
+  public boolean equals(java.lang.Object);
+  public int hashCode();
+  public java.lang.String toString();
+  static {};
+}
+--- javap mobilebind.Mobilebind
+Compiled from "Mobilebind.java"
+public abstract class mobilebind.Mobilebind {
+  public static void touch();
+  public static native java.lang.String healthLabel(java.lang.String);
+  public static native mobilebind.NodeInfo newNodeInfo(java.lang.String, java.lang.String);
+  public static native java.lang.String ping(boolean) throws java.lang.Exception;
+  static {};
+}
+--- javap go.Universe
+Compiled from "Universe.java"
+public abstract class go.Universe {
+  public static void touch();
+  static {};
+}
+--- javap go.error
+Compiled from "error.java"
+public interface go.error {
+  public abstract java.lang.String error();
+}
+--- javap go.Seq
+Compiled from "Seq.java"
+public class go.Seq {
+  public static final go.Seq$Ref nullRef;
+  static final go.Seq$RefTracker tracker;
+  public static void setContext(android.content.Context);
+  public static void touch();
+  static native void setContext(java.lang.Object);
+  public static void incRefnum(int);
+  public static int incRef(java.lang.Object);
+  public static int incGoObjectRef(go.Seq$GoObject);
+  public static void trackGoRef(int, go.Seq$GoObject);
+  public static go.Seq$Ref getRef(int);
+  public static native void incGoRef(int, go.Seq$GoObject);
+  static native void destroyRef(int);
+  static void decRef(int);
+  static java.util.logging.Logger access$000();
+  static {};
+}
+aapt2 minSdk check: UNAVAILABLE
+--- quick gates with fixed adapter ---
+build-exit=0
+ok  	github.com/medivhc/nexus-go/mobilebind	0.001s
+count10-exit=0
+===== bind route B done 2026-12-09T13:32:02Z =====
