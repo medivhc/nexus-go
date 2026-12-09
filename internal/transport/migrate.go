@@ -103,13 +103,16 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 		// N2: the closed re-check and the path.Close() call are one
 		// critical section under c.mu — the same mutex Close drains
 		// extraTransports under, after its Swap(true) and after
-		// qc.CloseWithError returns. A local Close landing between
-		// the check and the call can no longer slip through: either
-		// it swapped first (the re-check sees closed) or its drain
-		// waits for this section to finish. Holding c.mu across
-		// path.Close() cannot deadlock: Close takes c.mu only after
-		// qc.CloseWithError returns, and path.Close() never calls
-		// back into quicConn.
+		// qc.CloseWithError returns. The lock narrows the window
+		// to a single path.Close() call: a local Close either
+		// swapped first (the re-check sees closed) or its drain
+		// waits for this section to finish. What the lock cannot
+		// close — a peer close landing between the check and the
+		// call — is contained by closePathSafe's recover below,
+		// which reports the path dead instead of panicking.
+		// Holding c.mu across path.Close() cannot deadlock: Close
+		// takes c.mu only after qc.CloseWithError returns, and
+		// path.Close() never calls back into quicConn.
 		c.mu.Lock()
 		closed := c.closed.Load()
 		if !closed {

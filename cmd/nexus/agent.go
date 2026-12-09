@@ -74,6 +74,12 @@ Ask the owner something (blocks until answered, or --timeout):
   nexus agent questions                # what is still waiting
   nexus agent answer q-<id> yes        # from another terminal
 
+A waiting ask does not survive a daemon restart: it exits with
+"unavailable: unexpected EOF" and must be re-run (as a new
+question). The original question stays pending and can still be
+answered with nexus agent answer <qid>; the answer is stored, but
+the exited waiter never sees it.
+
 Flags for submit:
   --tools <a,b>     declared tools, comma-separated
                     (default: terminal_exec)

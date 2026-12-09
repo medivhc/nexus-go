@@ -107,6 +107,15 @@
 // channel (the manager dial-out pattern) is a named follow-up, not
 // a V1 claim.
 //
+// V1 limitation: a waiting ask does not survive a daemon restart —
+// the waiter exits with "unavailable: unexpected EOF" and the ask
+// must be re-run (the re-run asks again as a new question, with a
+// new id). The original question stays pending in its file and can
+// still be answered with `nexus agent answer <qid>`; the answer is
+// stored, but the exited waiter never sees it. (Fix deferred: the
+// client generating the question id, or a re-attach path — a
+// protocol change, not a V1 fix.)
+//
 // # MCP compatibility layer (R76)
 //
 // MCP is a compatibility layer on top of AgentService, not a second

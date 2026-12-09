@@ -251,7 +251,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			failReasons = failReasons[:keep]
 			if len(failTimes) >= acceptPressureMin && now.Sub(lastPressureLog) >= acceptPressureWindow {
 				lastPressureLog = now
-				var superseded, timeout, reset, unreachable, other int
+				var superseded, timeout, reset, refused, unreachable, other int
 				for _, r := range failReasons {
 					switch r {
 					case "superseded":
@@ -260,14 +260,16 @@ func (s *Server) Serve(ctx context.Context) error {
 						timeout++
 					case "reset":
 						reset++
+					case "refused":
+						refused++
 					case "unreachable":
 						unreachable++
 					default:
 						other++
 					}
 				}
-				s.logf("accept pressure: %d failed accepts in %s (superseded=%d timeout=%d reset=%d unreachable=%d other=%d) — inbound handshakes exceed the serial Accept drain; dialers may see CONNECTION_REFUSED",
-					len(failTimes), acceptPressureWindow, superseded, timeout, reset, unreachable, other)
+				s.logf("accept pressure: %d failed accepts in %s (superseded=%d timeout=%d reset=%d refused=%d unreachable=%d other=%d) — inbound handshakes exceed the serial Accept drain; dialers may see CONNECTION_REFUSED",
+					len(failTimes), acceptPressureWindow, superseded, timeout, reset, refused, unreachable, other)
 			}
 			select {
 			case <-ctx.Done():

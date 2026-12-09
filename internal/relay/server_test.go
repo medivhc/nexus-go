@@ -151,6 +151,52 @@ func TestServeAcceptPressureLogs(t *testing.T) {
 	}
 }
 
+// TestServeAcceptPressureLogsRefused (I5-B4, M-2): a burst of refused
+// accepts is counted under its own refused= bucket, not lumped into
+// other= — ClassifyDialError returns "refused" for these errors, so
+// the pressure line's switch must have a case for it.
+func TestServeAcceptPressureLogsRefused(t *testing.T) {
+	hub := newFakeHub()
+	tr := newFakeTransport(t, hub)
+	addr := mustAddr("127.0.0.1:14484")
+	if err := tr.Listen(addr); err != nil {
+		t.Fatal(err)
+	}
+	root := newRootKey(t)
+	store := newMemStore(tr.self, tr.priv, root)
+	lg := &testLogger{}
+	failErr := errors.New("transport: accept handshake: read handshake: dial tcp 10.0.0.1:4433: connect: connection refused")
+	flaky := &alwaysFailAcceptTransport{Transport: tr, failErr: failErr}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := &Server{Transport: flaky, Store: store, Self: tr.self, Logger: lg}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ctx) }()
+	t.Cleanup(func() { _ = tr.Close() })
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if strings.Contains(lg.String(), "accept pressure:") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no accept-pressure line in 10s, log so far: %q", lg.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := lg.String(); !strings.Contains(got, "refused=10") {
+		t.Fatalf("pressure line lacks refused=10: %q", got)
+	}
+	if got := lg.String(); !strings.Contains(got, "other=0") {
+		t.Fatalf("pressure line lacks other=0 (refused must not fall into other): %q", got)
+	}
+	select {
+	case err := <-serveErr:
+		t.Fatalf("Serve returned early: %v", err)
+	default:
+	}
+}
+
 // TestRevokedPeerConnectionRefused (M2): a revoked peer's connection is
 // closed in handleConn before any stream is served, so its join fails
 // even though the QUIC-level dial itself succeeds.

@@ -547,6 +547,26 @@ func (r *Runner) checkPeerDial(ctx context.Context, roster []core.Device) []Chec
 
 // checkClock sanity-checks the local clock against roster LastSeen values:
 // a LastSeen more than an hour in the future means somebody's clock is off.
+//
+// How to trigger this branch on real hardware (§8.4, verified I5-A2):
+// set the checking member's clock back 90 minutes (disable NTP first so
+// the skew sticks, restore the clock right after; the skew window is
+// ~30s), then run `nexus doctor`: it reports "LastSeen is more than 1h
+// in the future" (6 passed, 1 warning); restoring the clock self-heals
+// to 7/7 within a minute. Trigger script:
+// ~/workspace/nexus-go-rewrite/i5a2-clock-trigger.sh.
+//
+// Freshness premise: LastSeen is stamped by the manager's clock at join
+// (internal/relay/join.go:239) and saved verbatim by the member
+// (join.go:826, never re-stamped on sync), so the check compares the
+// roster's LastSeen against the checker's local now. The skew must
+// therefore be on the checker (member) relative to the manager —
+// dialing the manager's clock back re-stamps LastSeen and masks the
+// branch. The roster file is also only refreshed on a roster version
+// change, so a stale LastSeen (hours old) stays in the past even after
+// a 90-minute dial-back and the check will not fire: re-test only with
+// a fresh LastSeen (a roster version change or a new join within
+// ~30 minutes), or compute the dial-back from the LastSeen age + 1h.
 func (r *Runner) checkClock(roster []core.Device) Check {
 	const name = "clock"
 	if roster == nil {
