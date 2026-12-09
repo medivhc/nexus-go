@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -248,12 +249,16 @@ func cmdDaemon(args []string) error {
 	// signed connection config it holds, read fresh from disk per
 	// request, so `nexus connconfig issue` takes effect without a
 	// daemon restart. Members serve nothing (no file on disk).
+	// The read-error log is deduplicated with the poller's (N4):
+	// a corrupt file would otherwise log once per member pull.
+	connConfigLog := &connConfigErrorLog{}
 	srv.ConnConfig = func() *relay.SignedConnectionConfig {
 		signed, err := relay.LoadSignedConnConfig(dir)
 		if err != nil {
-			logger.Printf("connection config: read %s: %v (serving none)", relay.ConnConfigFileName, err)
+			connConfigLog.logReadError(logger, err)
 			return nil
 		}
+		connConfigLog.noteReadOK(logger)
 		return signed
 	}
 	pool := relay.NewPool(adapted, store, self)
@@ -576,7 +581,7 @@ func cmdDaemon(args []string) error {
 	// without a restart. On a member the file only changes when the
 	// syncer persists a received config, so the poll is a no-op
 	// there (a version that is not newer is skipped).
-	go applyConnConfigPoller(ctx, dir, pool, logger)
+	go applyConnConfigPoller(ctx, dir, pool, logger, connConfigLog)
 	if _, err := store.Root(); err != nil {
 		channel := &relay.ControlChannel{
 			Transport: adapted,
@@ -604,11 +609,73 @@ func cmdDaemon(args []string) error {
 	return err
 }
 
+// connConfigErrorLog deduplicates repeated connection-config failure
+// logs (I5-A2, review N4): a corrupt or badly-signed connconfig.json
+// used to log one line per 10s poll tick — and once per member pull
+// via the server's ConnConfig closure — forever. The broken-ness is
+// never swallowed: the first occurrence logs loudly, a *different*
+// failure logs again, and recovery logs once. The current state stays
+// queryable at any time via `nexus connconfig show`, which reads the
+// same file and reports the same error. One instance is shared by the
+// poller and the ConnConfig closure (different goroutines); the mutex
+// makes that safe.
+type connConfigErrorLog struct {
+	mu       sync.Mutex
+	readErr  string // "" = last read was fine (or nothing reported yet)
+	applyErr string // keyed by version+error; "" = last apply was fine
+}
+
+// logReadError records a connconfig.json read failure, logging it only
+// when it differs from the last one already reported.
+func (l *connConfigErrorLog) logReadError(logger *log.Logger, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if msg := err.Error(); msg != l.readErr {
+		l.readErr = msg
+		logger.Printf("connection config: read %s: %v (serving none / keeping the default policy)", relay.ConnConfigFileName, err)
+	}
+}
+
+// noteReadOK clears a previously reported read failure and logs the
+// recovery once, so an operator watching the log sees the config come
+// back — the counterpart of the first failure line.
+func (l *connConfigErrorLog) noteReadOK(logger *log.Logger) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.readErr != "" {
+		l.readErr = ""
+		logger.Printf("connection config: readable again (previous read error cleared)")
+	}
+}
+
+// logApplyError records a config-apply failure, logging it only when
+// it differs from the last one already reported.
+func (l *connConfigErrorLog) logApplyError(logger *log.Logger, version uint64, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if msg := fmt.Sprintf("v%d: %v", version, err); msg != l.applyErr {
+		l.applyErr = msg
+		logger.Printf("connection config: apply v%d failed: %v", version, err)
+	}
+}
+
+// noteApplied clears a previously reported apply failure and logs the
+// successful apply (once per version: the poller only calls this when
+// a strictly newer version applied).
+func (l *connConfigErrorLog) noteApplied(logger *log.Logger, signed *relay.SignedConnectionConfig) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.applyErr = ""
+	logger.Printf("connection config: applied v%d (%d relay(s) allowed, transit=%v, max-hops=%d)", signed.Config.Version, len(signed.Config.Relays), signed.Config.TransitAllowed, signed.Config.MaxHopsEffective())
+}
+
 // applyConnConfigPoller re-reads connconfig.json every 10s and applies
 // newer versions to the pool (R126 live reload for the manager's
 // CLI-issued configs). A version that is not newer is the steady
-// state, not an error; any other apply failure is logged loudly.
-func applyConnConfigPoller(ctx context.Context, dir string, pool *relay.PoolImpl, logger *log.Logger) {
+// state, not an error; any other apply failure is logged loudly —
+// once per distinct failure (see connConfigErrorLog), not once per
+// tick.
+func applyConnConfigPoller(ctx context.Context, dir string, pool *relay.PoolImpl, logger *log.Logger, elog *connConfigErrorLog) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -616,24 +683,32 @@ func applyConnConfigPoller(ctx context.Context, dir string, pool *relay.PoolImpl
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			signed, err := relay.LoadSignedConnConfig(dir)
-			if err != nil {
-				logger.Printf("connection config: read %s: %v", relay.ConnConfigFileName, err)
-				continue
-			}
-			if signed == nil || signed.Config.Version <= pool.ConnectionConfig().Version {
-				continue
-			}
-			if err := pool.ApplyConnectionConfig(*signed); err != nil {
-				if errors.Is(err, relay.ErrConnConfigNotNewer) {
-					continue // a syncer apply landed first; steady state
-				}
-				logger.Printf("connection config: apply v%d failed: %v", signed.Config.Version, err)
-				continue
-			}
-			logger.Printf("connection config: applied v%d (%d relay(s) allowed, transit=%v, max-hops=%d)", signed.Config.Version, len(signed.Config.Relays), signed.Config.TransitAllowed, signed.Config.MaxHopsEffective())
+			pollConnConfigOnce(dir, pool, logger, elog)
 		}
 	}
+}
+
+// pollConnConfigOnce is one applyConnConfigPoller tick, extracted so
+// the log-once behaviour is unit-testable without waiting out the 10s
+// ticker (see TestPollConnConfigOnceLogsCorruptFileOnce).
+func pollConnConfigOnce(dir string, pool *relay.PoolImpl, logger *log.Logger, elog *connConfigErrorLog) {
+	signed, err := relay.LoadSignedConnConfig(dir)
+	if err != nil {
+		elog.logReadError(logger, err)
+		return
+	}
+	elog.noteReadOK(logger)
+	if signed == nil || signed.Config.Version <= pool.ConnectionConfig().Version {
+		return
+	}
+	if err := pool.ApplyConnectionConfig(*signed); err != nil {
+		if errors.Is(err, relay.ErrConnConfigNotNewer) {
+			return // a syncer apply landed first; steady state
+		}
+		elog.logApplyError(logger, signed.Config.Version, err)
+		return
+	}
+	elog.noteApplied(logger, signed)
 }
 
 // parsePortFlag parses a --<name> <port> daemon flag value.

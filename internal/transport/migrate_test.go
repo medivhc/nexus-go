@@ -70,7 +70,7 @@ func echoConn(t *testing.T, c Conn) {
 // TestMigrateSwitchesPathKeepsStream (legacy 10): after AddPath+Probe+
 // Switch to a second loopback address, a new stream on the same
 // connection still echoes — the session survives the migration — and
-// the connection's local address is the new one.
+// the server sees the client on the new egress address.
 func TestMigrateSwitchesPathKeepsStream(t *testing.T) {
 	requireRealUDP(t)
 	srvCreds := newTestCredentials(t)
@@ -138,7 +138,6 @@ func TestMigrateSwitchesPathKeepsStream(t *testing.T) {
 		}
 	}
 
-	before := cliConn.LocalAddr().String()
 	ping("ping-1")
 	// Migrate to a second loopback address (127.0.0.2, port 0).
 	newLocal := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 2}), 0)
@@ -150,19 +149,27 @@ func TestMigrateSwitchesPathKeepsStream(t *testing.T) {
 		t.Fatalf("Migrate bound %s, want 127.0.0.2:*", bound)
 	}
 	// quic-go applies the switch in the connection run loop
-	// (ShouldSwitchPath), so LocalAddr follows asynchronously:
-	// poll until the client reports the new egress and the server
-	// sees the client on it (the SPK-1 ground truth), instead of
-	// asserting immediately after Switch returns.
+	// (ShouldSwitchPath), so the new path becomes visible
+	// asynchronously: poll until the server sees the client on the
+	// new egress (the SPK-1 ground truth), instead of asserting
+	// immediately after Switch returns.
+	// NOTE (I5-A2, review (a)): do NOT poll cliConn.LocalAddr()
+	// here. quic-go's Conn.LocalAddr() reads c.conn with no lock
+	// while switchToNewPath reassigns it in the run loop, so
+	// polling it across the switch window is a data race inside
+	// quic-go (v0.54.0 connection.go:2639 vs :791; v0.66.0 same
+	// pattern, so upgrading would not fix it). The server side
+	// never switches paths — c.conn is only reassigned in
+	// switchToNewPath — so its RemoteAddr is race-free and is the
+	// ground truth for "migration visible".
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		after := cliConn.LocalAddr().String()
 		peerSeen := srvConn.RemoteAddr().String()
-		if strings.HasPrefix(after, "127.0.0.2:") && strings.HasPrefix(peerSeen, "127.0.0.2:") {
+		if strings.HasPrefix(peerSeen, "127.0.0.2:") {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("migration not visible: client LocalAddr %s (was %s), server sees %s, want 127.0.0.2:*", after, before, peerSeen)
+			t.Fatalf("migration not visible: server sees %s, want 127.0.0.2:*", peerSeen)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
