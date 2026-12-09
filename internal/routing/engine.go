@@ -21,7 +21,10 @@
 //     are not listening; the reserved hand-off port 18081 (B8) can
 //     never be published.
 //
-// Explicitly NOT in I4 (deferred to I5): TUN (R43/R91).
+// I5 (B3): TUN (R43/R91) landed — see tun.go: the TUN device
+// (internal/platform/tun), the forwarding manager, and the
+// mesh/egress legs. Explain knows TUN-network destinations (see
+// ExplainWithApp) and doctor checks the TUN interface (R149).
 //
 // Trust model (SCOPE §2): inside the network there are no gates. The
 // only admission checks here are roster membership + revocation, which
@@ -1028,6 +1031,29 @@ func (e *Engine) ExplainWithApp(app, dst string) (RouteExplanation, error) {
 		}, nil
 	}
 	if ip, err := netip.ParseAddr(dst); err == nil {
+		if TUNNetwork.Contains(ip) {
+			// A TUN-network address belongs to a roster
+			// device (or to us): the packet goes through the
+			// TUN device and the mesh, direct to that device.
+			// No proto change: Via stays "direct"/"blocked",
+			// the TUN leg is named in the Reason.
+			if ip == TUNAddressFor(e.Self) {
+				return RouteExplanation{
+					Destination: dst, Via: "direct",
+					Reason: "this device's TUN address: delivered locally through the TUN device",
+				}, nil
+			}
+			if dev, ok := e.deviceByTUNAddr(ip); ok {
+				return RouteExplanation{
+					Destination: dst, Via: "direct",
+					Reason: fmt.Sprintf("TUN address of roster device %q: via the TUN device (100.64.0.0/10) to that device", dev.Name),
+				}, nil
+			}
+			return RouteExplanation{
+				Destination: dst, Via: "blocked",
+				Reason: fmt.Sprintf("TUN address %s belongs to no roster device (TUN addresses are derived from PeerIDs; the owner is not in the network)", ip),
+			}, nil
+		}
 		_ = ip
 		return RouteExplanation{
 			Destination: dst, Via: "direct",

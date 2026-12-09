@@ -30,7 +30,7 @@ import (
 
 func init() { Register("daemon", cmdDaemon) }
 
-const daemonUsage = `usage: nexus daemon [--listen :4433] [--socks-port 1080] [--http-port 8080] [--internal-port 18081] [--upstream-socks5 host:port] [--policy-file path]
+const daemonUsage = `usage: nexus daemon [--listen :4433] [--socks-port 1080] [--http-port 8080] [--internal-port 18081] [--upstream-socks5 host:port] [--policy-file path] [--tun on|off]
 
 Start the daemon: listen for QUIC connections and serve the network.
 
@@ -40,6 +40,19 @@ Start the daemon: listen for QUIC connections and serve the network.
   --internal-port <port>  internal SOCKS5 hand-off port (default 18081, reserved)
   --upstream-socks5 <hp>  upstream SOCKS5 for public UDP / via rules (R111)
   --policy-file <path>    JSON policy bundle (rules + exits + constraints) applied at start (R125)
+  --tun <on|off>          TUN virtual interface (default on; Linux only, needs CAP_NET_ADMIN)
+  --tun-name <name>       TUN interface name (default nexus0)
+
+TUN (R43/R91, full node): with --tun on (the default) the daemon
+brings up the nexus0 interface with this node's TUN address
+(100.64.0.0/10, derived from its PeerID) and forwards UDP that
+arrives through it — to the owning peer over a QUIC datagram when
+the destination is another TUN address, or out this node's egress
+otherwise. TUN is best-effort: when it cannot come up (no
+privilege, unsupported platform, --tun off) the daemon logs the
+reason loudly and keeps serving QUIC without TUN, and daemon.json
+records tun_ok=false so nexus doctor says so instead of claiming
+a TUN interface that does not exist.
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
 control dispatcher (join, roster-sync, roster-notice by op byte; an
@@ -110,7 +123,10 @@ func (v joinCodeVerifier) ConsumeCode(code string) error {
 // it runs. Format is owned by internal/doctor (see its package doc).
 // EntryOK/EntryError record the unified entry's start outcome
 // (遗留 22): a daemon whose entry failed to bind must not look like
-// one that is listening.
+// one that is listening. Tun* records the TUN interface's start
+// outcome (R43/R149): TunOK nil means TUN was not reported (never
+// happens for this daemon — it always reports), false means TUN is
+// down with the reason in TunError.
 type daemonStatus struct {
 	PID           int    `json:"pid"`
 	Version       string `json:"version"`
@@ -119,9 +135,24 @@ type daemonStatus struct {
 	ControlAddr   string `json:"control_addr"`
 	EntryOK       bool   `json:"entry_ok"`
 	EntryError    string `json:"entry_error,omitempty"`
+	TunName       string `json:"tun_name,omitempty"`
+	TunAddr       string `json:"tun_addr,omitempty"`
+	TunOK         *bool  `json:"tun_ok,omitempty"`
+	TunError      string `json:"tun_error,omitempty"`
 }
 
-func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryErr string) (string, error) {
+// daemonTUNStatus is the TUN half of daemonStatus, built by
+// cmdDaemon before writeDaemonStatus runs.
+type daemonTUNStatus struct {
+	Name  string
+	Addr  string
+	OK    *bool
+	Error string
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryErr string, tun daemonTUNStatus) (string, error) {
 	st := daemonStatus{
 		PID:           os.Getpid(),
 		Version:       version,
@@ -130,6 +161,10 @@ func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryE
 		ControlAddr:   controlAddr,
 		EntryOK:       entryOK,
 		EntryError:    entryErr,
+		TunName:       tun.Name,
+		TunAddr:       tun.Addr,
+		TunOK:         tun.OK,
+		TunError:      tun.Error,
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
@@ -151,7 +186,7 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFlags(flags, "listen", "socks-port", "http-port", "internal-port", "upstream-socks5", "policy-file"); err != nil {
+	if err := checkFlags(flags, "listen", "socks-port", "http-port", "internal-port", "upstream-socks5", "policy-file", "tun", "tun-name"); err != nil {
 		return err
 	}
 	listen := flags["listen"]
@@ -191,6 +226,28 @@ func cmdDaemon(args []string) error {
 		return err
 	}
 	policyFilePath := flags["policy-file"]
+
+	// --tun on|off (default on): "off" disables the TUN interface
+	// outright; anything else means on (an invalid value is a
+	// usage error, not a silent default).
+	tunOff := false
+	switch v := flags["tun"]; v {
+	case "", "on", "true", "1":
+	case "off", "false", "0":
+		tunOff = true
+	default:
+		return fmt.Errorf("bad --tun %q: want on or off", v)
+	}
+	// --tun-name (default nexus0): the interface name. Two
+	// daemons on one host (dev / test setups) need distinct
+	// names, or the second Start fails on the taken name.
+	tunName := flags["tun-name"]
+	if tunName == "" {
+		tunName = routing.TUNInterfaceName
+	}
+	if len(tunName) >= 16 {
+		return fmt.Errorf("bad --tun-name %q: interface names are at most 15 bytes", tunName)
+	}
 
 	store, err := identity.DefaultStore()
 	if err != nil {
@@ -445,6 +502,37 @@ func cmdDaemon(args []string) error {
 	}
 	dispatcher := &routing.ServiceDispatcher{Engine: engine, Logger: logger}
 	srv.ServiceHandler = dispatcher.Handle
+
+	// TUN (R43/R91, full node): bring up the TUN interface and
+	// wire inbound QUIC datagrams to the manager. Best-effort,
+	// like the entry: a failure is logged loudly and recorded in
+	// daemon.json (tun_ok=false), and the daemon keeps serving
+	// QUIC without TUN. The DatagramHandler is wired only after
+	// Start succeeds, so a manager without a live device never
+	// accepts mesh datagrams; Stop runs on shutdown via the
+	// defer below.
+	var tunStatus daemonTUNStatus
+	switch {
+	case tunOff:
+		tunStatus = daemonTUNStatus{OK: boolPtr(false), Error: "TUN disabled with --tun off"}
+	case !routing.TUNSupported():
+		tunStatus = daemonTUNStatus{OK: boolPtr(false), Error: "TUN is not supported on this platform (macOS needs a Network Extension, Windows needs a wintun driver install; see R146)"}
+	default:
+		tunMgr := routing.NewTUNManager(engine, routing.TUNConfig{Name: tunName, Logger: logger})
+		if err := tunMgr.Start(); err != nil {
+			logger.Printf("tun: interface did not come up: %v (daemon keeps serving QUIC without TUN)", err)
+			tunStatus = daemonTUNStatus{OK: boolPtr(false), Error: err.Error()}
+		} else {
+			// Wire the handler only on a live device: a
+			// manager without a TUN interface must not accept
+			// mesh datagrams it cannot inject or answer.
+			srv.DatagramHandler = tunMgr.HandleDatagram
+			defer tunMgr.Stop()
+			tunStatus = daemonTUNStatus{Name: tunMgr.InterfaceName(), Addr: tunMgr.SelfAddr().String(), OK: boolPtr(true)}
+			logger.Printf("tun: interface %s up (%s, mtu %d)", tunMgr.InterfaceName(), tunMgr.SelfAddr(), routing.TUNMTU)
+		}
+	}
+
 	entry := routing.NewEntry(engine, entryCfg)
 	// Rule changes (SetRule / policy apply / rollback) reload the
 	// mihomo entry live; a failed reload is logged loudly, never
@@ -549,7 +637,7 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("control plane loopback: %w", err)
 	}
 	srv.ControlHTTP = ctrlSrv.ServeStream
-	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr, entryOK, entryErr)
+	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr, entryOK, entryErr, tunStatus)
 	if err != nil {
 		return fmt.Errorf("write daemon status: %w", err)
 	}

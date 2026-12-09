@@ -118,6 +118,18 @@ type Server struct {
 	// streams) and may run long: an attach lives as long as the
 	// client stays attached.
 	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
+	// DatagramHandler, when set, receives QUIC datagrams (RFC 9221)
+	// arriving on accepted direct connections (R91 TUN mesh leg:
+	// the routing TUN manager). It runs on a dedicated goroutine
+	// per connection, with a copy of each datagram, and must never
+	// block: a slow handler stalls that connection's datagram pump
+	// only, not the stream loop. Admission is the handler's job
+	// (the TUN manager checks roster membership + revocation) —
+	// the relay only routes, it never admits. Relayed connections
+	// never reach this hook: their datagrams do not exist (I4),
+	// so only direct peers can send datagrams. When unset, inbound
+	// datagrams are not read at all.
+	DatagramHandler func(ctx context.Context, peer core.PeerID, payload []byte)
 	// Rendezvous is the hole-punch coordination registry (R130, op
 	// 0x07). Nil means a fresh registry is created by init().
 	Rendezvous *RendezvousRegistry
@@ -308,6 +320,14 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 		// time it dials (TerminatePeers).
 		s.trackConn(peer, conn)
 		defer s.untrackConn(peer, conn)
+		// Datagram pump (R91): when a handler is wired, one
+		// goroutine reads this connection's QUIC datagrams for
+		// as long as the connection lives. It runs beside the
+		// AcceptStream loop, never in it: a datagram-heavy peer
+		// must not stall stream dispatch.
+		if s.DatagramHandler != nil {
+			go s.pumpDatagrams(ctx, conn, peer)
+		}
 		// A connection from the manager is a pull opportunity
 		// (I2-TASK.md §1): the syncer re-checks the roster version
 		// on it. Async, so a slow pull never stalls this loop.
@@ -321,6 +341,24 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 			return
 		}
 		go s.handleStream(ctx, conn, stream)
+	}
+}
+
+// pumpDatagrams reads QUIC datagrams from one accepted connection
+// until the connection closes (ReceiveDatagram errors) or ctx ends,
+// handing a copy of each to the DatagramHandler. The copy matters:
+// a handler may retain the payload past the call, and the
+// transport reuses no buffer it must not outlive — copying is the
+// cheap, obviously-correct contract.
+func (s *Server) pumpDatagrams(ctx context.Context, conn Conn, peer core.PeerID) {
+	for {
+		payload, err := conn.ReceiveDatagram(ctx)
+		if err != nil {
+			return
+		}
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		s.DatagramHandler(ctx, peer, cp)
 	}
 }
 
