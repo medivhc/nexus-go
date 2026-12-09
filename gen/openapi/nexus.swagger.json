@@ -647,6 +647,72 @@
         ]
       }
     },
+    "/nexus.v1.RoutingService/ListPaths": {
+      "post": {
+        "summary": "ListPaths returns this node's paths to roster devices (I4, P1).",
+        "operationId": "RoutingService_ListPaths",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListPathsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListPathsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/ListRelays": {
+      "post": {
+        "summary": "ListRelays returns the relay pool with last probe results (I4, P2).",
+        "operationId": "RoutingService_ListRelays",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListRelaysResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListRelaysRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
     "/nexus.v1.RoutingService/ListRules": {
       "post": {
         "summary": "ListRules returns the routing rules in priority order.",
@@ -1394,6 +1460,47 @@
         }
       }
     },
+    "v1ListPathsRequest": {
+      "type": "object",
+      "properties": {
+        "peerId": {
+          "type": "string",
+          "format": "byte",
+          "description": "Empty = this node to every roster device; set = only to that device."
+        }
+      }
+    },
+    "v1ListPathsResponse": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Path"
+          }
+        },
+        "localViewOnly": {
+          "type": "boolean",
+          "description": "Local view only: the server can only measure paths it initiates.\nCross-pairs (other devices talking to each other) are not in this\nresponse; a missing row means \"not measured from here\", never \"down\"."
+        }
+      }
+    },
+    "v1ListRelaysRequest": {
+      "type": "object"
+    },
+    "v1ListRelaysResponse": {
+      "type": "object",
+      "properties": {
+        "relays": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1RelayStatus"
+          }
+        }
+      }
+    },
     "v1ListRulesRequest": {
       "type": "object"
     },
@@ -1515,6 +1622,36 @@
     },
     "v1PutSecretResponse": {
       "type": "object"
+    },
+    "v1RelayStatus": {
+      "type": "object",
+      "properties": {
+        "peerId": {
+          "type": "string",
+          "format": "byte"
+        },
+        "addrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "title": "candidate addresses (string form)"
+        },
+        "lastRttMs": {
+          "type": "string",
+          "format": "int64",
+          "title": "last probe RTT, 0 = never probed"
+        },
+        "lastProbeUnix": {
+          "type": "string",
+          "format": "int64",
+          "title": "last probe time, 0 = never probed"
+        },
+        "online": {
+          "type": "boolean",
+          "title": "roster online bit (last known state, not a probe verdict)"
+        }
+      }
     },
     "v1ResizeRequest": {
       "type": "object",

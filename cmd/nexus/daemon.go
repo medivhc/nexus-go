@@ -289,7 +289,7 @@ func cmdDaemon(args []string) error {
 	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
 	ctrlSrv.RegisterTerminal(control.NewTerminalService(termMgr))
 	ctrlSrv.RegisterDirectory(control.NewDirectoryService(engine))
-	ctrlSrv.RegisterRouting(control.NewRoutingService(engine))
+	ctrlSrv.RegisterRouting(control.NewRoutingService(engine).WithPaths(adapted, pool, store))
 	doctorRunner, err := doctor.NewRunner(doctor.Options{
 		HomeDir:   dir,
 		Store:     store,

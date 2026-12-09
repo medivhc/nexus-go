@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package nexus.v1;
 
+import "nexus/v1/common.proto";
+
 option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
 
 // RoutingService: routing rules, route explanation and simulation (M5).
@@ -14,6 +16,10 @@ service RoutingService {
   rpc ExplainRoute(ExplainRouteRequest) returns (ExplainRouteResponse);
   // Simulate computes the impact of a rule before it is applied (R110).
   rpc Simulate(SimulateRequest) returns (SimulateResponse);
+  // ListPaths returns this node's paths to roster devices (I4, P1).
+  rpc ListPaths(ListPathsRequest) returns (ListPathsResponse);
+  // ListRelays returns the relay pool with last probe results (I4, P2).
+  rpc ListRelays(ListRelaysRequest) returns (ListRelaysResponse);
 }
 
 // Rule: app x domain/CIDR cross rule with a four-layer priority (R150).
@@ -64,4 +70,31 @@ message SimulateRequest {
 message SimulateResponse {
   repeated string affected = 1;
   string summary = 2;
+}
+
+message ListPathsRequest {
+  // Empty = this node to every roster device; set = only to that device.
+  bytes peer_id = 1;
+}
+
+message ListPathsResponse {
+  repeated Path paths = 1;
+  // Local view only: the server can only measure paths it initiates.
+  // Cross-pairs (other devices talking to each other) are not in this
+  // response; a missing row means "not measured from here", never "down".
+  bool local_view_only = 2;
+}
+
+message ListRelaysRequest {}
+
+message ListRelaysResponse {
+  repeated RelayStatus relays = 1;
+}
+
+message RelayStatus {
+  bytes peer_id = 1;
+  repeated string addrs = 2; // candidate addresses (string form)
+  int64 last_rtt_ms = 3; // last probe RTT, 0 = never probed
+  int64 last_probe_unix = 4; // last probe time, 0 = never probed
+  bool online = 5; // roster online bit (last known state, not a probe verdict)
 }
