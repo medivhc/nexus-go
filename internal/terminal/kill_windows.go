@@ -19,3 +19,9 @@ func killProcessGroup(pid int) error {
 	}
 	return p.Kill()
 }
+
+// hangupProcessGroup has no Windows equivalent: there is no SIGHUP
+// and no process group, so the graceful close is just the master
+// close (see ptySession.Hangup). A Windows process may survive it;
+// Kill is the reliable path there.
+func hangupProcessGroup(pid int) error { return nil }

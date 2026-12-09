@@ -21,10 +21,23 @@ import (
 func init() {
 	Register("terminal", cmdTerminal)
 	Register("attach", cmdAttach)
+	Register("close-session", cmdCloseSession)
 }
+
+const closeSessionUsage = `usage: nexus close-session <id> [--kill]
+   or: nexus terminal --close <id> [--kill]
+
+End a session by id. Without --kill the close is graceful: the
+session's process gets SIGHUP (like hanging up the terminal) and
+exits if it honours it; a process that ignores SIGHUP keeps running,
+and --kill ends it (SIGKILL to its process group). Either way the
+session keeps its scrollback — re-attach to read it. Closing a
+session on another device closes it on that device's daemon.
+`
 
 const terminalUsage = `usage: nexus terminal <device> [--command <cmd>]
    or: nexus terminal --attach <id>
+   or: nexus terminal --close <id> [--kill]
 
 Open an interactive terminal session on a device and attach to it
 (R05, R06). The session lives in the daemon, not in this CLI process:
@@ -34,6 +47,8 @@ still there.
   <device>        device name from nexus devices (empty means this device)
   --command <cmd> command to run in the session (default: your shell)
   --attach <id>   attach to an existing session instead of opening one
+  --close <id>    end a session instead of opening one (see
+                  nexus close-session --help); --kill forces it
 
 Opening a session ALWAYS opens a new one: nexus terminal never
 reuses an existing session, even one running the same command on the
@@ -88,9 +103,35 @@ func cmdTerminal(args []string) error {
 		fmt.Print(terminalUsage)
 		return nil
 	}
-	pos, flags, err := parseMixedArgs(args)
+	// --kill is a bare boolean flag; parseMixedArgs expects every
+	// flag to carry a value, so strip it before parsing (the
+	// --refresh pattern from devices.go).
+	kill := false
+	rest := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--kill" {
+			kill = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	pos, flags, err := parseMixedArgs(rest)
 	if err != nil {
 		return err
+	}
+	// --close ends a session instead of opening one.
+	if id := flags["close"]; id != "" {
+		if len(pos) != 0 {
+			return fmt.Errorf("usage: nexus terminal --close <id> [--kill] (no device with --close)")
+		}
+		c, err := control.DialLocal()
+		if err != nil {
+			return err
+		}
+		return closeSession(c.Terminal, id, kill)
+	}
+	if kill {
+		return fmt.Errorf("usage: --kill only applies with --close (see nexus close-session --help)")
 	}
 	// --attach reuses an existing session; anything else always
 	// opens a new one (see the usage text: opening never reuses).
@@ -141,6 +182,56 @@ func cmdAttach(args []string) error {
 	}
 	client := c.Terminal
 	return attachLoop(client, pos[0])
+}
+
+// cmdCloseSession ends a session by id (see closeSessionUsage). The
+// kill flag is a bare boolean, stripped before parseMixedArgs like
+// --refresh in devices.go.
+func cmdCloseSession(args []string) error {
+	if hasHelp(args) {
+		fmt.Print(closeSessionUsage)
+		return nil
+	}
+	kill := false
+	rest := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--kill" {
+			kill = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	pos, _, err := parseMixedArgs(rest)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return fmt.Errorf("usage: nexus close-session <id> [--kill]")
+	}
+	c, err := control.DialLocal()
+	if err != nil {
+		return err
+	}
+	return closeSession(c.Terminal, pos[0], kill)
+}
+
+// closeSession calls the CloseSession RPC and reports the result in
+// plain language. A graceful close that the process ignores is not
+// an error here — the RPC already returned — so the message tells
+// the caller to retry with --kill if the session is still listed.
+func closeSession(client nexusv1connect.TerminalServiceClient, id string, kill bool) error {
+	if _, err := client.CloseSession(context.Background(), connect.NewRequest(&nexusv1.CloseSessionRequest{
+		SessionId: id,
+		Kill:      kill,
+	})); err != nil {
+		return err
+	}
+	if kill {
+		fmt.Printf("closed session %s (process group killed)\n", id)
+	} else {
+		fmt.Printf("closed session %s (graceful hangup; if it is still listed, retry with --kill)\n", id)
+	}
+	return nil
 }
 
 // attachLoop streams a session to this terminal: stdin goes to the

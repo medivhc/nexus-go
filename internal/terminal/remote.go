@@ -551,6 +551,54 @@ func appendCapped(dst, src []byte) []byte {
 	return append(dst, src...)
 }
 
+// closeRemote closes a session on its owning daemon over a 0x02
+// close frame (I4 M4 polish, proposal §4): the owner executes the
+// same close (kill flag included) and replies "ok". For kill=true
+// the local ref is marked dead, like TerminatePeer marks a remote
+// ref; for kill=false the ref stays live until the process exits
+// (the attach pump stops on the owner's "end" frame then).
+func (m *Manager) closeRemote(ctx context.Context, s *session, kill bool) error {
+	dev, err := m.resolveDevice(s.rec.Device)
+	if err != nil {
+		return err
+	}
+	conn, stream, err := m.openTerminalStream(ctx, dev)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	setFrameDeadline(stream, FrameTimeout)
+	if err := writeFrame(stream, &wireFrame{Type: "close", ID: s.rec.ID, Kill: kill}); err != nil {
+		return fmt.Errorf("terminal: send close to %q: %w", dev.Name, err)
+	}
+	f, err := readFirstFrame(stream)
+	if err != nil {
+		return err
+	}
+	if f.Type != "ok" {
+		return fmt.Errorf("terminal: unexpected reply to close from %q: %q", dev.Name, f.Type)
+	}
+	if !kill {
+		return nil
+	}
+	s.mu.Lock()
+	s.dead = true
+	s.rec.State = core.SessionDead
+	subs := make([]*subscriber, 0, len(s.subs))
+	for sub := range s.subs {
+		subs = append(subs, sub)
+	}
+	s.subs = map[*subscriber]struct{}{}
+	s.mu.Unlock()
+	for _, sub := range subs {
+		sub.close()
+	}
+	s.append(chunk{Stream: "stderr", Data: []byte("[nexus: session closed]\n")})
+	m.logf("terminal: closed remote session %s on %q", s.rec.ID, dev.Name)
+	m.saveSoon()
+	return nil
+}
+
 func (m *Manager) resizeRemote(ctx context.Context, s *session, cols, rows int) error {
 	dev, err := m.resolveDevice(s.rec.Device)
 	if err != nil {

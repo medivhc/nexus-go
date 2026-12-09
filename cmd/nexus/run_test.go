@@ -219,58 +219,24 @@ func captureStdoutStderr(t *testing.T, f func()) (string, string) {
 // TestMapRunExitCode (Mn2): the CLI never exits -1. A timeout is
 // 124 (like timeout(1)); a -1 without a timeout flag is 1; real
 // exit codes pass through unchanged.
-// TestShellQuote: argv elements survive a round trip through the
-// remote shell verbatim — no interpolation, no glob, no word
-// splitting. This is what `nexus run --live` relies on to run argv
-// through a session's sh -c.
-func TestShellQuote(t *testing.T) {
-	cases := []struct{ in, want string }{
-		{"simple", "'simple'"},
-		{"with space", "'with space'"},
-		{"it's", `'it'\''s'`},
-		{"$(touch /tmp/pwned)", "'$(touch /tmp/pwned)'"},
-		{"a;b|c", "'a;b|c'"},
-		{"", "''"},
+//
+// (The old TestShellQuote / TestLiveExitMarker / TestParseRunArgsLive
+// tests are gone with the --live path: ExecStream carries argv
+// directly, so there is no shell quoting and no exit marker to
+// test. The --live flag is retired — parseRunArgs now rejects it;
+// see TestParseRunArgsRejectsLive below.)
+func TestParseRunArgsRejectsLive(t *testing.T) {
+	if _, err := parseRunArgs([]string{"--live", "dev", "echo", "hi"}); err == nil {
+		t.Fatal("--live was accepted; it is retired (output streams by default)")
 	}
-	for _, tc := range cases {
-		if got := shellQuote(tc.in); got != tc.want {
-			t.Errorf("shellQuote(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
-// TestLiveExitMarker: the [nexus: exit:N] marker parses, and a line
-// that merely mentions exit does not.
-func TestLiveExitMarker(t *testing.T) {
-	m := liveExitMarker.FindStringSubmatch("[nexus: exit:3]\n")
-	if m == nil || m[1] != "3" {
-		t.Fatalf("marker did not parse: %v", m)
-	}
-	if liveExitMarker.FindStringSubmatch("exit 3\n") != nil {
-		t.Fatal("a plain 'exit 3' line matched the marker")
-	}
-	if liveExitMarker.FindStringSubmatch("[nexus: exit:abc]\n") != nil {
-		t.Fatal("a non-numeric marker matched")
-	}
-}
-
-// TestParseRunArgsLive: --live is recognised wherever flags go.
-func TestParseRunArgsLive(t *testing.T) {
-	o, err := parseRunArgs([]string{"--live", "dev", "echo", "hi"})
+	// --live after the argv has started is still literal argv, not
+	// a flag: the command `echo --live` must keep its argument.
+	o, err := parseRunArgs([]string{"dev", "echo", "hi", "--live"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !o.live || o.device != "dev" || len(o.argv) != 2 {
-		t.Fatalf("parsed = %+v, want live with device dev and argv [echo hi]", o)
-	}
-	o, err = parseRunArgs([]string{"dev", "echo", "hi", "--live"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A flag after the argv has started is argv, not a flag: --live
-	// there is a literal argument to echo, not the live switch.
-	if o.live {
-		t.Fatalf("parsed = %+v, want --live after argv to stay literal", o)
+	if len(o.argv) != 3 || o.argv[2] != "--live" {
+		t.Fatalf("parsed = %+v, want --live after argv to stay literal argv", o)
 	}
 }
 

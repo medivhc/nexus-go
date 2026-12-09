@@ -3,11 +3,9 @@ package terminal
 import (
 	"context"
 	"os/exec"
-	"os/signal"
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -303,12 +301,16 @@ func TestTerminatePeerKillsProcessGroup(t *testing.T) {
 	}
 	// Mirror production: daemons start under nohup, so SIGHUP is
 	// ignored in the daemon and inherited by every session child.
+	// The ignored disposition is set INSIDE the session command
+	// (trap "" HUP) rather than with signal.Ignore in the test
+	// process: signal.Reset only undoes Notify, not Ignore, so a
+	// process-wide Ignore would leak into every later test in this
+	// binary and make their session children ignore SIGHUP too
+	// (caught 2026-12-09: it broke TestCloseSessionHangup).
 	// The old Kill() relied on the pty SIGHUP on master close to
 	// kill the children, which is a no-op under an ignored SIGHUP
 	// — that is exactly how a revoked peer's `sleep 300` survived
-	// live. Ignore SIGHUP here so the test reproduces it.
-	signal.Ignore(syscall.SIGHUP)
-	t.Cleanup(func() { signal.Reset(syscall.SIGHUP) })
+	// live.
 	dir := t.TempDir()
 	self := testPeer(1)
 	other := testPeer(2)
@@ -321,7 +323,7 @@ func TestTerminatePeerKillsProcessGroup(t *testing.T) {
 	// sleep 300'`): the shell forks a `sleep` child and waits. A
 	// bare `sleep 56` would let the shell exec it directly (no child
 	// left to orphan) and the test would pass vacuously.
-	id, err := m.openLocalFor(other, "echo tp-marker; sleep 56", 80, 24)
+	id, err := m.openLocalFor(other, "trap \"\" HUP; echo tp-marker; sleep 56", 80, 24)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,6 +340,113 @@ func TestTerminatePeerKillsProcessGroup(t *testing.T) {
 	if sess == nil || !sess.isDead() {
 		t.Fatal("revoked peer's session was not marked dead")
 	}
+}
+
+// TestCloseSessionKillsProcessGroup (I4 M4 polish, proto CloseSession):
+// kill=true kills the whole group, including a child that ignores
+// SIGHUP (trap "" HUP, like a nohup'd daemon child) — the pty
+// hangup alone would leave it running.
+func TestCloseSessionKillsProcessGroup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process-group kill is only observable via pgrep on linux")
+	}
+	dir := t.TempDir()
+	self := testPeer(1)
+	other := testPeer(2)
+	roster := newFakeRoster(
+		core.Device{PeerID: self, Name: "alpha"},
+		core.Device{PeerID: other, Name: "beta"},
+	)
+	m := testManager(t, dir, "alpha", self, roster, NewLocalExecutor(), nil)
+	id, err := m.openLocalFor(other, "trap \"\" HUP; echo cs-marker; sleep 59", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasSleep := func() bool {
+		out, _ := exec.Command("pgrep", "-f", "[s]leep 59").Output()
+		return len(out) > 0
+	}
+	waitFor(t, 10*time.Second, hasSleep)
+	if err := m.CloseSession(context.Background(), id, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return !hasSleep() })
+	m.mu.Lock()
+	sess := m.sessions[id]
+	m.mu.Unlock()
+	if sess == nil || !sess.isDead() {
+		t.Fatal("closed session was not marked dead")
+	}
+}
+
+// TestCloseSessionHangup (I4 M4 polish, proto CloseSession):
+// kill=false sends SIGHUP only. A child with the default disposition
+// exits (and the session is marked dead by its pump); a child that
+// ignores SIGHUP keeps running and the session stays live, until a
+// kill=true retry ends it.
+func TestCloseSessionHangup(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("SIGHUP behaviour is only observable via pgrep on linux")
+	}
+	dir := t.TempDir()
+	self := testPeer(1)
+	other := testPeer(2)
+	roster := newFakeRoster(
+		core.Device{PeerID: self, Name: "alpha"},
+		core.Device{PeerID: other, Name: "beta"},
+	)
+	m := testManager(t, dir, "alpha", self, roster, NewLocalExecutor(), nil)
+
+	// A plain sleep honours SIGHUP: hangup ends it.
+	id, err := m.openLocalFor(other, "sleep 58", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has58 := func() bool {
+		out, _ := exec.Command("pgrep", "-f", "[s]leep 58").Output()
+		return len(out) > 0
+	}
+	waitFor(t, 10*time.Second, has58)
+	if err := m.CloseSession(context.Background(), id, false); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return !has58() })
+	m.mu.Lock()
+	sess := m.sessions[id]
+	m.mu.Unlock()
+	if sess == nil || !sess.isDead() {
+		t.Fatal("hung-up session was not marked dead")
+	}
+
+	// A child that ignores SIGHUP survives the hangup: the close
+	// returns without error, the process stays, the session stays
+	// live — and a kill=true retry ends it.
+	id2, err := m.openLocalFor(other, "trap \"\" HUP; sleep 57", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has57 := func() bool {
+		out, _ := exec.Command("pgrep", "-f", "[s]leep 57").Output()
+		return len(out) > 0
+	}
+	waitFor(t, 10*time.Second, has57)
+	if err := m.CloseSession(context.Background(), id2, false); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if !has57() {
+		t.Fatal("SIGHUP-ignoring child died on hangup, want it to survive until kill=true")
+	}
+	m.mu.Lock()
+	sess2 := m.sessions[id2]
+	m.mu.Unlock()
+	if sess2 == nil || sess2.isDead() {
+		t.Fatal("hung-up session with a live process was marked dead")
+	}
+	if err := m.CloseSession(context.Background(), id2, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return !has57() })
 }
 
 // TestOpenUnknownDevice fails clearly.

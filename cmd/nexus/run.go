@@ -3,26 +3,22 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
-	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/terminal"
 )
 
 func init() { Register("run", cmdRun) }
 
-const runUsage = `usage: nexus run [--json] [--timeout <dur>] [--env K=V ...] [--live] <device> <command...>
-   or: nexus run <device> <command...> [--json] [--timeout <dur>] [--env K=V ...] [--live]
+const runUsage = `usage: nexus run [--json] [--timeout <dur>] [--env K=V ...] <device> <command...>
+   or: nexus run <device> <command...> [--json] [--timeout <dur>] [--env K=V ...]
 
 Run one command on a device and print its structured result: stdout
 to stdout, stderr to stderr, and the exit code as the command's
@@ -31,6 +27,13 @@ sh -c '...' when you need shell features. This is the SSH-shaped
 call form (R24): nexus run <device> <cmd> behaves like
 ssh <device> <cmd>, without passwords or keys (R04, R20) — the daemon
 dialed the device, not you.
+
+Output streams live as the command runs (ExecStream): stdout and
+stderr arrive on their own lanes while the command is still
+running, and the exit code arrives with the final message — no
+session is opened, and no exit marker is involved. --live was the
+old flag for this behaviour; it is retired (output streams by
+default now) and passing it is an error.
 
   <device>        device name from nexus devices (empty means this device)
   <command...>    argv to run; anything after -- is literal, so
@@ -41,16 +44,6 @@ dialed the device, not you.
   --timeout <dur> bound the command (Go duration, e.g. 30s, 2m; a bare
                   number means seconds; default 30s)
   --env K=V       add an environment variable (repeatable)
-  --live          stream output as it arrives instead of waiting for
-                  the command to finish. The command runs in a
-                  session (see nexus terminal) and its output is
-                  printed live, stdout and stderr on their own lanes.
-                  --live does not forward stdin: a command that reads
-                  stdin will wait until --timeout. On timeout the
-                  session keeps running — re-attach with
-                  nexus attach <id> (there is no close-session yet;
-                  see the M9 proto proposal). Without --live the
-                  command's output arrives in one block when it ends.
 
 The command runs through the local daemon's TerminalService (the
 daemon must be running; see nexus daemon). A remote command whose
@@ -69,7 +62,6 @@ type runOptions struct {
 	jsonOut bool
 	timeout time.Duration
 	env     map[string]string
-	live    bool
 }
 
 // parseRunArgs parses `nexus run` arguments. Flags (--json,
@@ -97,9 +89,6 @@ func parseRunArgs(args []string) (runOptions, error) {
 		case a == "--json":
 			o.jsonOut = true
 			i++
-		case a == "--live":
-			o.live = true
-			i++
 		case a == "--timeout" || strings.HasPrefix(a, "--timeout="):
 			v, n, err := flagValue(args, i, "timeout")
 			if err != nil {
@@ -123,7 +112,7 @@ func parseRunArgs(args []string) (runOptions, error) {
 			}
 			o.env[k] = v2
 		case strings.HasPrefix(a, "--"):
-			return o, fmt.Errorf("unknown flag %q (flags: --json, --timeout, --env, --live; use -- to pass dash-led args to the command)", a)
+			return o, fmt.Errorf("unknown flag %q (flags: --json, --timeout, --env; --live is retired, output streams by default; use -- to pass dash-led args to the command)", a)
 		case !seenDevice:
 			o.device = a
 			seenDevice = true
@@ -185,15 +174,14 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	if o.live {
-		return cmdRunLive(c.Terminal, o)
-	}
-	client := c.Terminal
-	// The context outlives the exec timeout by 30s so a slow dial
-	// does not eat the command's own budget.
+	// Output streams live (ExecStream): each chunk is printed on
+	// its own lane as it arrives, and the final message (done)
+	// carries the exit code and the JSON document. The context
+	// outlives the exec timeout by 30s so a slow dial does not eat
+	// the command's own budget.
 	ctx, cancel := context.WithTimeout(context.Background(), o.timeout+30*time.Second)
 	defer cancel()
-	resp, err := client.Exec(ctx, connect.NewRequest(&nexusv1.ExecRequest{
+	stream, err := c.Terminal.ExecStream(ctx, connect.NewRequest(&nexusv1.ExecRequest{
 		Device:    o.device,
 		Argv:      o.argv,
 		Env:       o.env,
@@ -202,158 +190,67 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	var stdout, stderr []byte
+	var final *nexusv1.ExecResponse
+	for stream.Receive() {
+		msg := stream.Msg()
+		if len(msg.Stdout) > 0 {
+			stdout = append(stdout, msg.Stdout...)
+			if !o.jsonOut {
+				if _, err := os.Stdout.Write(msg.Stdout); err != nil {
+					return err
+				}
+			}
+		}
+		if len(msg.Stderr) > 0 {
+			stderr = append(stderr, msg.Stderr...)
+			if !o.jsonOut {
+				if _, err := os.Stderr.Write(msg.Stderr); err != nil {
+					return err
+				}
+			}
+		}
+		if msg.Done {
+			final = msg
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return err
+	}
+	if final == nil {
+		// The server always ends with a done message; a stream
+		// that ends without one ended for a reason the error above
+		// should have carried — but if it did not, say so plainly
+		// instead of guessing an exit code.
+		return fmt.Errorf("run ended without a final result (outcome unknown)")
+	}
 	if o.jsonOut {
-		// The service's JSON carries timeout/truncated; the lanes
-		// are added here so one --json object holds the whole
+		// The final message's JSON carries timeout/truncated; the
+		// lanes are added here so one --json object holds the whole
 		// result (R19: a script should not have to reassemble it).
 		var doc struct {
 			Timeout   bool `json:"timeout"`
 			Truncated bool `json:"truncated"`
 		}
-		_ = json.Unmarshal([]byte(resp.Msg.Json), &doc)
+		_ = json.Unmarshal([]byte(final.Json), &doc)
 		out := map[string]any{
 			"argv":      o.argv,
-			"exit_code": resp.Msg.ExitCode,
+			"exit_code": final.ExitCode,
 			"timeout":   doc.Timeout,
 			"truncated": doc.Truncated,
-			"stdout":    string(resp.Msg.Stdout),
-			"stderr":    string(resp.Msg.Stderr),
+			"stdout":    string(stdout),
+			"stderr":    string(stderr),
 		}
 		b, err := json.Marshal(out)
 		if err != nil {
 			return err
 		}
 		fmt.Println(string(b))
-	} else {
-		if _, err := os.Stdout.Write(resp.Msg.Stdout); err != nil {
-			return err
-		}
-		if _, err := os.Stderr.Write(resp.Msg.Stderr); err != nil {
-			return err
-		}
 	}
-	if resp.Msg.ExitCode != 0 {
-		return &exitCodeError{code: mapRunExitCode(resp.Msg)}
+	if final.ExitCode != 0 {
+		return &exitCodeError{code: mapRunExitCode(final)}
 	}
 	return nil
-}
-
-// shellQuote quotes one argv element for a POSIX shell: wrap in
-// single quotes, escaping embedded single quotes as '\”. The result
-// is passed to the remote shell verbatim — no interpolation, no glob.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-var liveExitMarker = regexp.MustCompile(`\[nexus: exit:(\d+)\]`)
-
-// cmdRunLive runs the command in a session and streams its output
-// live (the --live path). The session command is the shell-quoted
-// argv plus an exit marker on stderr; the marker line is recognised
-// and suppressed, and its code becomes this command's exit code.
-//
-// The marker is the honest compromise for a missing piece: the
-// session has no exit code in its record (see the M9 proto proposal
-// for a CloseSession/streaming-Exec method). A command that calls
-// `exit` itself skips the marker — the run then ends with "exit
-// code unknown" instead of a guessed code.
-func cmdRunLive(client nexusv1connect.TerminalServiceClient, o runOptions) error {
-	quoted := make([]string, 0, len(o.argv))
-	for _, a := range o.argv {
-		quoted = append(quoted, shellQuote(a))
-	}
-	command := strings.Join(quoted, " ") + `; printf '\n[nexus: exit:%d]\n' "$?" >&2`
-	resp, err := client.OpenSession(context.Background(), connect.NewRequest(&nexusv1.OpenSessionRequest{
-		Device:  o.device,
-		Command: command,
-	}))
-	if err != nil {
-		return err
-	}
-	code, err := liveRunLoop(client, resp.Msg.SessionId, o.timeout)
-	if err != nil {
-		if err == errLiveTimeout {
-			fmt.Fprintf(os.Stderr, "live run timed out after %v; session %s keeps running (re-attach with `nexus attach %s`)\n", o.timeout, resp.Msg.SessionId, resp.Msg.SessionId)
-			return &exitCodeError{code: 124}
-		}
-		return err
-	}
-	if code != 0 {
-		return &exitCodeError{code: code}
-	}
-	return nil
-}
-
-var errLiveTimeout = fmt.Errorf("live run timed out")
-
-// liveRunLoop attaches to a session and prints its output live:
-// stdout chunks to stdout, stderr chunks to stderr, line by line,
-// with the [nexus: exit:N] marker line recognised and suppressed.
-// It returns the marker's exit code, or an error when the stream
-// ends without one.
-func liveRunLoop(client nexusv1connect.TerminalServiceClient, id string, timeout time.Duration) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	stream := client.Attach(ctx)
-	if err := stream.Send(&nexusv1.AttachRequest{SessionId: id, Cols: 80, Rows: 24}); err != nil {
-		return 0, err
-	}
-	// Half-close the request stream: --live sends no stdin.
-	_ = stream.CloseRequest()
-	var errBuf []byte // stderr bytes not yet printed (line-buffered)
-	code := -1
-	flushErrLine := func(final bool) {
-		// Print complete stderr lines, suppressing the marker line.
-		for {
-			i := strings.IndexByte(string(errBuf), '\n')
-			if i < 0 {
-				if final && len(errBuf) > 0 {
-					line := string(errBuf)
-					errBuf = nil
-					if m := liveExitMarker.FindStringSubmatch(line); m != nil {
-						fmt.Sscanf(m[1], "%d", &code)
-					} else {
-						fmt.Fprint(os.Stderr, line)
-					}
-				}
-				return
-			}
-			line := string(errBuf[:i+1])
-			errBuf = errBuf[i+1:]
-			if m := liveExitMarker.FindStringSubmatch(line); m != nil {
-				fmt.Sscanf(m[1], "%d", &code)
-				continue
-			}
-			fmt.Fprint(os.Stderr, line)
-		}
-	}
-	for {
-		msg, err := stream.Receive()
-		if err != nil {
-			if ctx.Err() == context.DeadlineExceeded {
-				return 0, errLiveTimeout
-			}
-			// Stream ended (session exited, or daemon gone): flush
-			// the last stderr line, then judge by the marker.
-			flushErrLine(true)
-			if code >= 0 {
-				return code, nil
-			}
-			if !errors.Is(err, io.EOF) {
-				return 0, err
-			}
-			return 0, fmt.Errorf("live run ended without an exit marker (the command may have called exit itself; re-attach with `nexus attach %s` to see the scrollback)", id)
-		}
-		switch msg.Stream {
-		case "stderr":
-			errBuf = append(errBuf, msg.Data...)
-			flushErrLine(false)
-		default:
-			if _, err := os.Stdout.Write(msg.Data); err != nil {
-				return 0, err
-			}
-		}
-	}
 }
 
 // kill carries exit code -1 ("the process never produced one"); it

@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { AttachRequest, AttachResponse, ExecRequest, ExecResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse } from "./terminal_pb.js";
+import { AttachRequest, AttachResponse, CloseSessionRequest, CloseSessionResponse, ExecRequest, ExecResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse } from "./terminal_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -48,6 +48,36 @@ export const TerminalService = {
       name: "Exec",
       I: ExecRequest,
       O: ExecResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * ExecStream is Exec with live output (I4 M4 polish): one message
+     * per output chunk, and a final message with done=true carrying
+     * the final exit_code/timeout/truncated/json. Closing the stream
+     * cancels the execution (the process group is killed), like
+     * agent Cancel. The unary Exec stays for compatibility.
+     *
+     * @generated from rpc nexus.v1.TerminalService.ExecStream
+     */
+    execStream: {
+      name: "ExecStream",
+      I: ExecRequest,
+      O: ExecResponse,
+      kind: MethodKind.ServerStreaming,
+    },
+    /**
+     * CloseSession ends a session: kill=true kills its process group
+     * (same as TerminatePeer), kill=false hangs up gracefully (SIGHUP
+     * via the pty master; a process that ignores it keeps running and
+     * the caller retries with kill=true). A closed session keeps its
+     * scrollback; it can still be re-attached to read it.
+     *
+     * @generated from rpc nexus.v1.TerminalService.CloseSession
+     */
+    closeSession: {
+      name: "CloseSession",
+      I: CloseSessionRequest,
+      O: CloseSessionResponse,
       kind: MethodKind.Unary,
     },
     /**

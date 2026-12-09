@@ -789,6 +789,39 @@
         ]
       }
     },
+    "/nexus.v1.TerminalService/CloseSession": {
+      "post": {
+        "summary": "CloseSession ends a session: kill=true kills its process group\n(same as TerminatePeer), kill=false hangs up gracefully (SIGHUP\nvia the pty master; a process that ignores it keeps running and\nthe caller retries with kill=true). A closed session keeps its\nscrollback; it can still be re-attached to read it.",
+        "operationId": "TerminalService_CloseSession",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1CloseSessionResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1CloseSessionRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
     "/nexus.v1.TerminalService/Exec": {
       "post": {
         "summary": "Exec runs one command and returns structured output (R09, R19).",
@@ -798,6 +831,48 @@
             "description": "A successful response.",
             "schema": {
               "$ref": "#/definitions/v1ExecResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ExecRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
+    "/nexus.v1.TerminalService/ExecStream": {
+      "post": {
+        "summary": "ExecStream is Exec with live output (I4 M4 polish): one message\nper output chunk, and a final message with done=true carrying\nthe final exit_code/timeout/truncated/json. Closing the stream\ncancels the execution (the process group is killed), like\nagent Cancel. The unary Exec stays for compatibility.",
+        "operationId": "TerminalService_ExecStream",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1ExecResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1ExecResponse"
             }
           },
           "default": {
@@ -1109,6 +1184,21 @@
         }
       }
     },
+    "v1CloseSessionRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "kill": {
+          "type": "boolean",
+          "description": "kill, when true, kills the session process group (SIGKILL).\nWhen false, hangs up gracefully (SIGHUP via the pty master);\na process that ignores SIGHUP keeps running — retry with\nkill=true."
+        }
+      }
+    },
+    "v1CloseSessionResponse": {
+      "type": "object"
+    },
     "v1Device": {
       "type": "object",
       "properties": {
@@ -1190,6 +1280,16 @@
         "json": {
           "type": "string",
           "title": "structured JSON output (R19)"
+        },
+        "done": {
+          "type": "boolean",
+          "title": "done, when true, marks the last message of an ExecStream: the\nexit_code/timeout/truncated/json on it are final. Earlier\nmessages carry only stdout/stderr. Unary Exec always sends a\nsingle message with done unset (its result is final by shape).\n(Numbering note: the M9 proposal sketch had done=4, but json\nalready occupies 4 in the frozen proto — new fields only append.)"
+        },
+        "timeout": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
         }
       }
     },

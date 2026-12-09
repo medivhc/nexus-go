@@ -200,6 +200,35 @@ func (h *ptySession) Kill() error {
 	return nil
 }
 
+// Hangup is the graceful half of CloseSession: SIGHUP to the
+// session's process group, plus closing the pty master.
+//
+// The SIGHUP is sent EXPLICITLY, not left to the master close: Go's
+// os.File.Close defers the real close while the pump's readLoop is
+// blocked in Read on the master (verified 2026-12-09: Close returns
+// nil, the fd stays open, the reader stays blocked — the close only
+// lands when the Read returns). So a master close alone never
+// delivers the tty hangup while the session is running; the explicit
+// signal is what ends the process, and the deferred close then
+// completes when the Read returns on the process's death. A process
+// that ignores SIGHUP (nohup, or a trap) keeps running — the caller
+// retries with Kill. Unlike Kill, Hangup never marks the session
+// dead itself: the pump does that when the process exits.
+//
+// On Windows there is no SIGHUP, so the graceful close is just the
+// master close (ConPTY does not deliver a hangup signal); a Windows
+// process may survive it, and Kill is the reliable path there.
+func (h *ptySession) Hangup() error {
+	if h.cmd.Process == nil {
+		return nil
+	}
+	// The leader is its own process group (Setsid in
+	// startPtySession); SIGHUP to -pid reaches the whole group.
+	_ = hangupProcessGroup(h.cmd.Process.Pid)
+	h.closeMaster()
+	return nil
+}
+
 func (h *ptySession) Wait() error {
 	<-h.done
 	h.mu.Lock()

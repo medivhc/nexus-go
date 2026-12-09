@@ -198,6 +198,14 @@ type SessionHandle interface {
 	// Kill ends the process. Wait returns the exit error (nil for a
 	// clean exit) once the process is reaped.
 	Kill() error
+	// Hangup is the graceful close: SIGHUP to the process group
+	// (explicit — a bare master close never delivers it while the
+	// pump reads, see ptySession.Hangup) plus the master close. It
+	// does not kill the process group and does not mark the session
+	// dead; the pump does that when the process exits. A process
+	// that ignores SIGHUP keeps running — the caller retries with
+	// Kill.
+	Hangup() error
 	// Wait blocks until the process exits.
 	Wait() error
 	// Done closes when the process has exited and Out is drained.

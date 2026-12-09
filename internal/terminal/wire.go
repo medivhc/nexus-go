@@ -25,6 +25,10 @@ import (
 //	  exec   {t, argv, env, timeout_ms} run one command, stream output
 //	  input  {t, d}                     stdin bytes for an attached session
 //	  resize {t, cols, rows}            window size for an attached session
+//	  close  {t, id, kill?}             close a session on this daemon:
+//	         kill=true kills its process group, kill=false hangs up
+//	         gracefully (SIGHUP); the session is marked dead (kill)
+//	         or left to exit on its own (hangup). Replies "ok".
 //	server -> client:
 //	  opened  {t, id}                   session created
 //	  resumed {t, id, from}             attach accepted; replay starts at
@@ -36,6 +40,8 @@ import (
 //	  end     {t}                   session ended: no more output will
 //	          ever come (process exited / peer revoked). The client
 //	          stops re-dialing on this, instead of resuming forever.
+//	  ok      {t}                   one-shot exchange accepted
+//	          (resize, close)
 //	  err     {t, msg}                  refusal; the stream closes after it
 //
 // A stream carries exactly one exchange: open, attach, or exec. An
@@ -61,6 +67,9 @@ type wireFrame struct {
 	Timeout   bool              `json:"timeout,omitempty"`
 	Truncated bool              `json:"truncated,omitempty"`
 	Msg       string            `json:"msg,omitempty"`
+	// Kill is the close frame's kill flag (close only): true kills
+	// the session's process group, false hangs up gracefully.
+	Kill bool `json:"kill,omitempty"`
 }
 
 var errFrameTooLarge = errors.New("terminal: frame exceeds 1 MiB")

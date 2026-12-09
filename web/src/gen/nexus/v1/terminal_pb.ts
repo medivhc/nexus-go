@@ -267,6 +267,28 @@ export class ExecResponse extends Message<ExecResponse> {
    */
   json = "";
 
+  /**
+   * done, when true, marks the last message of an ExecStream: the
+   * exit_code/timeout/truncated/json on it are final. Earlier
+   * messages carry only stdout/stderr. Unary Exec always sends a
+   * single message with done unset (its result is final by shape).
+   * (Numbering note: the M9 proposal sketch had done=4, but json
+   * already occupies 4 in the frozen proto — new fields only append.)
+   *
+   * @generated from field: bool done = 5;
+   */
+  done = false;
+
+  /**
+   * @generated from field: bool timeout = 6;
+   */
+  timeout = false;
+
+  /**
+   * @generated from field: bool truncated = 7;
+   */
+  truncated = false;
+
   constructor(data?: PartialMessage<ExecResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -279,6 +301,9 @@ export class ExecResponse extends Message<ExecResponse> {
     { no: 2, name: "stderr", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 3, name: "exit_code", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
     { no: 4, name: "json", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "done", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 6, name: "timeout", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 7, name: "truncated", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ExecResponse {
@@ -295,6 +320,85 @@ export class ExecResponse extends Message<ExecResponse> {
 
   static equals(a: ExecResponse | PlainMessage<ExecResponse> | undefined, b: ExecResponse | PlainMessage<ExecResponse> | undefined): boolean {
     return proto3.util.equals(ExecResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.CloseSessionRequest
+ */
+export class CloseSessionRequest extends Message<CloseSessionRequest> {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId = "";
+
+  /**
+   * kill, when true, kills the session process group (SIGKILL).
+   * When false, hangs up gracefully (SIGHUP via the pty master);
+   * a process that ignores SIGHUP keeps running — retry with
+   * kill=true.
+   *
+   * @generated from field: bool kill = 2;
+   */
+  kill = false;
+
+  constructor(data?: PartialMessage<CloseSessionRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.CloseSessionRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "session_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "kill", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CloseSessionRequest {
+    return new CloseSessionRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): CloseSessionRequest {
+    return new CloseSessionRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): CloseSessionRequest {
+    return new CloseSessionRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: CloseSessionRequest | PlainMessage<CloseSessionRequest> | undefined, b: CloseSessionRequest | PlainMessage<CloseSessionRequest> | undefined): boolean {
+    return proto3.util.equals(CloseSessionRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.CloseSessionResponse
+ */
+export class CloseSessionResponse extends Message<CloseSessionResponse> {
+  constructor(data?: PartialMessage<CloseSessionResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.CloseSessionResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): CloseSessionResponse {
+    return new CloseSessionResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): CloseSessionResponse {
+    return new CloseSessionResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): CloseSessionResponse {
+    return new CloseSessionResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: CloseSessionResponse | PlainMessage<CloseSessionResponse> | undefined, b: CloseSessionResponse | PlainMessage<CloseSessionResponse> | undefined): boolean {
+    return proto3.util.equals(CloseSessionResponse, a, b);
   }
 }
 

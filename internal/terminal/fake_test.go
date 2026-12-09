@@ -92,6 +92,7 @@ type fakeHandle struct {
 	input   bytes.Buffer
 	resize  []struct{ cols, rows int }
 	killed  bool
+	hungup  bool
 	waitErr error
 	once    sync.Once
 }
@@ -130,6 +131,16 @@ func (h *fakeHandle) Kill() error {
 	h.killed = true
 	h.mu.Unlock()
 	h.exit()
+	return nil
+}
+
+// Hangup records the hangup without exiting: a fake has no real
+// process to SIGHUP, so the test decides when the process "exits" by
+// calling exit() itself.
+func (h *fakeHandle) Hangup() error {
+	h.mu.Lock()
+	h.hungup = true
+	h.mu.Unlock()
 	return nil
 }
 

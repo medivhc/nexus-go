@@ -13,7 +13,7 @@ import (
 // ServeStream is the server side of a 0x02 terminal stream: the kind
 // byte has already been read by the dispatcher (relay.Server or the
 // relay endpoint). It serves exactly one exchange — open, attach,
-// exec, or resize — and then returns, closing the stream.
+// exec, resize, or close — and then returns, closing the stream.
 //
 // Admission runs before any frame is read: the peer must be in the
 // local roster and not revoked. A refused peer gets an err frame with
@@ -53,6 +53,8 @@ func (m *Manager) ServeStream(ctx context.Context, peer core.PeerID, stream Stre
 		m.serveExec(ctx, peer, stream, f)
 	case "resize":
 		m.serveResize(ctx, peer, stream, f)
+	case "close":
+		m.serveClose(ctx, peer, stream, f)
 	default:
 		writeErrFrame(stream, fmt.Sprintf("unknown terminal frame type %q", f.Type))
 	}
@@ -355,6 +357,30 @@ func (m *Manager) serveResize(ctx context.Context, peer core.PeerID, stream Stre
 		return
 	}
 	if err := m.Resize(ctx, f.ID, f.Cols, f.Rows); err != nil {
+		writeErrFrame(stream, err.Error())
+		return
+	}
+	setFrameDeadline(stream, FrameTimeout)
+	_ = writeFrame(stream, &wireFrame{Type: "ok"})
+	clearFrameDeadline(stream)
+}
+
+// serveClose is the server side of the 0x02 close frame (I4 M4
+// polish, proposal §4): close a session on this daemon. The session
+// must be local — a remote ref has no process here, and the caller
+// should close it on its owner instead. The kill flag is honoured
+// exactly like the local close: kill=true kills the process group
+// and marks dead at once, kill=false hangs up gracefully. A dead
+// session is a no-op that still replies "ok".
+func (m *Manager) serveClose(ctx context.Context, peer core.PeerID, stream Stream, f *wireFrame) {
+	m.mu.Lock()
+	s, ok := m.sessions[f.ID]
+	m.mu.Unlock()
+	if !ok || s.rec.Remote {
+		writeErrFrame(stream, "unknown session")
+		return
+	}
+	if err := m.closeLocal(s, f.Kill); err != nil {
 		writeErrFrame(stream, err.Error())
 		return
 	}

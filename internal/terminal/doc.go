@@ -18,7 +18,7 @@
 // replied, racing the first output (caught live: the echo was lost
 // about half the time before this was fixed). A session dies only
 // when its own process exits or the Manager kills it (TerminatePeer /
-// Close).
+// CloseSession / Close).
 //
 // # Restart semantics (the honest wording)
 //
@@ -82,11 +82,21 @@
 //     Exec never retries: if the connection dies mid-exec the outcome is
 //     genuinely unknown, and the error says so instead of guessing.
 //     Since I4, Exec output is live: RunExecStream/Manager.ExecStream
-//     deliver each chunk as it arrives (the TerminalService's unary
-//     Exec still returns one answer at the end — the proto has no
-//     streaming Exec method, see the M9 proto proposal — but the
-//     agent runtime and `nexus run --live` stream through
-//     ExecStream / session attach instead of waiting).
+//     deliver each chunk as it arrives, and the TerminalService has
+//     a server-streaming ExecStream RPC (one message per chunk, a
+//     final message with done=true) that `nexus run` uses by
+//     default — the old --live path (OpenSession+Attach with a
+//     [nexus: exit:N] stderr marker) is retired. The unary Exec
+//     stays for compatibility. Closing the stream cancels the
+//     execution (the process group is killed).
+//   - CloseSession (I4 M4 polish): `nexus close-session <id>` /
+//     `nexus terminal --close <id>` ends a session. kill=true kills
+//     the process group at once (the TerminatePeer shape);
+//     kill=false hangs up gracefully (SIGHUP to the process group,
+//     sent explicitly — a bare pty master close never delivers it
+//     while the pump reads, see ptySession.Hangup). A remote
+//     session is closed on its owning daemon over a 0x02 close
+//     frame. The record stays for its scrollback either way.
 //
 // # Opening always opens new (I4)
 //

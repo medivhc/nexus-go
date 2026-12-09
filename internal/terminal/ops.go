@@ -229,6 +229,71 @@ func (m *Manager) ExecStream(ctx context.Context, req ExecRequest, onChunk func(
 	return m.execRemoteStream(ctx, dev, req, onChunk)
 }
 
+// CloseSession ends a session (I4 M4 polish, proto CloseSession).
+// kill=true kills the session's process group (the TerminatePeer
+// shape: detach the handle, kill the group, close the attach
+// streams, mark dead, append the marker) and returns at once;
+// kill=false hangs up gracefully — SIGHUP via the pty master — and
+// leaves the record live until the process exits on its own, when
+// the pump marks it dead. A process that ignores SIGHUP keeps
+// running; the caller retries with kill=true. A remote session is
+// closed on its owning daemon over a 0x02 close frame with the same
+// kill flag; the local ref is marked dead only for kill=true.
+// A session that is already dead (or already closed) is a no-op:
+// the record stays for its scrollback.
+func (m *Manager) CloseSession(ctx context.Context, id string, kill bool) error {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("terminal: unknown session %q", id)
+	}
+	if s.rec.Remote {
+		return m.closeRemote(ctx, s, kill)
+	}
+	return m.closeLocal(s, kill)
+}
+
+func (m *Manager) closeLocal(s *session, kill bool) error {
+	s.mu.Lock()
+	h := s.handle
+	dead := s.dead
+	s.mu.Unlock()
+	if dead || h == nil {
+		return nil
+	}
+	if !kill {
+		// Graceful: hang up and let the process decide. The pump
+		// marks the session dead when it exits; if it never does,
+		// the caller retries with kill=true.
+		return h.Hangup()
+	}
+	// Force: the TerminatePeer shape — detach the handle so the
+	// pump (which holds its own copy) does not double-kill, kill
+	// the group, close the attach streams, mark dead.
+	s.mu.Lock()
+	h = s.handle
+	s.handle = nil
+	s.dead = true
+	s.rec.State = core.SessionDead
+	subs := make([]*subscriber, 0, len(s.subs))
+	for sub := range s.subs {
+		subs = append(subs, sub)
+	}
+	s.subs = map[*subscriber]struct{}{}
+	s.mu.Unlock()
+	if h != nil {
+		_ = h.Kill()
+	}
+	for _, sub := range subs {
+		sub.close()
+	}
+	s.append(chunk{Stream: "stderr", Data: []byte("[nexus: session closed]\n")})
+	m.logf("terminal: closed session %s", s.rec.ID)
+	m.saveSoon()
+	return nil
+}
+
 // Resize changes a session's window size. For a local session it
 // resizes the pty; for a remote session it sends a one-shot resize
 // exchange to the owning daemon.
