@@ -18,9 +18,14 @@
 //   - Probe carries a timeout context (5s); a failed migration leaves the
 //     connection on its old path, streams untouched;
 //   - a failed Probe/Switch re-checks closed under c.mu before touching
-//     the path (N2), and closes it through closePathSafe, which contains
-//     quic-go v0.54.0's dead-connection panic for the peer-close case
-//     ((b)) instead of letting it escape Migrate;
+//     the path (N2), and closes it through closePathIfAlive: if the
+//     peer already killed the connection (quic-go Conn.Context() done),
+//     the path dies with the connection and Path.Close() is skipped
+//     outright — calling it re-enters quic-go's unsynchronized
+//     connIDManager state and races with the run loop's Close()
+//     (quic-go#6438; the DATA RACE form of (b)). closePathSafe stays
+//     as the fallback for the residual TOCTOU window between the
+//     Context check and the call;
 //   - the new *quic.Transport and its UDP socket are kept alive for the
 //     life of the connection (they are referenced from quicConn; Close
 //     tears them down). Never close the shared transport: it belongs to
@@ -87,9 +92,13 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 		// A probe that fails because the connection died mid-flight
 		// must not call path.Close() on a dead connection: quic-go
 		// v0.54.0 panics there once the connection's connIDManager
-		// is closed (see the note on closePathSafe below). The
-		// connection's own Close already tore the path down; only
-		// the separately-owned transport and socket escape.
+		// is closed (see the note on closePathSafe below), and even
+		// when the panic is contained the call still races with the
+		// run loop's connIDManager.Close() (DATA RACE, quic-go#6438).
+		// closePathIfAlive skips Path.Close() outright when the
+		// connection is already dead; the connection's own Close
+		// already tore the path down, and only the separately-owned
+		// transport and socket escape.
 		//
 		// N2: the closed re-check and the path.Close() call are one
 		// critical section under c.mu — the same mutex Close drains
@@ -104,7 +113,7 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 		c.mu.Lock()
 		closed := c.closed.Load()
 		if !closed {
-			closed = closePathSafe(path)
+			closed = c.closePathIfAlive(path)
 		}
 		c.mu.Unlock()
 		_ = qt.Close()
@@ -115,13 +124,14 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 		return netip.AddrPort{}, fmt.Errorf("transport: migrate: probe new path: %w", err)
 	}
 	if err := path.Switch(); err != nil {
-		// Same rule as the probe branch (N2 + (b)): re-check closed
-		// under c.mu, and contain quic-go's dead-connection panic
-		// in closePathSafe instead of calling path.Close() raw.
+		// Same rule as the probe branch (N2 + (b) + quic-go#6438
+		// race): re-check closed under c.mu, and skip Path.Close()
+		// outright when the connection is already dead instead of
+		// calling it through closePathSafe.
 		c.mu.Lock()
 		closed := c.closed.Load()
 		if !closed {
-			closed = closePathSafe(path)
+			closed = c.closePathIfAlive(path)
 		}
 		c.mu.Unlock()
 		_ = qt.Close()
@@ -159,9 +169,56 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 	return bound, nil
 }
 
+// closePathIfAlive closes a migration path after a failed Probe/Switch,
+// unless the underlying QUIC connection is already dead — in which case
+// Path.Close() is skipped outright, not merely contained.
+//
+// Why skip, not just recover: quic-go v0.54.0's connIDManager.closed
+// flag is read unsynchronized in assertNotClosed (conn_id_manager.go:318,
+// reached via RetireConnIDForPath when a probe is still pending) and
+// written unsynchronized in connIDManager.Close() (conn_id_manager.go:189,
+// the run loop's handleCloseError defer). Calling Path.Close() after the
+// peer closed therefore races with the run loop even when the panic is
+// contained — the race detector flags it, as seen in
+// TestMigratePeerCloseDuringProbeNoPanic under -race -count=10. That race
+// and the (b) panic are the same defect in two forms.
+//
+// Why the skip is safe and race-free:
+//   - Conn.Context() is cancelled by the run loop's deferred ctxCancel,
+//     which is registered first in Conn.run() (connection.go:517) and
+//     therefore runs last — after handleCloseError's deferred
+//     connIDManager.Close(). Observing Context().Done() closed
+//     establishes a happens-before edge to that write, so the check
+//     itself cannot race with it.
+//   - Once the connection is dead, its path manager and paths die with
+//     it; Path.Close() has nothing left to release. The only resources
+//     that escape the connection's lifetime are the separately-owned
+//     qt/pc, which the caller still closes.
+//   - The local-Close case is already excluded by the caller's closed
+//     re-check under c.mu; this covers the peer-close case, where
+//     c.closed is still false because nobody called Close() locally.
+//
+// Residual TOCTOU window: the peer may close between this check and the
+// Path.Close() call. That window is covered by closePathSafe's recover
+// below (panic contained, reported as dead); it is microseconds wide,
+// versus the seconds-long probe window the check closes.
+func (c *quicConn) closePathIfAlive(path *quic.Path) (dead bool) {
+	select {
+	case <-c.qc.Context().Done():
+		return true
+	default:
+	}
+	return closePathSafe(path)
+}
+
 // closePathSafe closes a migration path after a failed Probe/Switch,
 // containing quic-go v0.54.0's panic when the connection died while a
 // path challenge was still pending (I5 A1, known limitation (b)).
+// It is the fallback for the residual TOCTOU window left by
+// closePathIfAlive's Context check (peer closes between the check and
+// the call); the common peer-close case never reaches it, because
+// closePathIfAlive skips Path.Close() outright once the connection is
+// dead — containment alone does not stop the DATA RACE (quic-go#6438).
 // Mechanism, verified against the module-cache source: Probe only
 // returns on its own timeout / validation / abandon — it never watches
 // the connection — so a peer close during the probe window runs the
@@ -171,9 +228,11 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 // retireConnID -> connIDManager.assertNotClosed() panics with
 // "connection ID manager is closed" (conn_id_manager.go:317-320,
 // path_manager_outgoing.go:192-194). The local Close() case is
-// already excluded by the caller's closed re-check under c.mu; this
-// helper covers the peer-close case, where c.closed is still false
-// because nobody called Close() locally.
+// already excluded by the caller's closed re-check under c.mu, and the
+// common peer-close case by closePathIfAlive's Context check above;
+// this helper covers only the residual window where the peer closes
+// between that check and the call, with c.closed still false because
+// nobody called Close() locally.
 //
 // Boundary, stated exactly: only that one panic string is swallowed,
 // and it is reported to the caller as "dead" so Migrate returns
