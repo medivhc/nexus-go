@@ -706,12 +706,21 @@ func (t *quicTransport) Accept(ctx context.Context) (Conn, error) {
 	peer, err := remotePeerFromState(qc, t.creds)
 	if err != nil {
 		_ = qc.CloseWithError(0, "no peer certificate")
-		return nil, fmt.Errorf("transport: accept: %w", err)
+		// I5-A4: observe the failed accept (M12): a failed inbound
+		// handshake is the server-side half of a dial failure, and
+		// without it the accept queue's drain rate is invisible —
+		// the storm analysis (2026-12-09) had to infer it from
+		// log lines. Best-effort, never fails the accept.
+		acceptErr := fmt.Errorf("transport: accept: %w", err)
+		t.observeConn("in", core.PeerID{}, addrString(qc.LocalAddr()), addrString(qc.RemoteAddr()), core.PathDirect, core.PeerID{}, 0, "failed", acceptErr)
+		return nil, acceptErr
 	}
 	c.remotePeer = peer
 	if err := t.acceptHandshake(ctx, c); err != nil {
 		_ = qc.CloseWithError(0, "handshake failed")
-		return nil, fmt.Errorf("transport: accept handshake: %w", err)
+		acceptErr := fmt.Errorf("transport: accept handshake: %w", err)
+		t.observeConn("in", peer, addrString(qc.LocalAddr()), addrString(qc.RemoteAddr()), core.PathDirect, core.PeerID{}, time.Since(hsStart), "failed", acceptErr)
+		return nil, acceptErr
 	}
 	// Initial RTT sample: the app-level handshake duration (~1 RTT).
 	// Same seed role as the dial side's QUIC+app handshake duration.
