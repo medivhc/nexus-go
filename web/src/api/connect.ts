@@ -113,6 +113,7 @@ export class ConnectApi implements Api {
   private routing: PromiseClient<typeof RoutingService>;
   private doctor: PromiseClient<typeof DoctorService>;
   private terminal: PromiseClient<typeof TerminalService>;
+  private vault: PromiseClient<typeof VaultService>;
   private agent: PromiseClient<typeof AgentService>;
   private share: PromiseClient<typeof ShareService>;
   private baseUrl: string;
@@ -668,6 +669,7 @@ export class ConnectApi implements Api {
     if (!token) return null;
     const p = path.startsWith("/") ? path : `/${path}`;
     return `${this.baseUrl}/svc/${encodeURIComponent(name)}${p}?token=${encodeURIComponent(token)}`;
+  }
   // ask_human push (I5 C1, m8): the console subscribes to the same
   // WatchQuestions stream `nexus agent watch` uses — questions
   // arrive as they are asked, never by polling.
