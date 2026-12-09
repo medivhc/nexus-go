@@ -58,14 +58,29 @@ const (
 	testHTTPPort4      = 18311
 	testInternalSOCKS4 = 18313
 	// Port set 5: UDP .internal test (mixed-port UDP ASSOCIATE).
-	testMixedPort5     = 18320
-	testHTTPPort5      = 18321
-	testInternalSOCKS5 = 18323
 	// Port set 6: app-rule enforcement test (PROCESS-NAME / AND).
-	testMixedPort6     = 18330
-	testHTTPPort6      = 18331
-	testInternalSOCKS6 = 18333
+	// Sets 5/6 are NOT fixed consts: nextEntryPorts hands out a
+	// fresh triple per invocation (see below).
 )
+
+// nextEntryPorts hands out a fresh port triple per Entry test
+// invocation. mihomo's listeners survive Entry.Stop in-process —
+// executor.Shutdown only closes the TUN listener, and ReCreate*
+// reuses a same-address listener instead of closing it — so a
+// repeated Start on the same fixed ports fails the B7 pre-flight
+// bind check (every -count=N repeat after the first). The file's
+// "each Start test gets its own triple" rule therefore applies per
+// invocation, not per test: the two tests that must survive -count
+// repeats (UDP .internal, app-rule enforcement) allocate here.
+// The shared recording-DNS port stays fixed: that listener is ours
+// and closes with the test (t.Cleanup), so it rebinds cleanly.
+var entryPortSeq atomic.Int32
+
+func nextEntryPorts() (mixed, http, internal int) {
+	n := int(entryPortSeq.Add(1)) - 1
+	base := 18400 + n*10
+	return base, base + 1, base + 3
+}
 
 // recordingDNS is a minimal DNS server over TCP that records every
 // question name it sees and answers every A query with 127.0.0.1.
@@ -401,15 +416,28 @@ func socks5UDPEcho(t *testing.T, proxyAddr, host string, port int, payload []byt
 	if err != nil {
 		return nil, fmt.Errorf("read udp echo reply: %w", err)
 	}
-	if n < 4+1+len(host)+2 {
+	if n < 4 {
 		return nil, fmt.Errorf("udp echo reply too short: %d bytes", n)
 	}
 	// Strip the SOCKS5 UDP header (RSV 2, FRAG 1, ATYP + addr + port).
-	off := 3
+	// The reply address need not mirror the request: mihomo answers
+	// with its UDP relay's IPv4 address (ATYP=1, a 10-byte header),
+	// so no minimum length is assumed from the requested host — the
+	// old pre-check (4+1+len(host)+2) demanded a domain-form reply
+	// and rejected the valid 22-byte IPv4-form echo (10-byte header
+	// + 12-byte "hello-m5-udp"). The strip below is the real check.
+	// off starts at 4 (RSV 2 + FRAG 1 + ATYP 1); the old code started
+	// at 3, dropping the ATYP byte, so an IPv4-form reply was
+	// stripped one byte short (the relay port's low byte leaked into
+	// the payload as "\xf8hello-m5-udp").
+	off := 4
 	switch buf[3] {
 	case 0x01:
 		off += 4 + 2
 	case 0x03:
+		if n < 5 {
+			return nil, fmt.Errorf("udp echo reply header overruns packet: %d > %d", 5, n)
+		}
 		off += 1 + int(buf[4]) + 2
 	case 0x04:
 		off += 16 + 2
@@ -689,6 +717,7 @@ func TestEntryServesInternalUDPOverSOCKS5(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dns := startRecordingDNS(t)
 	targetPort := startUDPEchoTarget(t)
+	mixedPort, httpPort, internalSOCKS := nextEntryPorts()
 
 	s, self, _ := testStore(t, "svc-box")
 	e := NewEngine(s.Dir(), s, self, nil)
@@ -696,18 +725,18 @@ func TestEntryServesInternalUDPOverSOCKS5(t *testing.T) {
 		t.Fatalf("Publish: %v", err)
 	}
 	entry := NewEntry(e, EntryConfig{
-		MixedPort:     testMixedPort5,
-		HTTPPort:      testHTTPPort5,
-		InternalSOCKS: testInternalSOCKS5,
+		MixedPort:     mixedPort,
+		HTTPPort:      httpPort,
+		InternalSOCKS: internalSOCKS,
 		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
 	})
 	if err := entry.Start(); err != nil {
 		t.Fatalf("Entry.Start: %v", err)
 	}
 	defer entry.Stop()
-	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort5))
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", mixedPort))
 
-	got, err := socks5UDPEcho(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort5), "echo.svc-box.internal", targetPort, []byte("hello-m5-udp"))
+	got, err := socks5UDPEcho(t, fmt.Sprintf("127.0.0.1:%d", mixedPort), "echo.svc-box.internal", targetPort, []byte("hello-m5-udp"))
 	if err != nil {
 		t.Fatalf("SOCKS5 UDP to .internal: %v", err)
 	}
@@ -860,7 +889,30 @@ func startCountingHTTPTarget(t *testing.T, body string) (int, *atomic.Int32) {
 // UDP loopback is unavailable. It runs on CI and real machines;
 // the sandbox-side proof is the live check on xc (see the fix
 // report I4-fix-review1.md).
+// processLookupOK probes whether this environment can resolve a
+// TCP connection's owning process (see processLookupOnce). One
+// attempt flakes ~1% of the time on xc (probe: 7/500), in two shapes:
+// (a) "lstat /proc/<pid>: no such file or directory" — a pid dir
+// vanishing mid-scan, transient; (b) "process of uid(0),inode(0) not
+// found" — the lookup matches a lingering TIME_WAIT socket sharing
+// the fresh connection's local port (mihomo's netlink dump keeps the
+// first port+IP match, and a TIME_WAIT entry carries uid/inode 0);
+// retrying the lookup on the SAME connection does not rescue (b),
+// a FRESH connection does (probe: 3/300 initial fails, all rescued
+// by a fresh retry, 0 unrescued). So retry the whole probe, fresh
+// connection each time, up to 3 attempts. The residual flake rate is
+// ~1e-6 per call; a failure then only skips the app-rule test once,
+// it never fails it.
 func processLookupOK() bool {
+	for attempt := 0; attempt < 3; attempt++ {
+		if processLookupOnce() {
+			return true
+		}
+	}
+	return false
+}
+
+func processLookupOnce() bool {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return false
@@ -896,7 +948,11 @@ func processLookupOK() bool {
 // this test binary itself: it connects to the entry's SOCKS5 port,
 // so mihomo's PROCESS-NAME lookup resolves the test binary's own
 // executable basename (Linux /proc/<pid>/exe). Four phases on one
-// entry, reloaded between phases (the Reload path SetRule uses):
+// entry, reloaded between phases (the Reload path SetRule uses).
+// A blocked phase is judged on two consecutive fresh connections:
+// one served fetch is a transient PROCESS-NAME lookup miss (~1%,
+// documented fail-open), two in a row means the rule is not
+// enforced — see the comment inside blocked().
 //
 //  1. L2 block for this binary -> target.test is refused, the
 //     target sees no connection at all.
@@ -930,29 +986,94 @@ func TestEntryAppRuleEnforcedOverSOCKS5(t *testing.T) {
 	if _, err := e.SetRule(Rule{App: selfApp, Action: ActionBlock}); err != nil {
 		t.Fatalf("SetRule L2 block: %v", err)
 	}
+	mixedPort, httpPort, internalSOCKS := nextEntryPorts()
 	entry := NewEntry(e, EntryConfig{
-		MixedPort:     testMixedPort6,
-		HTTPPort:      testHTTPPort6,
-		InternalSOCKS: testInternalSOCKS6,
+		MixedPort:     mixedPort,
+		HTTPPort:      httpPort,
+		InternalSOCKS: internalSOCKS,
 		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
 	})
 	if err := entry.Start(); err != nil {
 		t.Fatalf("Entry.Start: %v", err)
 	}
 	defer entry.Stop()
-	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort6))
-	proxy := fmt.Sprintf("127.0.0.1:%d", testMixedPort6)
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", mixedPort))
+	proxy := fmt.Sprintf("127.0.0.1:%d", mixedPort)
+
+	// Transient-miss accounting for blocked(): a blocked phase may
+	// let exactly one fetch through when mihomo's PROCESS-NAME
+	// lookup misses once (see the comment inside blocked); each such
+	// leaked fetch reaches the target once, so the final accepts
+	// check expects 2 (one per allowed phase) + transientMisses.
+	transientMisses := 0
 
 	blocked := func(what string) {
 		t.Helper()
 		before := accepts.Load()
-		if _, err := socks5Get(t, proxy, "target.test", targetPort); err == nil {
-			t.Fatalf("%s: SOCKS5 to target.test succeeded, want a refusal (app rule not enforced)", what)
+		// mihomo's SOCKS5 handshake replies success before the
+		// outbound dial, so a REJECT surfaces as err==nil with an
+		// EMPTY body, not as an error: "served" means the entry-ok
+		// body came back. A bare err==nil check mistakes an enforced
+		// block for a successful fetch (the phase-1 CI failure: the
+		// rule was enforced — no dial, no DNS query, target
+		// untouched — but the test reported success).
+		//
+		// "Served" is judged on TWO consecutive fresh connections,
+		// not one. A single served fetch is NOT proof the rule is
+		// broken: mihomo's PROCESS-NAME lookup misses ~1% of single
+		// attempts on xc (measured: 5/400 blocked fetches served in
+		// fix-i4-dns-retry's 20-round run, ~1.25%; independent probe
+		// of FindProcessName on the same machine: ~1.4%), and a miss
+		// fails the rule open — the connection falls through to the
+		// next rule and is served. The mechanism is upstream
+		// (mihomo v1.19.34 component/process/process_linux.go:
+		// resolveSocketByNetlink requests States=0xffffffff, sets
+		// uid/inode/err=nil for EVERY dump response before checking
+		// the port+IP match, and breaks on the FIRST match — so a
+		// lingering TIME_WAIT socket sharing the fresh connection's
+		// local port matches first with uid/inode 0, and the
+		// /proc scan then fails with "process of uid(0),inode(0)
+		// not found"; a pid dir vanishing mid-scan is the rarer
+		// second shape). This is the documented fail-open behaviour
+		// of the product (review-2 / mihomo.go:58-80): the rule
+		// cannot promise every single fetch is blocked, only that a
+		// working rule blocks persistently. So the correct assertion
+		// is persistent allow: two consecutive fresh connections
+		// both served means the rule is not enforced (a broken rule
+		// serves deterministically, every time); a single served
+		// fetch followed by a refusal is one transient lookup miss
+		// (probability of two consecutive misses ~0.01% per phase).
+		// This does NOT revive fix-round-3's rejected "retry
+		// blocked() until it blocks": that would tolerate a rule
+		// that applies late and hide a broken rule behind retries.
+		// Here the second fetch is an independent sample, not a
+		// wait-for-apply loop — if the rule is absent or wrong,
+		// both fetches serve and the test still fails, which the
+		// broken-rule control experiment in I4-fix-lookup-flake.md
+		// verifies. A transiently served fetch does reach the
+		// target once, so it is counted (transientMisses) and the
+		// final accepts check expects 2 + transientMisses.
+		served := 0
+		for attempt := 0; attempt < 2; attempt++ {
+			body, err := socks5Get(t, proxy, "target.test", targetPort)
+			if err == nil && strings.Contains(body, "entry-ok") {
+				served++
+				continue
+			}
+			break // refused (or errored before dialing): rule held.
 		}
-		// A refused connection must never have reached the target.
+		if served == 2 {
+			t.Fatalf("%s: SOCKS5 to target.test served entry-ok on 2 consecutive fresh connections, want a refusal (app rule persistently not enforced)", what)
+		}
+		if served == 1 {
+			transientMisses++
+			t.Logf("%s: one fetch transiently served (lookup miss), refused on retry — counted, not a failure", what)
+		}
+		// A refused connection must never have reached the target;
+		// a transiently served one reached it exactly once.
 		time.Sleep(200 * time.Millisecond)
-		if got := accepts.Load(); got != before {
-			t.Fatalf("%s: target accepted %d connection(s), want %d (block evaded at the dial)", what, got, before)
+		if got := accepts.Load(); got != before+int32(served) {
+			t.Fatalf("%s: target accepted %d connection(s), want %d (block evaded at the dial)", what, got, before+int32(served))
 		}
 	}
 	allowed := func(what string) {
@@ -990,7 +1111,7 @@ func TestEntryAppRuleEnforcedOverSOCKS5(t *testing.T) {
 	// 4. Same domain shape, other app: target.test is served.
 	reload([]Rule{{App: "no-such-process-name", Action: ActionBlock}})
 	allowed("phase 4 (L2 block, another app)")
-	if got := accepts.Load(); got != 2 {
-		t.Fatalf("target accepted %d connection(s), want 2 (one per allowed phase)", got)
+	if got := accepts.Load(); got != 2+int32(transientMisses) {
+		t.Fatalf("target accepted %d connection(s), want %d (one per allowed phase plus %d transient lookup miss(es) in blocked phases)", got, 2+int32(transientMisses), transientMisses)
 	}
 }
