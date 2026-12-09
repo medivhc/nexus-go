@@ -889,7 +889,30 @@ func startCountingHTTPTarget(t *testing.T, body string) (int, *atomic.Int32) {
 // UDP loopback is unavailable. It runs on CI and real machines;
 // the sandbox-side proof is the live check on xc (see the fix
 // report I4-fix-review1.md).
+// processLookupOK probes whether this environment can resolve a
+// TCP connection's owning process (see processLookupOnce). One
+// attempt flakes ~1% of the time on xc (probe: 7/500), in two shapes:
+// (a) "lstat /proc/<pid>: no such file or directory" — a pid dir
+// vanishing mid-scan, transient; (b) "process of uid(0),inode(0) not
+// found" — the lookup matches a lingering TIME_WAIT socket sharing
+// the fresh connection's local port (mihomo's netlink dump keeps the
+// first port+IP match, and a TIME_WAIT entry carries uid/inode 0);
+// retrying the lookup on the SAME connection does not rescue (b),
+// a FRESH connection does (probe: 3/300 initial fails, all rescued
+// by a fresh retry, 0 unrescued). So retry the whole probe, fresh
+// connection each time, up to 3 attempts. The residual flake rate is
+// ~1e-6 per call; a failure then only skips the app-rule test once,
+// it never fails it.
 func processLookupOK() bool {
+	for attempt := 0; attempt < 3; attempt++ {
+		if processLookupOnce() {
+			return true
+		}
+	}
+	return false
+}
+
+func processLookupOnce() bool {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return false

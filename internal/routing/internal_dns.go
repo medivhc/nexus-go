@@ -2,11 +2,13 @@ package routing
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // internalDNS is a minimal authoritative DNS server for the
@@ -48,7 +50,52 @@ var internalDNSRange = netip.MustParsePrefix("198.18.0.0/15")
 // the mapping is per-daemon-lifetime and must not outlive it.
 const internalDNSTTL = 60
 
+// internalDNSBindAttempts bounds the bind retry in newInternalDNS.
+// One attempt is the normal path (a fresh UDP :0 port whose TCP number
+// is free); retries only happen when the TCP number is already held,
+// which is rare per attempt but real under socket churn (see below).
+const internalDNSBindAttempts = 5
+
+// newInternalDNS starts the .internal DNS authority on one ephemeral
+// port shared by UDP and TCP.
+//
+// The bind is NOT atomic: the kernel hands UDP :0 a free UDP port P,
+// but UDP and TCP port spaces are independent, so P's TCP number may
+// already be held — by an unrelated listener, or by an established
+// connection whose local (ephemeral) port is P. On a busy machine
+// that is a ~1-2% chance per Start under test churn (xc probe:
+// 30/2000 collisions with 300 held loopback connections, 2/2000 bare;
+// the occupant was identified in /proc/net/tcp as a LISTEN socket in
+// one case and an ESTABLISHED connection's local port in the other).
+// A single attempt therefore flakes Entry.Start with
+// "bind: address already in use" about once per fifty Starts —
+// exactly the failure the coordinator caught in merged -count=10
+// runs (127.0.0.1:50780). So a TCP EADDRINUSE closes the UDP socket
+// and retries with a fresh ephemeral port; any other error returns
+// immediately. The first-attempt success path is byte-identical to
+// the old behaviour (same ports, same listeners, same error strings).
 func newInternalDNS() (*internalDNS, error) {
+	var lastErr error
+	for attempt := 0; attempt < internalDNSBindAttempts; attempt++ {
+		d, err := bindInternalDNS()
+		if err == nil {
+			return d, nil
+		}
+		lastErr = err
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, err
+		}
+		// EADDRINUSE: drop the UDP socket and try a fresh
+		// ephemeral port (the TCP number of the next draw is
+		// independent of this one).
+	}
+	return nil, fmt.Errorf("%w (after %d attempts)", lastErr, internalDNSBindAttempts)
+}
+
+// bindInternalDNS is one bind attempt: UDP :0, then TCP on the same
+// number. On TCP failure the UDP socket is closed, so a retry starts
+// from a clean slate.
+func bindInternalDNS() (*internalDNS, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -215,6 +216,69 @@ func TestInternalDNSServesTCP(t *testing.T) {
 	}
 	if name, ok := d.Lookup(ip); !ok || name != "udpecho.xc-pc-linux.internal" {
 		t.Fatalf("Lookup(%v) = (%q, %v), want (udpecho.xc-pc-linux.internal, true)", ip, name, ok)
+	}
+}
+
+// TestInternalDNSRetriesUnderPortPressure covers the non-atomic bind
+// in newInternalDNS (fix-i4-dns-retry): UDP :0 picks a free UDP port,
+// but the same number's TCP side may already be held by an unrelated
+// socket, so a single attempt flakes Entry.Start with EADDRINUSE
+// about once per fifty Starts under churn. The test pins a slice of
+// the ephemeral range first — 2000 held loopback connections, each
+// holding one ephemeral local TCP port (~7% of the ~28k range, so a
+// single bind attempt collides ~7% of the time) — then creates and
+// closes 100 authorities. Against the pre-fix single attempt that
+// fails with probability 1-(1-0.07)^100 ≈ 99.9%; with the bounded
+// retry (5 attempts) the per-create failure probability is ~0.07^5,
+// so the test passes unless the machine is far more loaded than this.
+// It needs only TCP loopback and socket binds, so it runs in the
+// sandbox too (no UDP traffic is sent).
+func TestInternalDNSRetriesUnderPortPressure(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	var mu sync.Mutex
+	var servers []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			servers = append(servers, c)
+			mu.Unlock()
+		}
+	}()
+	const held = 2000
+	clients := make([]net.Conn, 0, held)
+	for i := 0; i < held; i++ {
+		c, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+		if err != nil {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		clients = append(clients, c)
+	}
+	t.Cleanup(func() {
+		for _, c := range clients {
+			c.Close()
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range servers {
+			c.Close()
+		}
+	})
+	for i := 0; i < 100; i++ {
+		d, err := newInternalDNS()
+		if err != nil {
+			t.Fatalf("newInternalDNS #%d under port pressure: %v", i, err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close #%d: %v", i, err)
+		}
 	}
 }
 
