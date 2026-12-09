@@ -1447,7 +1447,11 @@ func TestObserveFailedDial(t *testing.T) {
 // in connections.jsonl — the 2026-12-09 storm analysis had to infer it
 // from daemon.log lines. The mem pair delivers in order, so the client's
 // Finished reaches the server before its CONNECTION_CLOSE: the server
-// queues the connection and Accept fails in the app handshake.
+// queues the connection and Accept fails in the app handshake. The test
+// waits 100ms after the raw dial so the server's Accept goroutine
+// dequeues first (I5-A4b): a CONNECTION_CLOSE that arrives before the
+// dequeue makes quic-go drop the queued connection and Accept blocks
+// until the context times out instead.
 func TestObserveFailedAccept(t *testing.T) {
 	srvPC, cliPC := newMemPair("10.0.0.1:4242", "10.0.0.2:5000")
 	srvCreds := newTestCredentials(t)
@@ -1493,6 +1497,21 @@ func TestObserveFailedAccept(t *testing.T) {
 	if err != nil {
 		t.Fatalf("raw dial: %v", err)
 	}
+	// I5-A4b: let the server's Accept goroutine dequeue the connection
+	// before aborting it. quic-go drops a queued connection from its
+	// accept queue when CONNECTION_CLOSE arrives before Accept dequeues
+	// it, so closing immediately after Dial returns — especially under
+	// -race, where the server goroutine is scheduled late — leaves
+	// ln.Accept blocked until the context times out and records zero
+	// events. The dequeue must happen first so the failure surfaces in
+	// acceptHandshake, which is the path the observation covers.
+	// There is no hook to observe the dequeue itself (it happens inside
+	// ln.Accept, before any recorder call), so a short sleep is the
+	// only way to order the two sides without touching product code;
+	// 100ms is orders of magnitude above goroutine scheduling latency
+	// even under -race, and the test still fails loudly (10s ctx
+	// timeout, 0 events) if the ordering ever regresses.
+	time.Sleep(100 * time.Millisecond)
 	_ = qc.CloseWithError(0, "dial: superseded")
 	select {
 	case err := <-acceptErr:
