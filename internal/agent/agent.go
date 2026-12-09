@@ -25,8 +25,10 @@ const (
 )
 
 // Budget bounds a task (DESIGN M9). MaxSteps caps the plan length;
-// Timeout bounds the whole task; MaxCostCents is recorded but
-// unmetered in V1 (see doc.go).
+// Timeout bounds the whole task; MaxCostCents bounds the metered
+// cost in cents (see meter.go). Zero means no cost limit — the same
+// convention as a zero MaxSteps/Timeout meaning "default" — so a
+// task that never sets a cost budget is never tripped by one.
 type Budget struct {
 	MaxSteps     int
 	Timeout      time.Duration
@@ -294,10 +296,14 @@ type taskFile struct {
 	MaxSteps     int       `json:"max_steps"`
 	TimeoutMs    int64     `json:"timeout_ms"`
 	MaxCostCents int64     `json:"max_cost_cents"`
-	Status       string    `json:"status"` // running | done | failed | cancelled
-	Error        string    `json:"error,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	FinishedAt   time.Time `json:"finished_at,omitempty"`
+	// CostCents is the metered cost actually incurred, in cents
+	// (M2). V1 tasks meter zero — no V1 tool reports a cost — and a
+	// zero here means "nothing reported a cost", never an estimate.
+	CostCents  int64     `json:"cost_cents"`
+	Status     string    `json:"status"` // running | done | failed | cancelled
+	Error      string    `json:"error,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	FinishedAt time.Time `json:"finished_at,omitempty"`
 }
 
 // TaskSummary is what List/replay read back: the record plus its

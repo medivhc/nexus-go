@@ -38,7 +38,9 @@ import (
 //
 // Error mapping: bad task / unknown tool / undeclared tool ->
 // InvalidArgument, unknown task -> NotFound, cancelling a finished
-// task -> FailedPrecondition.
+// task -> FailedPrecondition. AnswerQuestion maps unknown question
+// -> NotFound, invalid answer -> InvalidArgument, answering twice ->
+// FailedPrecondition (see mapAnswerError).
 type AgentService struct {
 	rt agent.Runtime
 	qs *agent.QuestionStore
@@ -53,8 +55,9 @@ func (s *AgentService) SubmitTask(ctx context.Context, req *connect.Request[nexu
 	task := agent.Task{
 		Goal: req.Msg.Task.Goal,
 		Budget: agent.Budget{
-			MaxSteps: int(req.Msg.Task.MaxSteps),
-			Timeout:  time.Duration(req.Msg.Task.TimeoutMs) * time.Millisecond,
+			MaxSteps:     int(req.Msg.Task.MaxSteps),
+			Timeout:      time.Duration(req.Msg.Task.TimeoutMs) * time.Millisecond,
+			MaxCostCents: req.Msg.Task.MaxCostCents,
 		},
 	}
 	for _, t := range req.Msg.Task.Tools {
@@ -122,6 +125,37 @@ func (s *AgentService) AskHuman(ctx context.Context, req *connect.Request[nexusv
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	return connect.NewResponse(&nexusv1.AskHumanResponse{Answer: answer}), nil
+}
+
+// AnswerQuestion answers a pending question (R139, I5 A3, proto
+// proposal P2): the RPC form of `nexus agent answer`. It validates
+// with the same ValidateAnswer the file path uses, so the two can
+// never disagree; it wakes the AskHuman waiter through the store.
+// Error mapping: unknown question -> NotFound, invalid answer ->
+// InvalidArgument, already answered -> FailedPrecondition.
+func (s *AgentService) AnswerQuestion(ctx context.Context, req *connect.Request[nexusv1.AnswerQuestionRequest]) (*connect.Response[nexusv1.AnswerQuestionResponse], error) {
+	norm, err := s.qs.Answer(req.Msg.QuestionId, req.Msg.Answer)
+	if err != nil {
+		return nil, mapAnswerError(err)
+	}
+	return connect.NewResponse(&nexusv1.AnswerQuestionResponse{NormalizedAnswer: norm}), nil
+}
+
+func mapAnswerError(err error) error {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "unknown question"):
+		return connect.NewError(connect.CodeNotFound, err)
+	case strings.Contains(msg, "already answered"):
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case strings.Contains(msg, "must be"),
+		strings.Contains(msg, "must name"),
+		strings.Contains(msg, "is not one of"),
+		strings.Contains(msg, "unknown question kind"):
+		return connect.NewError(connect.CodeInvalidArgument, err)
+	default:
+		return connect.NewError(connect.CodeInternal, err)
+	}
 }
 
 // mapTaskEvent maps a runtime event onto the proto event. See the

@@ -17,6 +17,13 @@ service AgentService {
   // AskHuman asks the owner a structured question (R139); the answer is
   // data, and the question may wake the owner with a push.
   rpc AskHuman(AskHumanRequest) returns (AskHumanResponse);
+  // AnswerQuestion answers a pending question (R139, I5 A3): the RPC
+  // form of `nexus agent answer`, so an answer no longer depends on
+  // the CLI and the daemon sharing a machine (the file path stays as
+  // the fallback when the daemon is down). Remote (cross-device)
+  // answering dials this RPC over the QUIC control plane; the
+  // dial-out is a follow-up, not part of this method.
+  rpc AnswerQuestion(AnswerQuestionRequest) returns (AnswerQuestionResponse);
 }
 
 message Task {
@@ -24,6 +31,12 @@ message Task {
   repeated string tools = 2; // declared tools only (tool sandbox)
   int32 max_steps = 3;
   int64 timeout_ms = 4;
+  // max_cost_cents bounds the task's metered cost (I5 A3, M2). Zero
+  // means no cost limit (same convention as max_steps/timeout_ms
+  // zero meaning "default"). V1 has no metered tool, so the meter
+  // stays at zero and this budget can never trip until one lands;
+  // the runner enforces it the moment a meter reports cost.
+  int64 max_cost_cents = 5;
 }
 
 message SubmitTaskRequest {
@@ -64,4 +77,13 @@ message AskHumanRequest {
 
 message AskHumanResponse {
   string answer = 1;
+}
+
+message AnswerQuestionRequest {
+  string question_id = 1;
+  string answer = 2;
+}
+
+message AnswerQuestionResponse {
+  string normalized_answer = 1; // e.g. confirm "y" -> "yes"
 }

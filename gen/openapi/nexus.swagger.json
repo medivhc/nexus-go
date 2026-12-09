@@ -35,6 +35,39 @@
     "application/json"
   ],
   "paths": {
+    "/nexus.v1.AgentService/AnswerQuestion": {
+      "post": {
+        "summary": "AnswerQuestion answers a pending question (R139, I5 A3): the RPC\nform of `nexus agent answer`, so an answer no longer depends on\nthe CLI and the daemon sharing a machine (the file path stays as\nthe fallback when the daemon is down). Remote (cross-device)\nanswering dials this RPC over the QUIC control plane; the\ndial-out is a follow-up, not part of this method.",
+        "operationId": "AgentService_AnswerQuestion",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1AnswerQuestionResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1AnswerQuestionRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
     "/nexus.v1.AgentService/AskHuman": {
       "post": {
         "summary": "AskHuman asks the owner a structured question (R139); the answer is\ndata, and the question may wake the owner with a push.",
@@ -1267,6 +1300,26 @@
         }
       }
     },
+    "v1AnswerQuestionRequest": {
+      "type": "object",
+      "properties": {
+        "questionId": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        }
+      }
+    },
+    "v1AnswerQuestionResponse": {
+      "type": "object",
+      "properties": {
+        "normalizedAnswer": {
+          "type": "string",
+          "title": "e.g. confirm \"y\" -\u003e \"yes\""
+        }
+      }
+    },
     "v1AskHumanRequest": {
       "type": "object",
       "properties": {
@@ -2261,6 +2314,11 @@
         "timeoutMs": {
           "type": "string",
           "format": "int64"
+        },
+        "maxCostCents": {
+          "type": "string",
+          "format": "int64",
+          "description": "max_cost_cents bounds the task's metered cost (I5 A3, M2). Zero\nmeans no cost limit (same convention as max_steps/timeout_ms\nzero meaning \"default\"). V1 has no metered tool, so the meter\nstays at zero and this budget can never trip until one lands;\nthe runner enforces it the moment a meter reports cost."
         }
       }
     },

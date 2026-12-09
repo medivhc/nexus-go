@@ -50,12 +50,16 @@
 // Budget{MaxSteps, Timeout, MaxCostCents}. MaxSteps caps the plan
 // length (Submit counts the lines and rejects an over-long plan);
 // Timeout bounds the whole task (the step's process group is killed
-// on expiry, like a terminal Exec timeout); MaxCostCents is
-// recorded in the task file but no V1 tool call is metered, so the
-// meter stays at zero and a cost budget can never trip — the field
-// exists for the day a metered tool (an LLM call) lands, and the
-// runner enforces it the moment a meter reports cost. The CLI does
-// not expose a cost flag until there is something to meter.
+// on expiry, like a terminal Exec timeout); MaxCostCents bounds the
+// metered cost in cents (meter.go): after every step the runner adds
+// the step's reported cost to the task's meter, and a total over the
+// limit ends the task as budget_exceeded. Zero means no cost limit.
+// No V1 tool reports a cost, so V1 tasks meter zero and a cost
+// budget can never trip — the framework is real and enforced, the
+// zero is honest ("nothing reported a cost", never an estimate), and
+// the budget starts tripping the day a metered tool lands. The cost
+// actually incurred is recorded in task.json as cost_cents, and
+// `nexus agent replay` prints it next to the budget.
 //
 // # Cancel
 //
@@ -94,9 +98,10 @@
 // (confirm must be yes/no, single must be one option, multi a
 // comma-separated subset, text anything). A question is a file in
 // <dir>/questions/<qid>.json (pending, then answered): the AskHuman
-// RPC blocks on it, and `nexus agent answer` writes the answer file
-// from another process — the daemon's watcher notices the file and
-// wakes the waiter. The V1 wake-up is the daemon log line
+// RPC blocks on it, and the AnswerQuestion RPC answers it —
+// `nexus agent answer` calls that RPC, with the file write as its
+// fallback when the daemon is down (the daemon's watcher notices
+// the file on restart). The V1 wake-up is the daemon log line
 // ("ASK_HUMAN <qid> ...") plus `nexus agent questions` listing the
 // pending question; pushing the question over the roster-notice
 // channel (the manager dial-out pattern) is a named follow-up, not

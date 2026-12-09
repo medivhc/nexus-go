@@ -37,8 +37,12 @@ type RevocationChecker interface {
 //	0x02 terminal -> OnTerminalStream, when set (M4; see below)
 //	0x03 service -> ServiceHandler when wired (M5, I2); logged and
 //	                  closed when not (I1 behaviour)
+//	0x04 file    -> refused explicitly: the file workspace is a V1.1
+//	                  interface placeholder (M7, I5 A3) — the stream
+//	                  is logged as unimplemented and closed, never
+//	                  mistaken for an unknown kind.
 //	0x05 relay   -> Forwarder (forward.go)
-//	other        -> logged and closed (0x04 files land in V1.1)
+//	other        -> logged and closed
 //
 // The transport must already be listening (Transport.Listen was called by
 // the caller, e.g. cmd/nexus daemon); Serve only runs the Accept loop.
@@ -364,6 +368,14 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 		if err := s.forward.Handle(ctx, conn, stream); err != nil {
 			s.logf("relay stream: %v", err)
 		}
+	case transport.StreamFile:
+		// M7 (I5 A3): the file stream type is reserved, but the
+		// workspace is a V1.1 interface placeholder — there is no
+		// handler yet. Refuse explicitly (and say so in the log)
+		// instead of falling through to "unknown kind": a V1.1
+		// peer gets a clean close, and the log names the reason.
+		peer, _ := conn.PeerID()
+		s.logf("file stream from %x: workspace not implemented in V1 (M7 placeholder), closing", peer)
 	default:
 		peer, _ := conn.PeerID()
 		s.logf("unknown stream kind 0x%02x from %x: closing", kind, peer)

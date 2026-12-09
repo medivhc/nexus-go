@@ -125,10 +125,14 @@ func TestAnswerTwiceRejected(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if err := qs.Answer(qid, "yes"); err != nil {
+	norm, err := qs.Answer(qid, "yes")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := qs.Answer(qid, "no"); err == nil || !strings.Contains(err.Error(), "already answered") {
+	if norm != "yes" {
+		t.Fatalf("Answer returned %q, want yes (normalized)", norm)
+	}
+	if _, err := qs.Answer(qid, "no"); err == nil || !strings.Contains(err.Error(), "already answered") {
 		t.Fatalf("second answer err = %v, want already-answered", err)
 	}
 	select {

@@ -22,11 +22,17 @@ const (
 )
 
 type Task struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Goal          string                 `protobuf:"bytes,1,opt,name=goal,proto3" json:"goal,omitempty"`
-	Tools         []string               `protobuf:"bytes,2,rep,name=tools,proto3" json:"tools,omitempty"` // declared tools only (tool sandbox)
-	MaxSteps      int32                  `protobuf:"varint,3,opt,name=max_steps,json=maxSteps,proto3" json:"max_steps,omitempty"`
-	TimeoutMs     int64                  `protobuf:"varint,4,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Goal      string                 `protobuf:"bytes,1,opt,name=goal,proto3" json:"goal,omitempty"`
+	Tools     []string               `protobuf:"bytes,2,rep,name=tools,proto3" json:"tools,omitempty"` // declared tools only (tool sandbox)
+	MaxSteps  int32                  `protobuf:"varint,3,opt,name=max_steps,json=maxSteps,proto3" json:"max_steps,omitempty"`
+	TimeoutMs int64                  `protobuf:"varint,4,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
+	// max_cost_cents bounds the task's metered cost (I5 A3, M2). Zero
+	// means no cost limit (same convention as max_steps/timeout_ms
+	// zero meaning "default"). V1 has no metered tool, so the meter
+	// stays at zero and this budget can never trip until one lands;
+	// the runner enforces it the moment a meter reports cost.
+	MaxCostCents  int64 `protobuf:"varint,5,opt,name=max_cost_cents,json=maxCostCents,proto3" json:"max_cost_cents,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -85,6 +91,13 @@ func (x *Task) GetMaxSteps() int32 {
 func (x *Task) GetTimeoutMs() int64 {
 	if x != nil {
 		return x.TimeoutMs
+	}
+	return 0
+}
+
+func (x *Task) GetMaxCostCents() int64 {
+	if x != nil {
+		return x.MaxCostCents
 	}
 	return 0
 }
@@ -525,17 +538,114 @@ func (x *AskHumanResponse) GetAnswer() string {
 	return ""
 }
 
+type AnswerQuestionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	QuestionId    string                 `protobuf:"bytes,1,opt,name=question_id,json=questionId,proto3" json:"question_id,omitempty"`
+	Answer        string                 `protobuf:"bytes,2,opt,name=answer,proto3" json:"answer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AnswerQuestionRequest) Reset() {
+	*x = AnswerQuestionRequest{}
+	mi := &file_nexus_v1_agent_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnswerQuestionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnswerQuestionRequest) ProtoMessage() {}
+
+func (x *AnswerQuestionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_agent_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnswerQuestionRequest.ProtoReflect.Descriptor instead.
+func (*AnswerQuestionRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_agent_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *AnswerQuestionRequest) GetQuestionId() string {
+	if x != nil {
+		return x.QuestionId
+	}
+	return ""
+}
+
+func (x *AnswerQuestionRequest) GetAnswer() string {
+	if x != nil {
+		return x.Answer
+	}
+	return ""
+}
+
+type AnswerQuestionResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	NormalizedAnswer string                 `protobuf:"bytes,1,opt,name=normalized_answer,json=normalizedAnswer,proto3" json:"normalized_answer,omitempty"` // e.g. confirm "y" -> "yes"
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *AnswerQuestionResponse) Reset() {
+	*x = AnswerQuestionResponse{}
+	mi := &file_nexus_v1_agent_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnswerQuestionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnswerQuestionResponse) ProtoMessage() {}
+
+func (x *AnswerQuestionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_agent_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnswerQuestionResponse.ProtoReflect.Descriptor instead.
+func (*AnswerQuestionResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_agent_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *AnswerQuestionResponse) GetNormalizedAnswer() string {
+	if x != nil {
+		return x.NormalizedAnswer
+	}
+	return ""
+}
+
 var File_nexus_v1_agent_proto protoreflect.FileDescriptor
 
 const file_nexus_v1_agent_proto_rawDesc = "" +
 	"\n" +
-	"\x14nexus/v1/agent.proto\x12\bnexus.v1\"l\n" +
+	"\x14nexus/v1/agent.proto\x12\bnexus.v1\"\x92\x01\n" +
 	"\x04Task\x12\x12\n" +
 	"\x04goal\x18\x01 \x01(\tR\x04goal\x12\x14\n" +
 	"\x05tools\x18\x02 \x03(\tR\x05tools\x12\x1b\n" +
 	"\tmax_steps\x18\x03 \x01(\x05R\bmaxSteps\x12\x1d\n" +
 	"\n" +
-	"timeout_ms\x18\x04 \x01(\x03R\ttimeoutMs\"7\n" +
+	"timeout_ms\x18\x04 \x01(\x03R\ttimeoutMs\x12$\n" +
+	"\x0emax_cost_cents\x18\x05 \x01(\x03R\fmaxCostCents\"7\n" +
 	"\x11SubmitTaskRequest\x12\"\n" +
 	"\x04task\x18\x01 \x01(\v2\x0e.nexus.v1.TaskR\x04task\"-\n" +
 	"\x12SubmitTaskResponse\x12\x17\n" +
@@ -558,7 +668,13 @@ const file_nexus_v1_agent_proto_rawDesc = "" +
 	"\aoptions\x18\x03 \x03(\tR\aoptions\x12\x12\n" +
 	"\x04kind\x18\x04 \x01(\tR\x04kind\"*\n" +
 	"\x10AskHumanResponse\x12\x16\n" +
-	"\x06answer\x18\x01 \x01(\tR\x06answer2\xae\x02\n" +
+	"\x06answer\x18\x01 \x01(\tR\x06answer\"P\n" +
+	"\x15AnswerQuestionRequest\x12\x1f\n" +
+	"\vquestion_id\x18\x01 \x01(\tR\n" +
+	"questionId\x12\x16\n" +
+	"\x06answer\x18\x02 \x01(\tR\x06answer\"E\n" +
+	"\x16AnswerQuestionResponse\x12+\n" +
+	"\x11normalized_answer\x18\x01 \x01(\tR\x10normalizedAnswer2\x83\x03\n" +
 	"\fAgentService\x12G\n" +
 	"\n" +
 	"SubmitTask\x12\x1b.nexus.v1.SubmitTaskRequest\x1a\x1c.nexus.v1.SubmitTaskResponse\x12I\n" +
@@ -566,7 +682,8 @@ const file_nexus_v1_agent_proto_rawDesc = "" +
 	"TaskEvents\x12\x1b.nexus.v1.TaskEventsRequest\x1a\x1c.nexus.v1.TaskEventsResponse0\x01\x12G\n" +
 	"\n" +
 	"CancelTask\x12\x1b.nexus.v1.CancelTaskRequest\x1a\x1c.nexus.v1.CancelTaskResponse\x12A\n" +
-	"\bAskHuman\x12\x19.nexus.v1.AskHumanRequest\x1a\x1a.nexus.v1.AskHumanResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
+	"\bAskHuman\x12\x19.nexus.v1.AskHumanRequest\x1a\x1a.nexus.v1.AskHumanResponse\x12S\n" +
+	"\x0eAnswerQuestion\x12\x1f.nexus.v1.AnswerQuestionRequest\x1a .nexus.v1.AnswerQuestionResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
 
 var (
 	file_nexus_v1_agent_proto_rawDescOnce sync.Once
@@ -580,35 +697,39 @@ func file_nexus_v1_agent_proto_rawDescGZIP() []byte {
 	return file_nexus_v1_agent_proto_rawDescData
 }
 
-var file_nexus_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_nexus_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_nexus_v1_agent_proto_goTypes = []any{
-	(*Task)(nil),               // 0: nexus.v1.Task
-	(*SubmitTaskRequest)(nil),  // 1: nexus.v1.SubmitTaskRequest
-	(*SubmitTaskResponse)(nil), // 2: nexus.v1.SubmitTaskResponse
-	(*TaskEvent)(nil),          // 3: nexus.v1.TaskEvent
-	(*TaskEventsResponse)(nil), // 4: nexus.v1.TaskEventsResponse
-	(*TaskEventsRequest)(nil),  // 5: nexus.v1.TaskEventsRequest
-	(*CancelTaskRequest)(nil),  // 6: nexus.v1.CancelTaskRequest
-	(*CancelTaskResponse)(nil), // 7: nexus.v1.CancelTaskResponse
-	(*AskHumanRequest)(nil),    // 8: nexus.v1.AskHumanRequest
-	(*AskHumanResponse)(nil),   // 9: nexus.v1.AskHumanResponse
+	(*Task)(nil),                   // 0: nexus.v1.Task
+	(*SubmitTaskRequest)(nil),      // 1: nexus.v1.SubmitTaskRequest
+	(*SubmitTaskResponse)(nil),     // 2: nexus.v1.SubmitTaskResponse
+	(*TaskEvent)(nil),              // 3: nexus.v1.TaskEvent
+	(*TaskEventsResponse)(nil),     // 4: nexus.v1.TaskEventsResponse
+	(*TaskEventsRequest)(nil),      // 5: nexus.v1.TaskEventsRequest
+	(*CancelTaskRequest)(nil),      // 6: nexus.v1.CancelTaskRequest
+	(*CancelTaskResponse)(nil),     // 7: nexus.v1.CancelTaskResponse
+	(*AskHumanRequest)(nil),        // 8: nexus.v1.AskHumanRequest
+	(*AskHumanResponse)(nil),       // 9: nexus.v1.AskHumanResponse
+	(*AnswerQuestionRequest)(nil),  // 10: nexus.v1.AnswerQuestionRequest
+	(*AnswerQuestionResponse)(nil), // 11: nexus.v1.AnswerQuestionResponse
 }
 var file_nexus_v1_agent_proto_depIdxs = []int32{
-	0, // 0: nexus.v1.SubmitTaskRequest.task:type_name -> nexus.v1.Task
-	3, // 1: nexus.v1.TaskEventsResponse.event:type_name -> nexus.v1.TaskEvent
-	1, // 2: nexus.v1.AgentService.SubmitTask:input_type -> nexus.v1.SubmitTaskRequest
-	5, // 3: nexus.v1.AgentService.TaskEvents:input_type -> nexus.v1.TaskEventsRequest
-	6, // 4: nexus.v1.AgentService.CancelTask:input_type -> nexus.v1.CancelTaskRequest
-	8, // 5: nexus.v1.AgentService.AskHuman:input_type -> nexus.v1.AskHumanRequest
-	2, // 6: nexus.v1.AgentService.SubmitTask:output_type -> nexus.v1.SubmitTaskResponse
-	4, // 7: nexus.v1.AgentService.TaskEvents:output_type -> nexus.v1.TaskEventsResponse
-	7, // 8: nexus.v1.AgentService.CancelTask:output_type -> nexus.v1.CancelTaskResponse
-	9, // 9: nexus.v1.AgentService.AskHuman:output_type -> nexus.v1.AskHumanResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	0,  // 0: nexus.v1.SubmitTaskRequest.task:type_name -> nexus.v1.Task
+	3,  // 1: nexus.v1.TaskEventsResponse.event:type_name -> nexus.v1.TaskEvent
+	1,  // 2: nexus.v1.AgentService.SubmitTask:input_type -> nexus.v1.SubmitTaskRequest
+	5,  // 3: nexus.v1.AgentService.TaskEvents:input_type -> nexus.v1.TaskEventsRequest
+	6,  // 4: nexus.v1.AgentService.CancelTask:input_type -> nexus.v1.CancelTaskRequest
+	8,  // 5: nexus.v1.AgentService.AskHuman:input_type -> nexus.v1.AskHumanRequest
+	10, // 6: nexus.v1.AgentService.AnswerQuestion:input_type -> nexus.v1.AnswerQuestionRequest
+	2,  // 7: nexus.v1.AgentService.SubmitTask:output_type -> nexus.v1.SubmitTaskResponse
+	4,  // 8: nexus.v1.AgentService.TaskEvents:output_type -> nexus.v1.TaskEventsResponse
+	7,  // 9: nexus.v1.AgentService.CancelTask:output_type -> nexus.v1.CancelTaskResponse
+	9,  // 10: nexus.v1.AgentService.AskHuman:output_type -> nexus.v1.AskHumanResponse
+	11, // 11: nexus.v1.AgentService.AnswerQuestion:output_type -> nexus.v1.AnswerQuestionResponse
+	7,  // [7:12] is the sub-list for method output_type
+	2,  // [2:7] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_nexus_v1_agent_proto_init() }
@@ -622,7 +743,7 @@ func file_nexus_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nexus_v1_agent_proto_rawDesc), len(file_nexus_v1_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

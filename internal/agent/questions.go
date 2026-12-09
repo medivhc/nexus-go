@@ -229,10 +229,11 @@ func (s *QuestionStore) Ask(ctx context.Context, taskID, question, kind string, 
 
 // Answer validates and records an answer, waking a waiter if one is
 // registered. Answering twice is an error: the first answer stands.
-func (s *QuestionStore) Answer(id, answer string) error {
+// It returns the normalized answer (confirm "y" -> "yes", ...).
+func (s *QuestionStore) Answer(id, answer string) (string, error) {
 	norm, err := AnswerFile(s.Dir, id, answer)
 	if err != nil {
-		return err
+		return "", err
 	}
 	s.mu.Lock()
 	if wait, ok := s.waiters[id]; ok {
@@ -242,7 +243,7 @@ func (s *QuestionStore) Answer(id, answer string) error {
 		}
 	}
 	s.mu.Unlock()
-	return nil
+	return norm, nil
 }
 
 // AnswerFile is the file-level answer used by both the daemon store

@@ -242,6 +242,142 @@ func TestAgentServiceAskHuman(t *testing.T) {
 	}
 }
 
+// TestAgentServiceSubmitPassesMaxCostCents (M2, I5 A3): the proto
+// Task's max_cost_cents reaches the runner's budget and the task
+// record — the wire form of the internal Budget field.
+func TestAgentServiceSubmitPassesMaxCostCents(t *testing.T) {
+	client, runner, _ := testAgentServer(t)
+	ctx := context.Background()
+	resp, err := client.SubmitTask(ctx, connect.NewRequest(&nexusv1.SubmitTaskRequest{
+		Task: &nexusv1.Task{Goal: "echo cost-passthrough", Tools: []string{"terminal_exec"}, MaxCostCents: 250},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := agent.LoadTask(runner.Dir, agent.TaskID(resp.Msg.TaskId))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Record.MaxCostCents != 250 {
+		t.Fatalf("record max_cost_cents = %d, want 250", sum.Record.MaxCostCents)
+	}
+}
+
+// TestAgentServiceAnswerQuestion (m9 §3, I5 A3): a question asked
+// over AskHuman is answered over the AnswerQuestion RPC, and the
+// answer is normalized the same way the file path normalizes it
+// (confirm "y" -> "yes").
+func TestAgentServiceAnswerQuestion(t *testing.T) {
+	client, _, qs := testAgentServer(t)
+	ansCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		resp, err := client.AskHuman(context.Background(), connect.NewRequest(&nexusv1.AskHumanRequest{
+			Question: "Deploy?",
+			Kind:     "confirm",
+		}))
+		if err != nil {
+			errCh <- err
+			return
+		}
+		ansCh <- resp.Msg.Answer
+	}()
+	var qid string
+	deadline := time.Now().Add(10 * time.Second)
+	for qid == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("question never appeared")
+		}
+		list, _ := qs.List()
+		for _, q := range list {
+			if q.Status == "pending" {
+				qid = q.ID
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	resp, err := client.AnswerQuestion(context.Background(), connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+		QuestionId: qid,
+		Answer:     "y",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg.NormalizedAnswer != "yes" {
+		t.Fatalf("normalized answer = %q, want yes", resp.Msg.NormalizedAnswer)
+	}
+	select {
+	case ans := <-ansCh:
+		if ans != "yes" {
+			t.Fatalf("AskHuman answer = %q, want yes", ans)
+		}
+	case err := <-errCh:
+		t.Fatalf("AskHuman: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("AskHuman never returned")
+	}
+}
+
+// TestAgentServiceAnswerQuestionErrors: the error codes are the ones
+// the proposal promises — unknown question, invalid answer, and a
+// second answer each map distinctly.
+func TestAgentServiceAnswerQuestionErrors(t *testing.T) {
+	client, _, qs := testAgentServer(t)
+	ctx := context.Background()
+	_, err := client.AnswerQuestion(ctx, connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+		QuestionId: "q-nope",
+		Answer:     "yes",
+	}))
+	if err == nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("unknown question err = %v, want NotFound", err)
+	}
+	// A real pending question, answered badly, then well, then again.
+	askDone := make(chan struct{})
+	go func() {
+		defer close(askDone)
+		_, _ = client.AskHuman(ctx, connect.NewRequest(&nexusv1.AskHumanRequest{
+			Question: "Pick one",
+			Kind:     "single",
+			Options:  []string{"a", "b"},
+		}))
+	}()
+	var qid string
+	deadline := time.Now().Add(10 * time.Second)
+	for qid == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("question never appeared")
+		}
+		list, _ := qs.List()
+		for _, q := range list {
+			if q.Status == "pending" {
+				qid = q.ID
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_, err = client.AnswerQuestion(ctx, connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+		QuestionId: qid,
+		Answer:     "c",
+	}))
+	if err == nil || connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("invalid answer err = %v, want InvalidArgument", err)
+	}
+	if _, err := client.AnswerQuestion(ctx, connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+		QuestionId: qid,
+		Answer:     "a",
+	})); err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.AnswerQuestion(ctx, connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+		QuestionId: qid,
+		Answer:     "b",
+	}))
+	if err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("second answer err = %v, want FailedPrecondition", err)
+	}
+	<-askDone
+}
+
 // Ensure the fake satisfies the agent's ExecRunner.
 var _ agent.ExecRunner = (*fakeAgentExec)(nil)
 var _ = core.Service{}
