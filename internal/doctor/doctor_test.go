@@ -451,6 +451,28 @@ func TestPeerDial(t *testing.T) {
 		}
 	})
 
+	t.Run("revoked peer dial fails naming the revocation", func(t *testing.T) {
+		// I4, legacy 5: since the handshake itself refuses a
+		// revoked peer, the doctor's dial-only probe now detects
+		// revocation — before the fix the dial succeeded (the
+		// handshake completed; only stream service was withheld)
+		// and the probe passed a revoked peer. The probe surfaces
+		// the transport's revocation error verbatim, so the detail
+		// names the revocation instead of looking like a network
+		// failure.
+		peer := testDevice("xc", true, now)
+		tr := &fakeTransport{dialErr: errors.New("transport: dial refused: peer 01020304 is revoked")}
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}, tr)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "peer-dial/xc")
+		if c.Status != StatusFail {
+			t.Fatalf("peer-dial/xc = %+v, want fail", c)
+		}
+		if !strings.Contains(c.Detail, "revoked") {
+			t.Fatalf("peer-dial/xc detail = %q, want it to mention the revocation", c.Detail)
+		}
+	})
+
 	t.Run("self excluded, empty roster passes", func(t *testing.T) {
 		self := core.Device{PeerID: id, Name: "self", Addrs: []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:4433")}, LastSeen: now, Online: true}
 		tr := &fakeTransport{}

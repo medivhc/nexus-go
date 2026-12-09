@@ -16,8 +16,10 @@ import (
 
 // RevocationChecker is the optional Store extension consulted by
 // handleConn: a store that implements it (FileStore does, via
-// IsRevoked) has its revocation list enforced on inbound connections.
-// A store without it keeps the old behaviour (no check).
+// IsRevoked) has its revocation list enforced on inbound connections
+// as defence in depth — since I4 the primary enforcement is the
+// transport's Revoked callback, which refuses the QUIC handshake
+// itself. A store without it keeps the old behaviour (no check).
 type RevocationChecker interface {
 	IsRevoked(core.PeerID) bool
 }
@@ -186,15 +188,18 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) handleConn(ctx context.Context, conn Conn) {
 	defer conn.Close()
 	// Revocation is enforced here, before any stream is served: a
-	// revoked peer's connection is closed without dispatch. Boundary,
-	// stated plainly: the QUIC handshake already completed before
-	// Accept returned, so this does NOT stop a revoked peer's TLS
-	// session from being established — it only withholds all stream
-	// service (0x01 join, 0x05 relay) on this node. Refusing the
-	// handshake itself is a transport-level hook and I4 work. (A
-	// revoked peer is also absent from the roster, so the Forwarder's
-	// membership check would refuse it anyway; this closes the door
-	// one step earlier, at the connection.)
+	// revoked peer's connection is closed without dispatch. Since I4
+	// this is defence in depth, not the enforcement point: when the
+	// transport was built with a Revoked callback (the daemon wires
+	// store.IsRevoked), the QUIC handshake itself already refused
+	// the revoked peer and Accept never saw the connection. This
+	// check still matters for transports built without the callback
+	// (tests, other callers) and for a peer revoked after its
+	// session was established — the live-connection registry below
+	// (TerminatePeers) cuts those off. (A revoked peer is also
+	// absent from the roster, so the Forwarder's membership check
+	// would refuse it anyway; this closes the door one step earlier,
+	// at the connection.)
 	peer, err := conn.PeerID()
 	if err == nil {
 		if rc, ok := s.Store.(RevocationChecker); ok && rc.IsRevoked(peer) {

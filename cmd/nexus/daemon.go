@@ -152,6 +152,12 @@ func cmdDaemon(args []string) error {
 	tr, err := transport.New(transport.Options{
 		Credentials: store.Credentials(),
 		DeviceName:  deviceName,
+		// Handshake-layer revocation (I4, legacy 5): a revoked
+		// peer's QUIC handshake is refused outright, so no TLS
+		// session is established. FileStore.IsRevoked is a local
+		// roster read under the store mutex — cheap enough to run
+		// inside the handshake.
+		Revoked: store.IsRevoked,
 	})
 	if err != nil {
 		return fmt.Errorf("build transport: %w", err)
