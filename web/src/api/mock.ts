@@ -2,9 +2,12 @@
 // proto responses. Used to develop the four pages before M3 is complete
 // (DoctorService server, real ExplainRoute RTT) and as the offline demo.
 // Data mirrors the Stitch v2 design screens (stitch-*-v2.png): the same
-// six devices, eight services, three live tunnels, relay pool and the
+// seven devices, eight services, relay pool and the
 // "10 项通过、2 项提示" doctor report — including the rules-telemetry
 // warning that the overview page shows as its bottom banner.
+// racknerd-1e8245e is a roster device here (it is a real mesh member in
+// production): ListRelays names relays via the roster, so a relay that
+// is not in the roster could not be named on the paths page.
 //
 // Scenarios (query param ?mock=...):
 //   default — the full design-screen dataset.
@@ -18,7 +21,11 @@ import {
   Service,
 } from "../gen/nexus/v1/common_pb.js";
 import { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
-import { Rule } from "../gen/nexus/v1/routing_pb.js";
+import {
+  ListPathsResponse,
+  RelayStatus,
+  Rule,
+} from "../gen/nexus/v1/routing_pb.js";
 import type {
   Api,
   DoctorReport,
@@ -95,6 +102,37 @@ function path(
   });
 }
 
+/** Server id format (internal/relay/paths.go): "<via>:<hex peer[:4]>".
+ *  The paths page attributes a ListPaths row to its destination device
+ *  by this prefix — no other Path field names the destination. */
+function pathId(via: string, deviceName: string): string {
+  return `${via}:${hex(peerId(deviceName).slice(0, 4))}`;
+}
+
+/** Paths from this node to one device, mirroring the resolve() values
+ *  for that device. The design screen's per-service rows collapse to
+ *  one row per destination device under ListPaths. */
+function pathsTo(deviceName: string): Path[] {
+  switch (deviceName) {
+    case "NU-SH-1217":
+      return [path(pathId("direct", deviceName), "direct", undefined, 18, 0, 93)];
+    case "手机":
+      return [path(pathId("direct", deviceName), "direct", undefined, 24, 0, 90)];
+    case "MacBook Pro":
+      return [path(pathId("relay", deviceName), "relay", "sg-relay-01", 142, 0, 55)];
+    case "nas-home":
+      // Offline: the direct dial fails, so no direct row; the relay row
+      // survives from the probe cache with RTT 0 ("未测得", never 0 ms).
+      return [path(pathId("relay", deviceName), "relay", "sg-relay-01", 0, 0, 20)];
+    case "sg-relay-01":
+      return [path(pathId("direct", deviceName), "direct", undefined, 142, 0, 55)];
+    case "racknerd-1e8245e":
+      return [path(pathId("direct", deviceName), "direct", undefined, 161, 0, 50)];
+    default:
+      return [];
+  }
+}
+
 function check(
   name: string,
   status: string,
@@ -104,16 +142,6 @@ function check(
   return new CheckEvent({ name, status, detail, hint });
 }
 
-/** Relay-pool entry. The proto has no ListRelays RPC; the live client
- *  derives the pool from ExplainRoute/Resolve responses (see connect.ts),
- *  so the mock carries the same shape the pages render. */
-export interface MockRelay {
-  name: string;
-  rttMs: number | null;
-  online: boolean;
-  lastProbeAgoSec: number | null;
-}
-
 const DEFAULT_DEVICES: Device[] = [
   device("xc-pc-linux", true, { terminal: "1", service: "1", exit: "1" }, 0),
   device("NU-SH-1217", true, { terminal: "1", service: "1" }, 0),
@@ -121,6 +149,7 @@ const DEFAULT_DEVICES: Device[] = [
   device("MacBook Pro", true, { terminal: "1", service: "1" }, 0),
   device("nas-home", false, { service: "1" }, 2 * 3600),
   device("sg-relay-01", true, { relay: "1", service: "1" }, 0),
+  device("racknerd-1e8245e", true, { relay: "1" }, 0),
 ];
 
 const DEFAULT_SERVICES: Service[] = [
@@ -132,11 +161,6 @@ const DEFAULT_SERVICES: Service[] = [
   service("Grafana", "sg-relay-01", "http", 3000, Health.DEGRADED),
   service("files", "手机", "tcp", 8080, Health.OK),
   service("notes", "MacBook Pro", "http", 3000, Health.OK),
-];
-
-const DEFAULT_RELAYS: MockRelay[] = [
-  { name: "sg-relay-01", rttMs: 142, online: true, lastProbeAgoSec: 12 },
-  { name: "racknerd-1e8245e", rttMs: null, online: true, lastProbeAgoSec: 8 },
 ];
 
 /** Per-destination canned ExplainRoute answers (design-screen values).
@@ -210,7 +234,6 @@ function hex(bytes: Uint8Array): string {
 export class MockApi implements Api {
   private devices: Device[];
   private services: Service[];
-  readonly relays: MockRelay[];
   private checks: CheckEvent[];
   private rosterVersion = 6n;
   private empty: boolean;
@@ -219,7 +242,6 @@ export class MockApi implements Api {
     this.empty = scenario === "empty";
     this.devices = this.empty ? [] : DEFAULT_DEVICES.map((d) => d);
     this.services = this.empty ? [] : DEFAULT_SERVICES.map((s) => s);
-    this.relays = this.empty ? [] : DEFAULT_RELAYS.map((r) => ({ ...r }));
     this.checks = this.empty ? [] : DEFAULT_CHECKS.map((c) => c);
   }
 
@@ -324,6 +346,58 @@ export class MockApi implements Api {
       paths.push(path(`${short}-relay`, "relay", "sg-relay-01", 142, 0, 55));
     }
     return { service: svc, paths };
+  }
+
+  async listPaths(peerId?: Uint8Array<ArrayBuffer>): Promise<ListPathsResponse> {
+    await this.lag();
+    // Self is the first device (design screen: 本机 · xc-pc-linux); the
+    // real server skips self for an empty peer_id, so the mock does too.
+    const self = this.devices[0];
+    const targets = this.devices.filter(
+      (d) => !self || hex(d.peerId) !== hex(self.peerId),
+    );
+    if (peerId && peerId.length > 0) {
+      const hit = targets.find((d) => hex(d.peerId) === hex(peerId));
+      if (!hit) {
+        throw new ConnectError("设备不在名册中", Code.NotFound);
+      }
+      return new ListPathsResponse({
+        paths: pathsTo(hit.name),
+        localViewOnly: true,
+      });
+    }
+    return new ListPathsResponse({
+      paths: targets.flatMap((d) => pathsTo(d.name)),
+      localViewOnly: true,
+    });
+  }
+
+  async listRelays(): Promise<RelayStatus[]> {
+    await this.lag();
+    if (this.empty) return [];
+    // Design-screen pool: sg-relay-01 probed 12s ago at 142 ms;
+    // racknerd-1e8245e probed 8s ago with no RTT (last_rtt_ms 0 =
+    // unprobed — the page renders "未探测", never "0 ms").
+    const now = Math.floor(Date.now() / 1000);
+    const byName = new Map(this.devices.map((d) => [d.name, d]));
+    const relay = (
+      name: string,
+      lastRttMs: number,
+      lastProbeAgoSec: number,
+    ): RelayStatus => {
+      const d = byName.get(name);
+      return new RelayStatus({
+        peerId: peerId(name),
+        addrs: d ? [...d.addrs] : [],
+        lastRttMs: BigInt(lastRttMs),
+        lastProbeUnix: BigInt(now - lastProbeAgoSec),
+        online: d ? d.online : true,
+      });
+    };
+    return [
+      relay("sg-relay-01", 142, 12),
+      relay("racknerd-1e8245e", 0, 8),
+    ];
   }
 
   async explainRoute(dst: string): Promise<RouteExplanation> {

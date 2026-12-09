@@ -64,12 +64,13 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
   目的地仍为 0）。
 - **设备延迟**：proto 的 `Device` 没有 RTT 字段，页面逐设备调
   `ExplainRoute（设备名）`取得；失败或 0 → “未测得”。
-- **路径列表**：proto 无 ListPaths，逐服务调 `DirectoryService.Resolve`
-  取 `Path`（`Resolve` 要求完整 `.internal` 名，短名会报 not_found；
-  页面始终传 `ListServices` 返回的全名）。
-- **中继池**：proto 无 ListRelays，live 下由已解析路径中 `via=relay/transit`
-  的条目推导（名字经设备名册查 PeerID）；mock 直接给稿里的两条。
-  live 下“最近探测”无来源，显示“未测得”。
+- **路径列表**：调 `RoutingService.ListPaths`（I4 P1）。响应仅本机视角
+  （`localViewOnly=true`）：只返回本机发起的路径，跨对不在响应里，
+  页面标注“仅本机视角”，缺失不渲染成“断开”。`Path` 无终点字段，
+  终点由 `id` 后缀 `<via>:<hex peer[:4]>` 对名册查名（见 `Paths.tsx`）。
+- **中继池**：调 `RoutingService.ListRelays`（I4 P2），名字经设备名册查
+  PeerID；未探过时 `last_rtt_ms`/`last_probe_unix` 为 0，页面渲染
+  “未探测”/“—”，不显示 0 ms；`online` 是名册最后已知状态。
 - **服务页“打开”**：复制 `<服务>.<设备>.internal:<端口>` 到剪贴板，
   不做假跳转（浏览器里 `.internal` 本来也解析不了）。
 - **设备页“升级”**：无对应 RPC，按钮禁用并注明原因；“远程诊断”跑全网
@@ -84,15 +85,17 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 
 以下缺口仍在页面里用推导/禁用兜底；已闭合的项见后：
 
-1. 无 ListPaths / ListRelays（路径列表与中继池现为推导值）——延期 I4。
-2. 无每设备 RTT 字段（现逐设备 ExplainRoute）。
-3. `ListServices` 只列本机服务（I2 已知限制）；`Resolve` 远端返回 port 0
+1. 无每设备 RTT 字段（现逐设备 ExplainRoute）。
+2. `ListServices` 只列本机服务（I2 已知限制）；`Resolve` 远端返回 port 0
    ——远端服务列表延期 I4。
-4. `Path.score` 的量纲未在 proto 写明（实测 0–100，页面已归一）。
+3. `Path.score` 的量纲未在 proto 写明（实测 0–100，页面已归一）。
 
 已闭合（I3 集成）：`DoctorService` 服务端已注册（`RunChecks`/`GetReport`
 均可用）；`ExplainRoute` RTT 已实测（内拨测，见 `I3-TASK.md` §4）；
 `NodeService.Invite` 已落地（设备页“生成邀请码”）。
+
+已闭合（I4 m6）：`RoutingService.ListPaths` / `ListRelays` 已落地，路径列表
+与中继池不再是推导值（见 `m6-multipath-proto-proposal.md` P1/P2）。
 
 ## 集成：daemon 接线点（I3 集成已做）
 

@@ -33,6 +33,8 @@ import {
 } from "../gen/nexus/v1/directory_pb.js";
 import {
   ExplainRouteRequest,
+  ListPathsRequest,
+  ListRelaysRequest,
   ListRulesRequest,
 } from "../gen/nexus/v1/routing_pb.js";
 import {
@@ -144,6 +146,17 @@ export class ConnectApi implements Api {
       via: res.via,
       rttMs: res.rttMs,
     };
+  }
+
+  async listPaths(peerId?: Uint8Array<ArrayBuffer>) {
+    return this.routing.listPaths(
+      new ListPathsRequest({ peerId: peerId ?? new Uint8Array(0) }),
+    );
+  }
+
+  async listRelays() {
+    const res = await this.routing.listRelays(new ListRelaysRequest({}));
+    return res.relays;
   }
 
   async listRules() {

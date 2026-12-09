@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Path } from "../gen/nexus/v1/common_pb.js";
+import type { RelayStatus } from "../gen/nexus/v1/routing_pb.js";
 import { useApi } from "../api/context.js";
-import { relayPoolFor } from "../api/index.js";
 import {
   CardTitle,
   Chip,
@@ -29,8 +29,12 @@ interface PathRow {
   path: Path;
 }
 
+function hex(bytes: Uint8Array): string {
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function Paths() {
-  const { api, mode } = useApi();
+  const { api } = useApi();
   const [dst, setDst] = useState("code-server");
   const [explain, setExplain] = useState<
     { destination: string; reason: string; via: string; rttMs: bigint } | undefined
@@ -40,39 +44,41 @@ export function Paths() {
   const [doctorOpen, setDoctorOpen] = useState(false);
 
   const devicesLoad = useLoad(() => api.listDevices(), [api]);
-  const servicesLoad = useLoad(() => api.listServices(), [api]);
   const reportLoad = useLoad(() => api.getReport(), [api]);
 
   const devices = devicesLoad.data?.devices ?? [];
-  const services = servicesLoad.data ?? [];
 
-  // Path rows: Resolve each service -> its usable Paths. The proto has no
-  // ListPaths RPC; Resolve is the only source of Path objects.
-  const pathsLoad = useLoad(
-    async (): Promise<PathRow[]> => {
-      const rows: PathRow[] = [];
-      await Promise.all(
-        services.map(async (s) => {
-          try {
-            const r = await api.resolve(s.name);
-            for (const p of r.paths) {
-            rows.push({ from: "本机", to: s.device, path: p });
-            }
-          } catch {
-            // One service failing to resolve only drops its rows.
-          }
-        }),
-      );
-      return rows;
-    },
-    [api, services.map((s) => s.name).join("|")],
+  // Path rows: RoutingService.ListPaths (I4 P1). The response is
+  // local-view only (localViewOnly): only paths this node initiates are
+  // returned, cross-pairs never are, and a missing row means "not
+  // measured from here" — never "down". Path carries no destination
+  // field; the destination is the id suffix "<via>:<hex peer[:4]>"
+  // (internal/relay/paths.go), resolved to a roster name here.
+  const pathsLoad = useLoad(() => api.listPaths(), [api]);
+  const paths = pathsLoad.data?.paths ?? [];
+  const localViewOnly = pathsLoad.data?.localViewOnly ?? true;
+  const byPeerPrefix = new Map(
+    devices.map((d) => [hex(d.peerId.slice(0, 4)), d.name]),
   );
-  const rows = pathsLoad.data ?? [];
-  const relays = relayPoolFor(
-    { api, mode, detail: "" },
-    rows.map((r) => r.path),
-    devices,
-  );
+  const rows: PathRow[] = paths.map((p) => {
+    const i = p.id.indexOf(":");
+    const key = i >= 0 ? p.id.slice(i + 1) : p.id;
+    return {
+      from: "本机",
+      to: byPeerPrefix.get(key) ?? "未知设备",
+      path: p,
+    };
+  });
+
+  // Relay pool: RoutingService.ListRelays (I4 P2) — the pool with last
+  // probe results. online is the roster's last known state, not a probe
+  // verdict; lastRttMs / lastProbeUnix of 0 mean "never probed" and
+  // render as "未探测" / "—", never "0 ms".
+  const relaysLoad = useLoad(() => api.listRelays(), [api]);
+  const relayStatuses: RelayStatus[] = relaysLoad.data ?? [];
+  const byPeerId = new Map(devices.map((d) => [hex(d.peerId), d.name]));
+  const relayName = (r: RelayStatus): string =>
+    byPeerId.get(hex(r.peerId)) ?? "未知中继";
 
   const runExplain = async () => {
     const q = dst.trim();
@@ -139,10 +145,10 @@ export function Paths() {
         </div>
       </GlassCard>
 
-      {/* 路径列表 — 仅本机视角：行由本机对每项服务 Resolve 推导，
-          不是跨对路径实测（P1 延期 I4）。 */}
+      {/* 路径列表 — 仅本机视角：ListPaths 只返回本机发起的路径，
+          跨对（别台设备之间）不在响应里，未列出不代表断开。 */}
       <GlassCard>
-        <CardTitle right={<span className="text-sm text-slate-400">共 {rows.length} 条活跃隧道 · 仅本机视角</span>}>
+        <CardTitle right={<span className="text-sm text-slate-400">共 {rows.length} 条活跃隧道{localViewOnly ? " · 仅本机视角" : ""}</span>}>
           路径列表
         </CardTitle>
         {pathsLoad.loading ? (
@@ -150,7 +156,7 @@ export function Paths() {
         ) : pathsLoad.error ? (
           <div className="p-4"><ErrorBox message={pathsLoad.error} onRetry={pathsLoad.retry} /></div>
         ) : rows.length === 0 ? (
-          <EmptyState text="暂无活跃路径（服务未解析出路径，或服务列表为空）" />
+          <EmptyState text="暂无本机发起的路径（仅本机视角，未列出的设备对不代表断开）" />
         ) : (
           <table className="w-full px-5 text-left text-sm">
             <thead>
@@ -189,28 +195,39 @@ export function Paths() {
       </GlassCard>
 
       <div className="flex gap-4">
-        {/* 中继池 — 仅本机视角：由已解析路径的 via 推导（P2 延期 I4）。 */}
+        {/* 中继池 — 仅本机视角：ListRelays 的中继成员 + 最近探测。 */}
         <GlassCard className="flex-1">
           <CardTitle right={<Chip>故障时自动切换</Chip>}>中继池 <span className="text-xs font-normal text-slate-400">· 仅本机视角</span></CardTitle>
           <div className="space-y-3 px-5 pb-5">
-            {relays.length === 0 ? (
-              <EmptyState text="暂无经中继的路径，未发现中继（proto 无 ListRelays 方法，中继池由已解析路径推导）" />
+            {relaysLoad.loading ? (
+              <div className="py-6 text-center"><Spinner /></div>
+            ) : relaysLoad.error ? (
+              <ErrorBox message={relaysLoad.error} onRetry={relaysLoad.retry} />
+            ) : relayStatuses.length === 0 ? (
+              <EmptyState text="暂无中继" />
             ) : (
-              relays.map((r) => (
-                <div key={r.name} className="flex items-center gap-3 rounded-xl bg-black/40 px-4 py-3">
-                  <StatusDot tone={r.online ? "green" : "gray"} label="" />
-                  <span className="flex-1">
-                    <span className="block font-mono text-sm text-slate-100">{r.name}</span>
-                    <span className="block text-xs text-slate-500">
-                      最近探测：{r.lastProbeAgoSec === null ? "未测得" : `${r.lastProbeAgoSec} 秒前`}
+              relayStatuses.map((r) => {
+                const ago =
+                  r.lastProbeUnix === 0n
+                    ? null
+                    : Math.max(0, Math.floor(Date.now() / 1000) - Number(r.lastProbeUnix));
+                const rtt = r.lastRttMs === 0n ? null : r.lastRttMs;
+                return (
+                  <div key={hex(r.peerId)} className="flex items-center gap-3 rounded-xl bg-black/40 px-4 py-3">
+                    <StatusDot tone={r.online ? "green" : "gray"} label="" />
+                    <span className="flex-1">
+                      <span className="block font-mono text-sm text-slate-100">{relayName(r)}</span>
+                      <span className="block text-xs text-slate-500">
+                        最近探测：{ago === null ? "未探测" : `${ago} 秒前`}
+                      </span>
                     </span>
-                  </span>
-                  <span className="font-mono text-sm text-slate-200">
-                    {r.rttMs === null ? "—" : `${r.rttMs} ms`}
-                  </span>
-                  <Chip tone={r.online ? "green" : "gray"}>{r.online ? "在线" : "离线"}</Chip>
-                </div>
-              ))
+                    <span className="font-mono text-sm text-slate-200">
+                      {fmtRtt(rtt)}
+                    </span>
+                    <Chip tone={r.online ? "green" : "gray"}>{r.online ? "在线" : "离线"}</Chip>
+                  </div>
+                );
+              })
             )}
           </div>
         </GlassCard>
