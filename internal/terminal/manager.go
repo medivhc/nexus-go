@@ -45,9 +45,25 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
-	dirty    bool
-	lastSave time.Time
-	closed   bool
+	// execJournals holds remote execs' journals by client-chosen exec
+	// id (§8.1: an exec survives its stream dying, so a re-dial can
+	// resume it). Entries are removed execResumeGrace after the exec
+	// finishes; a daemon restart drops them all (like sessions'
+	// processes, an exec does not survive a restart).
+	execJournals map[string]*execJournal
+	// Per-Manager timing overrides (tests only; zero means the
+	// package default in types.go). These exist because the timings
+	// are package vars, and a test that mutates a package var races
+	// any goroutine from another test still reading it — a leftover
+	// exec finisher, a pump still draining. Tests set these fields
+	// on the managers they build; production never sets them.
+	hbInterval              time.Duration
+	livenessTimeoutOverride time.Duration
+	frameTimeoutOverride    time.Duration
+	execGrace               time.Duration
+	dirty                   bool
+	lastSave                time.Time
+	closed                  bool
 	// closing is set by Close before it kills the sessions: a pump
 	// whose process dies during shutdown must NOT mark its session
 	// dead (see pumpSession) — the next Load rebirths it, and a
@@ -99,6 +115,38 @@ func NewManager(dir string, selfName core.NodeID, selfPeer core.PeerID, roster R
 		Roster: roster, Executor: exec, Dialer: dialer,
 		sessions: map[string]*session{},
 	}
+}
+
+// Timing accessors: the per-Manager override when a test set one,
+// else the package default. Every read of a §8.1 timing goes through
+// one of these, never the package var directly — see the field
+// comment above for why.
+func (m *Manager) heartbeatInterval() time.Duration {
+	if m.hbInterval != 0 {
+		return m.hbInterval
+	}
+	return streamHeartbeatInterval
+}
+
+func (m *Manager) livenessTimeout() time.Duration {
+	if m.livenessTimeoutOverride != 0 {
+		return m.livenessTimeoutOverride
+	}
+	return streamLivenessTimeout
+}
+
+func (m *Manager) frameTimeout() time.Duration {
+	if m.frameTimeoutOverride != 0 {
+		return m.frameTimeoutOverride
+	}
+	return FrameTimeout
+}
+
+func (m *Manager) resumeGrace() time.Duration {
+	if m.execGrace != 0 {
+		return m.execGrace
+	}
+	return execResumeGrace
 }
 
 // session is one live session: its persisted record plus runtime state.
@@ -717,7 +765,21 @@ func (m *Manager) Close() error {
 			locals = append(locals, s)
 		}
 	}
+	// Execs in flight are cancelled too: their journals finish with
+	// a cancelled result and their handlers (if any are still
+	// attached) report it instead of hanging on a dead daemon.
+	var cancels []context.CancelFunc
+	for _, j := range m.execJournals {
+		j.mu.Lock()
+		if j.cancel != nil {
+			cancels = append(cancels, j.cancel)
+		}
+		j.mu.Unlock()
+	}
 	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, s := range locals {
 		s.mu.Lock()
 		h := s.handle

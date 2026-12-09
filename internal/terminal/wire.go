@@ -22,7 +22,22 @@ import (
 //	         (id empty: the server assigns one)
 //	  attach {t, id, from}              resume a session from byte offset
 //	         from in its scrollback
-//	  exec   {t, argv, env, timeout_ms} run one command, stream output
+//	  exec   {t, id?, argv, env, timeout_ms} run one command, stream output.
+//	         id is the client-chosen exec id (the resume key); empty
+//	         means the server assigns one. The id is what makes an
+//	         exec resumable across a path cut (§8.1): the server
+//	         journals the output under it and a later resume-exec
+//	         re-attaches to the same running command.
+//	  resume-exec {t, id, from}         re-attach to a running exec from
+//	         byte offset from in its journal (global seq, both lanes
+//	         interleaved in arrival order). Unknown id gets an err
+//	         frame ("unknown exec"); a finished exec replays its
+//	         journal and then sends "res".
+//	  cancel {t, id}                    kill the exec now (client gave
+//	         up / was cancelled). Unlike a bare stream close — which
+//	         the server reads as "client may come back", arming the
+//	         resume grace — cancel is explicit and kills at once, so
+//	         agent Cancel stays immediate (M9).
 //	  input  {t, d}                     stdin bytes for an attached session
 //	  resize {t, cols, rows}            window size for an attached session
 //	  close  {t, id, kill?}             close a session on this daemon:
@@ -35,7 +50,14 @@ import (
 //	          from (the oldest scrollback byte still held, if the
 //	          requested offset was evicted)
 //	  out     {t, s, seq, d}            output chunk: stream s
-//	          ("stdout"|"stderr"), absolute byte offset seq
+//	          ("stdout"|"stderr"), absolute byte offset seq (one
+//	          global seq across both lanes, arrival order, for exec;
+//	          the session scrollback seq for attach)
+//	  hb      {t}                       liveness heartbeat: the server
+//	          sends one when a stream has been idle for
+//	          streamHeartbeatInterval, so the client's rolling read
+//	          deadline can tell a dead path from an idle peer. The
+//	          client ignores it except as proof of liveness.
 //	  res     {t, code, timeout, truncated}  exec finished
 //	  end     {t}                   session ended: no more output will
 //	          ever come (process exited / peer revoked). The client

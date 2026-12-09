@@ -163,7 +163,13 @@ type fakeExecutor struct {
 	mu       sync.Mutex
 	handles  []*fakeHandle
 	execFunc func(ctx context.Context, argv []string, env map[string]string, timeout time.Duration) (ExecResult, error)
-	startErr error
+	// streamFunc, when set, is RunExecStream: it must deliver output
+	// through onChunk as it goes and honour ctx cancellation (the
+	// real executor kills the process group when ctx ends). Tests
+	// use it for execs that emit slowly, so a mid-exec blackhole
+	// lands between ticks.
+	streamFunc func(ctx context.Context, argv []string, env map[string]string, timeout time.Duration, onChunk func(stream string, data []byte)) (ExecResult, error)
+	startErr   error
 }
 
 func (e *fakeExecutor) StartSession(ctx context.Context, command string, cols, rows int) (SessionHandle, error) {
@@ -190,6 +196,9 @@ func (e *fakeExecutor) RunExec(ctx context.Context, argv []string, env map[strin
 // byte goes through onChunk exactly once; the returned lanes are the
 // bounded totals).
 func (e *fakeExecutor) RunExecStream(ctx context.Context, argv []string, env map[string]string, timeout time.Duration, onChunk func(stream string, data []byte)) (ExecResult, error) {
+	if e.streamFunc != nil {
+		return e.streamFunc(ctx, argv, env, timeout, onChunk)
+	}
 	res, err := e.RunExec(ctx, argv, env, timeout)
 	if err != nil || onChunk == nil {
 		return res, err
@@ -212,6 +221,87 @@ func (e *fakeExecutor) lastHandle() *fakeHandle {
 	return e.handles[len(e.handles)-1]
 }
 
+// ---- silent-loss (blackhole) test double ----
+
+// errBlackholeTimeout is what a blackholed Read returns when the
+// reader's deadline fires. The client code does not distinguish read
+// error kinds — any error means the stream died — so the exact value
+// does not matter, only that it is an error.
+var errBlackholeTimeout = fmt.Errorf("blackhole: read deadline exceeded")
+
+// blackholeConn wraps one end of a pipe pair and, once armed, drops
+// every inbound byte: Read blocks until the read deadline set by the
+// reader (the client's rolling liveness deadline) and then fails.
+// Writes pass through — the far side's writes land in the pipe and
+// block (net.Pipe is unbuffered), exactly like a QUIC stream whose
+// peer stopped reading, except the bytes are never delivered. This
+// models INPUT-DROP: the writer sees no error, the reader sees
+// nothing. Unlike linkHub.Cut, a blackholed pair can be re-dialed
+// around — new pairs are unaffected — and the blackhole can be lifted.
+type blackholeConn struct {
+	net.Conn
+	mu        sync.Mutex
+	blackhole bool
+	deadline  time.Time
+	closed    chan struct{}
+}
+
+func newBlackholeConn(c net.Conn) *blackholeConn {
+	return &blackholeConn{Conn: c, closed: make(chan struct{})}
+}
+
+func (b *blackholeConn) SetReadDeadline(t time.Time) error {
+	b.mu.Lock()
+	b.deadline = t
+	b.mu.Unlock()
+	return b.Conn.SetReadDeadline(t)
+}
+
+func (b *blackholeConn) setBlackhole(v bool) {
+	b.mu.Lock()
+	b.blackhole = v
+	b.mu.Unlock()
+}
+
+func (b *blackholeConn) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	bh := b.blackhole
+	dl := b.deadline
+	b.mu.Unlock()
+	if !bh {
+		return b.Conn.Read(p)
+	}
+	// Silent loss: never deliver a byte. Wake on the read deadline
+	// (the reader's liveness timeout) or on Close.
+	if dl.IsZero() {
+		<-b.closed
+		return 0, fmt.Errorf("blackhole: stream closed")
+	}
+	d := time.Until(dl)
+	if d <= 0 {
+		return 0, errBlackholeTimeout
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return 0, errBlackholeTimeout
+	case <-b.closed:
+		return 0, fmt.Errorf("blackhole: stream closed")
+	}
+}
+
+func (b *blackholeConn) Close() error {
+	b.mu.Lock()
+	select {
+	case <-b.closed:
+	default:
+		close(b.closed)
+	}
+	b.mu.Unlock()
+	return b.Conn.Close()
+}
+
 // ---- two-manager link hub (session recovery sim) ----
 
 // linkHub connects a client Manager to a server Manager over
@@ -229,11 +319,26 @@ type linkHub struct {
 	// down and stays down (a cut link that never comes back). Tests
 	// use it to hold the remote pump in its re-dial loop.
 	failDial bool
+	// blackholed is the client end of the most recent pair, wrapped
+	// so a test can arm silent loss on it mid-exchange.
+	blackholed *blackholeConn
 }
 
 type linkPair struct {
 	client net.Conn
 	server net.Conn
+}
+
+// blackholeCurrent arms (or lifts) silent loss on the client side of
+// the most recent pair: reads block until the reader's deadline, no
+// byte is ever delivered. New pairs dialed afterwards are unaffected.
+func (h *linkHub) blackholeCurrent(v bool) {
+	h.mu.Lock()
+	bc := h.blackholed
+	h.mu.Unlock()
+	if bc != nil {
+		bc.setBlackhole(v)
+	}
 }
 
 // dialer returns a Dialer whose Direct dials the server over a fresh
@@ -279,8 +384,16 @@ func (h *linkHub) pipeConn(ctx context.Context) (Conn, error) {
 		return nil, fmt.Errorf("linkHub: dial failed (path down)")
 	}
 	c, s := net.Pipe()
+	// The client end is wrapped so a test can arm silent loss on it
+	// mid-exchange (blackholeCurrent). The server end stays raw:
+	// its writes block in the pipe while the client is blackholed,
+	// which is the harness's stand-in for QUIC flow-control
+	// buffering — the test never waits on those writes, and
+	// t.Cleanup closes the pair and unblocks them.
+	bc := newBlackholeConn(c)
 	h.mu.Lock()
-	h.live = append(h.live, linkPair{client: c, server: s})
+	h.live = append(h.live, linkPair{client: bc, server: s})
+	h.blackholed = bc
 	h.mu.Unlock()
 	// The server side: read the kind byte (0x02), then serve. This
 	// mirrors relay.Server.handleStream's dispatch.
@@ -297,9 +410,9 @@ func (h *linkHub) pipeConn(ctx context.Context) (Conn, error) {
 	}()
 	return &memConn{
 		open: func(k byte) (Stream, error) {
-			return &memStream{c}, nil
+			return &memStream{bc}, nil
 		},
-		close: func() error { return c.Close() },
+		close: func() error { return bc.Close() },
 	}, nil
 }
 

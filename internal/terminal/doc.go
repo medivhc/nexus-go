@@ -81,14 +81,24 @@
 //     so stdout, stderr, and the exit code stay three separate lanes.
 //     Exec never retries: if the connection dies mid-exec the outcome is
 //     genuinely unknown, and the error says so instead of guessing.
+//     Since the §8.1 fix, a remote exec does retry — by resuming: the
+//     server journals the exec's output under a client-chosen id, and
+//     the client re-dials and sends "resume-exec" from its last
+//     received offset. The exec itself is never re-run; only the
+//     stream is rebuilt, and replayed bytes are trimmed by seq, so
+//     the output stays exactly-once. Only when the journal is gone
+//     ("unknown exec") or the resume attempts are exhausted does the
+//     error say "outcome unknown".
 //     Since I4, Exec output is live: RunExecStream/Manager.ExecStream
 //     deliver each chunk as it arrives, and the TerminalService has
 //     a server-streaming ExecStream RPC (one message per chunk, a
 //     final message with done=true) that `nexus run` uses by
 //     default — the old --live path (OpenSession+Attach with a
 //     [nexus: exit:N] stderr marker) is retired. The unary Exec
-//     stays for compatibility. Closing the stream cancels the
-//     execution (the process group is killed).
+//     stays for compatibility. An explicit "cancel" frame cancels
+//     the execution (the process group is killed); a bare stream
+//     close only arms the resume grace, and the exec is cancelled
+//     then if nobody resumes within it.
 //   - CloseSession (I4 M4 polish): `nexus close-session <id>` /
 //     `nexus terminal --close <id>` ends a session. kill=true kills
 //     the process group at once (the TerminatePeer shape);

@@ -325,10 +325,20 @@ func (n *NodeService) Invite(ctx context.Context, req *connect.Request[nexusv1.I
 	}
 	// Manager-recommended relay (I4, legacy 7): the same first
 	// relay-capable roster member `nexus invite` puts in the bundle.
-	// Empty when there is none — the joiner stays direct-only.
+	// Empty when there is none — the joiner stays direct-only. The
+	// addresses are scored best-first against this manager's own
+	// (obs 2): the roster order may lead with a LAN address the
+	// joiner cannot reach, so the RPC returns the mesh address
+	// first and drops unusable ones instead of dumping Addrs raw.
 	if relayDev, ok := relay.SelectRelay(devices, self); ok {
 		resp.RelayPeerId = append([]byte(nil), relayDev.PeerID[:]...)
-		for _, a := range relayDev.Addrs {
+		var selfAddrs []netip.AddrPort
+		for _, s := range addrs {
+			if ap, err := netip.ParseAddrPort(s); err == nil {
+				selfAddrs = append(selfAddrs, ap)
+			}
+		}
+		for _, a := range relay.SortAddrsForJoiner(relayDev.Addrs, selfAddrs) {
 			resp.RelayAddrs = append(resp.RelayAddrs, a.String())
 		}
 	}
