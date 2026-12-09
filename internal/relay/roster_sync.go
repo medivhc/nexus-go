@@ -70,6 +70,24 @@ const (
 	// controlOpRosterNotice is the op byte for a "new roster version
 	// available" notice.
 	controlOpRosterNotice byte = 0x03
+	// controlOpNATProbe is the op byte for a NAT probe (R130): the
+	// client sends nothing after the op byte; the server answers with
+	// a status frame whose body is the remote address it observed for
+	// this connection. Direct-only: over a relay the observed address
+	// would be the relay's, so the relayed endpoint refuses it.
+	controlOpNATProbe byte = 0x04
+	// controlOpRendezvous is the op byte for hole-punch coordination
+	// (R130): the client sends one RelayFrame carrying a JSON
+	// rendezvousRequest (its own candidates + the peer it wants);
+	// the server registers the requester and answers with a status
+	// frame carrying a JSON rendezvousResponse (the target's
+	// registered candidates, possibly empty).
+	controlOpRendezvous byte = 0x05
+	// controlOpReachability is the op byte for a reachability advert
+	// (R133): the client sends one RelayFrame carrying a JSON
+	// ReachabilityAdvert; the server records it and acks with an
+	// empty ok status frame.
+	controlOpReachability byte = 0x06
 )
 
 // syncReqKind distinguishes the two roster-sync requests.
