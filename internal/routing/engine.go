@@ -575,6 +575,9 @@ func (e *Engine) Publish(svc core.Service) error {
 	if svc.Proto != "tcp" && svc.Proto != "udp" && svc.Proto != "http" {
 		return fmt.Errorf("routing: publish: proto must be tcp, udp or http, got %q", svc.Proto)
 	}
+	if err := ValidateGroup(svc.Group); err != nil {
+		return err
+	}
 	if svc.Port < 1 || svc.Port > 65535 {
 		return fmt.Errorf("routing: publish: port %d out of range", svc.Port)
 	}
@@ -662,6 +665,55 @@ func (e *Engine) RevokeService(name string) error {
 	}
 	e.logf("revoked service %s", name)
 	return nil
+}
+
+// ValidateGroup checks an R159 port-group label: empty (ungrouped)
+// or a lower-case DNS-style label, max 32 chars. The label is
+// normalized to lower case by the caller (Publish stores it as
+// given after validation; the CLI lower-cases it first).
+func ValidateGroup(g string) error {
+	if g == "" {
+		return nil
+	}
+	if len(g) > 32 {
+		return fmt.Errorf("routing: publish: group %q is too long (max 32 chars)", g)
+	}
+	for i, c := range g {
+		ok := c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-'
+		if !ok || i == 0 && c == '-' || i == len(g)-1 && c == '-' {
+			return fmt.Errorf("routing: publish: group %q must be a lower-case label (letters, digits, hyphens, not starting/ending with a hyphen)", g)
+		}
+	}
+	return nil
+}
+
+// RevokeGroup withdraws every locally published service in a group
+// (R159: a port group is revoked together). It errors when the group
+// holds nothing.
+func (e *Engine) RevokeGroup(group string) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	svcs, err := e.loadServices()
+	if err != nil {
+		return 0, err
+	}
+	kept := svcs[:0]
+	n := 0
+	for _, s := range svcs {
+		if s.Group == group {
+			n++
+			continue
+		}
+		kept = append(kept, s)
+	}
+	if n == 0 {
+		return 0, fmt.Errorf("routing: no published service in group %q", group)
+	}
+	if err := e.saveServices(kept); err != nil {
+		return 0, err
+	}
+	e.logf("revoked service group %s (%d services)", group, n)
+	return n, nil
 }
 
 // --- resolution ---

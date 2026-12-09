@@ -51,6 +51,13 @@ type Service struct {
 	Proto  string // tcp / udp / http
 	Port   int
 	Health Health
+	// Group is the R159 port-group label: services published with
+	// the same --group belong to one multi-port group (e.g. a
+	// dev-stack's http + api + db ports), listed and revoked
+	// together by group. Empty means ungrouped. It is a publish
+	// attribute, not a permission: SCOPE §1 deleted per-action
+	// authorization, so a group grants nothing by itself.
+	Group string `json:"group,omitempty"`
 }
 
 // PathVia classifies how a path reaches its peer.

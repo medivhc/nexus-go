@@ -1,7 +1,9 @@
 # Nexus Go 管理控制台（M10）
 
-Vite + TypeScript + React + Tailwind v4 + connect-es 生成客户端，五页：
-总览、设备、服务、路径、Vault（I4 新增；终端 / 规则不在 MVP，导航里置灰）。
+Vite + TypeScript + React + Tailwind v4 + connect-es 生成客户端，九页：
+总览、设备、服务、路径、规则、Vault、终端、网络、浏览器（I5-C2 新增
+终端 / 网络 / 浏览器；导航七分区见 Sidebar：总览 / 设备 / 服务 /
+路径 / 规则 / Vault / 终端）。
 设计稿正本：Stitch 四页 v2（`~/workspace/nexus-go-rewrite/stitch-*-v2.png`）
 + `design-review-1.md`（8 项修正已落地 v2 稿）。
 
@@ -19,7 +21,7 @@ npm run typecheck # tsc --noEmit
 npm run build     # typecheck + vite build -> web/dist/（已进仓）
 npm run dev       # vite dev server :5173（默认 mock 数据）
 npm run preview   # 预览构建产物 :4173
-npm run smoke     # jsdom 渲染冒烟：四页 + 空态，无控制台报错
+npm run smoke     # jsdom 渲染冒烟：九页 + 空态，无控制台报错
 npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真 daemon
 ```
 
@@ -71,8 +73,21 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 - **中继池**：调 `RoutingService.ListRelays`（I4 P2），名字经设备名册查
   PeerID；未探过时 `last_rtt_ms`/`last_probe_unix` 为 0，页面渲染
   “未探测”/“—”，不显示 0 ms；`online` 是名册最后已知状态。
-- **服务页“打开”**：复制 `<服务>.<设备>.internal:<端口>` 到剪贴板，
-  不做假跳转（浏览器里 `.internal` 本来也解析不了）。
+- **服务页“打开”**：有 daemon 代理时在新标签页经
+  `/svc/<服务名>` 打开（见下“网页节点平面”），无代理时（mock）
+  复制 `<服务>.<设备>.internal:<端口>` 到剪贴板，不做假跳转
+  （浏览器里 `.internal` 本来也解析不了）。
+- **终端页（I5-C2b）**：`TerminalService.Attach` 流式会话；侧栏经
+  `TerminalService.ListSessions` 列出服务端全部会话（含其他标签页
+  与 `nexus ssh` 创建的），另可按会话 ID 附加；关闭标签页不结束会
+  话，断网按 1s 起翻倍（上限 30s）自动重连并重放 scrollback。
+- **网络参数页（I5-C2）**：入口端口、监听与控制面、TUN、中继池、
+  路由规则摘要、设备级 `.internal` 地址、多端口服务组；规则编辑与
+  Vault 页仍在原页，不重做。
+- **浏览器节点页（I5-C2）**：当前会话、通行密钥登记 / 列出 / 撤销；
+  会话最长 12 小时，`pagehide` 时自动撤销（关闭即离开）。
+- **设备详情（I5-C2）**：设备 → 详情 → 路径 → 服务一站式；按钮跳
+  终端（`#/terminal?device=` 预选设备）、远程诊断、经代理打开服务。
 - **设备页“升级”**：无对应 RPC，按钮禁用并注明原因；“远程诊断”跑全网
   一键体检（含到本设备的拨测）；“吊销/移除”调 `NodeService.Revoke`
   （与 CLI 同一接口）。
@@ -97,6 +112,42 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 已闭合（I4 m6）：`RoutingService.ListPaths` / `ListRelays` 已落地，路径列表
 与中继池不再是推导值（见 `m6-multipath-proto-proposal.md` P1/P2）。
 
+未闭合（I5-C2，已向协调者提案、待批）：
+
+（本轮 I5-C2b 已闭合，见下。）
+
+已闭合（I5-C2b）：`TerminalService.ListSessions` 已落地——终端页列出
+服务端全部会话（`terminal.Manager.List()` 的薄封装，不含 scrollback）；
+proto `Service` 增加 `group` 字段（R159）——多端口服务组经 RPC 走通，
+`nexus publish --group` / `nexus services --group` / `services --all`
+与控制台服务页、网络参数页三处一致。`/web/services` 仍保留作兼容
+端点，不再是组信息的唯一来源。
+
+## 网页节点平面 `/web/*` 与 `/svc/*`（I5-C2，`internal/webnode`）
+
+冻结 proto 不动的前提下，网页节点功能走 daemon 回环监听上的纯 HTTP
+平面（不走 QUIC 桥、不新增 RPC）：
+
+- **会话**：`POST /web/session/exchange`（`X-Nexus-Loopback-Token`
+  换 12 小时内存会话）、`GET /web/session/me`、`POST /web/session/revoke`
+  （`pagehide` 信标用）；前端用 `X-Nexus-Web-Session` 请求头，令牌
+  只存内存、不进 localStorage。会话即边界：与本地控制台同权。
+- **通行密钥**：WebAuthn 子集（RP ID = Origin host；attestation `none` /
+  `packed` 自证明；ES256 / EdDSA；UV 必需；签名计数器仅双边 >0 时校验）；
+  公钥存状态目录 `passkeys.json`（0600），`POST /web/passkey/*`。
+- **服务代理**：`/svc/<服务名>/...`；`?token=` 引导换会话后 302 去掉
+  token；每服务会话 cookie（`Path=/svc/<名>/`，无过期、HttpOnly、
+  SameSite=Lax）仅内存、单服务隔离；入站浏览器 cookie 剥离、后端
+  `Set-Cookie` 重写（域 / 过期 / Secure 剥离、Path 限本服务）；WS 101
+  透传、SSE / 大文件分块 Flush；UDP 服务 400、未知端口 502。
+- **分组与网络**：`GET /web/services`（含 `group`，兼容端点）、
+  `POST /web/services/publish|revoke`、`GET /web/network`（入口端口、
+  监听地址、TUN、中继池、规则摘要、服务组）。组信息自 I5-C2b 起也
+  走 proto（`Service.group`）：控制台服务页与网络参数页的组卡片
+  由 `ListAllServices` / `ListServices` 派生，不再调 `/web/services`。
+- **CLI 对应**：`nexus open <服务> [路径]`（R69，打印代理 URL 并尽量
+  打开浏览器）；`nexus publish --group <名>` / `nexus services --group <名>`。
+
 ## 集成：daemon 接线点（I3 集成已做）
 
 - `internal/console`：唯一导出 `console.Handler() http.Handler`，
@@ -114,7 +165,7 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 
 ## 验证（本机实测，均有命令与输出）
 
-- `npm run typecheck`、`npm run build` 全绿；`npm run smoke`（jsdom）四页
+- `npm run typecheck`、`npm run build` 全绿；`npm run smoke`（jsdom）九页
   + 空态全部通过、无控制台报错。
 - `vite preview` + curl：`/` 200、JS/CSS 资源 200、资源路径为相对路径。
 - 真 daemon livecheck（沙盒 `nexus init testbox` + daemon，回环

@@ -33,6 +33,12 @@ message Service {
   string proto = 3; // tcp / udp / http
   int32 port = 4;
   Health health = 5;
+  // group is the R159 port-group label (I5-C2b): services published
+  // with the same group belong to one multi-port group (e.g. a
+  // dev-stack's http + api + db ports), listed and revoked together.
+  // Empty means ungrouped. It is a publish attribute, not a
+  // permission: a group grants nothing by itself.
+  string group = 6;
 }
 
 // Path is one usable route to a peer, with the measurements path

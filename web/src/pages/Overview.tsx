@@ -268,6 +268,28 @@ export function Overview() {
         <GhostButton onClick={() => setPublishOpen(true)}>⇪ 发布服务</GhostButton>
       </div>
 
+      {/* I5-C2 quick links: web terminal / network params / browser node. */}
+      <div className="flex gap-4">
+        <a href="#/terminal" className="flex-1">
+          <GlassCard className="px-5 py-4 transition hover:bg-white/[0.05]">
+            <span className="block text-[15px] font-semibold text-slate-100">▸ 网页终端</span>
+            <span className="mt-1 block text-sm text-slate-400">浏览器里连常驻会话，与 nexus ssh 同一个会话；断网自动重连。</span>
+          </GlassCard>
+        </a>
+        <a href="#/network" className="flex-1">
+          <GlassCard className="px-5 py-4 transition hover:bg-white/[0.05]">
+            <span className="block text-[15px] font-semibold text-slate-100">网络参数</span>
+            <span className="mt-1 block text-sm text-slate-400">统一入口、中继池、路由规则摘要、设备级地址与多端口服务组。</span>
+          </GlassCard>
+        </a>
+        <a href="#/browser" className="flex-1">
+          <GlassCard className="px-5 py-4 transition hover:bg-white/[0.05]">
+            <span className="block text-[15px] font-semibold text-slate-100">浏览器节点</span>
+            <span className="mt-1 block text-sm text-slate-400">当前会话与通行密钥：登录最长 12 小时，关页面即离开。</span>
+          </GlassCard>
+        </a>
+      </div>
+
       <div className="flex gap-4">
         <GlassCard className="flex-1">
           <CardTitle right={<Chip tone="green">{online} 台在线</Chip>}>设备列表</CardTitle>

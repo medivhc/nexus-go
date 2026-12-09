@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
 	"github.com/medivhc/nexus-go/internal/vault"
+	"github.com/medivhc/nexus-go/internal/webnode"
 )
 
 func init() { Register("daemon", cmdDaemon) }
@@ -183,6 +185,20 @@ func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryE
 		return "", err
 	}
 	return path, nil
+}
+
+// webServiceInfo converts a core.Service to the web plane's shape
+// (I5-C2): same fields plus the R159 group, which the frozen proto
+// Service message cannot carry.
+func webServiceInfo(s core.Service) webnode.ServiceInfo {
+	return webnode.ServiceInfo{
+		Name:   s.Name,
+		Device: string(s.Device),
+		Proto:  s.Proto,
+		Port:   s.Port,
+		Health: string(s.Health),
+		Group:  s.Group,
+	}
 }
 
 func cmdDaemon(args []string) error {
@@ -703,6 +719,110 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// token-gated (see control.Server.SetConsoleHandler); every API
 	// call the console makes still carries the R158 token header.
 	ctrlSrv.SetConsoleHandler(console.Handler())
+	// Web-node plane (M10, I5-C2): browser sessions, passkeys and
+	// the service proxy (internal/webnode). Loopback-only, mounted
+	// at /web/* and /svc/* by control.Server; the QUIC bridge never
+	// serves it. Adapters here are thin: the handler owns the HTTP
+	// shape, the engine owns the facts.
+	webHandler, err := webnode.New(webnode.Config{
+		Dir:           dir,
+		ValidLoopback: func(tok string) bool { return control.ValidLoopbackToken(token, tok) },
+		ResolveService: func(ctx context.Context, name string) (webnode.ServiceInfo, error) {
+			if !strings.Contains(name, ".internal") {
+				svcs, err := engine.ListServices()
+				if err != nil {
+					return webnode.ServiceInfo{}, err
+				}
+				for _, s := range svcs {
+					if short := strings.SplitN(s.Name, ".", 2)[0]; strings.EqualFold(short, name) {
+						return webServiceInfo(s), nil
+					}
+				}
+				return webnode.ServiceInfo{}, fmt.Errorf("no local service with short name %q", name)
+			}
+			res, err := engine.Resolve(name)
+			if err != nil {
+				return webnode.ServiceInfo{}, err
+			}
+			if res.Service.Port == 0 {
+				return webnode.ServiceInfo{}, fmt.Errorf("service %q resolved but its device's registry did not answer, so no port is known", name)
+			}
+			return webServiceInfo(res.Service), nil
+		},
+		DialService: engine.DialService,
+		ListLocalServices: func() ([]webnode.ServiceInfo, error) {
+			svcs, err := engine.ListServices()
+			if err != nil {
+				return nil, err
+			}
+			out := make([]webnode.ServiceInfo, 0, len(svcs))
+			for _, s := range svcs {
+				out = append(out, webServiceInfo(s))
+			}
+			return out, nil
+		},
+		PublishService: func(ctx context.Context, svc webnode.ServiceInfo) (string, error) {
+			name := svc.Name
+			if parsed, ok := routing.ParseInternalName(name); ok {
+				if parsed.Service == "" {
+					return "", fmt.Errorf("bad name %q: it names a device, not a service", name)
+				}
+				name = parsed.Full
+			} else if !strings.Contains(name, ".") {
+				selfName := engine.SelfName()
+				if selfName == "" {
+					return "", errors.New("this device has no name in the roster yet; run `nexus init <name>` or `nexus join <code>` first")
+				}
+				name = strings.ToLower(name) + "." + strings.ToLower(selfName) + ".internal"
+			} else {
+				return "", fmt.Errorf("bad name %q: want a service name like code-server, or a full <service>.<device>.internal name", name)
+			}
+			proto := svc.Proto
+			if proto == "" {
+				proto = "http"
+			}
+			coreSvc := core.Service{
+				Name:   name,
+				Device: core.NodeID(engine.SelfName()),
+				Proto:  proto,
+				Port:   svc.Port,
+				Group:  strings.ToLower(strings.TrimSpace(svc.Group)),
+			}
+			if err := engine.Publish(coreSvc); err != nil {
+				return "", err
+			}
+			return name, nil
+		},
+		RevokeService: func(ctx context.Context, name string) error {
+			return engine.RevokeService(name)
+		},
+		Network: func() webnode.NetworkInfo {
+			var st daemonStatus
+			if data, err := os.ReadFile(filepath.Join(dir, "daemon.json")); err == nil {
+				_ = json.Unmarshal(data, &st)
+			}
+			return webnode.NetworkInfo{
+				Version:       version,
+				StartedAtUnix: st.StartedAtUnix,
+				ListenAddr:    st.ListenAddr,
+				ControlAddr:   st.ControlAddr,
+				EntryOK:       st.EntryOK,
+				EntryError:    st.EntryError,
+				SOCKS5Port:    entryCfg.MixedPort,
+				HTTPPort:      entryCfg.HTTPPort,
+				InternalPort:  entryCfg.InternalSOCKS,
+				UpstreamSOCKS: entryCfg.UpstreamSOCKS5,
+				TUNName:       st.TunName,
+				TUNAddr:       st.TunAddr,
+				TUNOK:         st.TunOK,
+				TUNError:      st.TunError,
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("web-node plane: %w", err)
+	}
+	ctrlSrv.SetWebNodeHandler(webHandler, webHandler.ValidateSession)
 	controlAddr, err := ctrlSrv.ListenLoopback(":0")
 	if err != nil {
 		return fmt.Errorf("control plane loopback: %w", err)

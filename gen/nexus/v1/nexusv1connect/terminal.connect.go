@@ -48,6 +48,9 @@ const (
 	TerminalServiceCloseSessionProcedure = "/nexus.v1.TerminalService/CloseSession"
 	// TerminalServiceResizeProcedure is the fully-qualified name of the TerminalService's Resize RPC.
 	TerminalServiceResizeProcedure = "/nexus.v1.TerminalService/Resize"
+	// TerminalServiceListSessionsProcedure is the fully-qualified name of the TerminalService's
+	// ListSessions RPC.
+	TerminalServiceListSessionsProcedure = "/nexus.v1.TerminalService/ListSessions"
 )
 
 // TerminalServiceClient is a client for the nexus.v1.TerminalService service.
@@ -75,6 +78,10 @@ type TerminalServiceClient interface {
 	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
 	// Resize changes a session's terminal size.
 	Resize(context.Context, *connect.Request[v1.ResizeRequest]) (*connect.Response[v1.ResizeResponse], error)
+	// ListSessions lists every session the daemon knows (I5-C2b,
+	// R156): local and remote, attached or detached, live or dead.
+	// It carries no scrollback — Attach replays that on demand.
+	ListSessions(context.Context, *connect.Request[v1.ListSessionsRequest]) (*connect.Response[v1.ListSessionsResponse], error)
 }
 
 // NewTerminalServiceClient constructs a client for the nexus.v1.TerminalService service. By
@@ -124,6 +131,12 @@ func NewTerminalServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(terminalServiceMethods.ByName("Resize")),
 			connect.WithClientOptions(opts...),
 		),
+		listSessions: connect.NewClient[v1.ListSessionsRequest, v1.ListSessionsResponse](
+			httpClient,
+			baseURL+TerminalServiceListSessionsProcedure,
+			connect.WithSchema(terminalServiceMethods.ByName("ListSessions")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -135,6 +148,7 @@ type terminalServiceClient struct {
 	execStream   *connect.Client[v1.ExecStreamRequest, v1.ExecStreamResponse]
 	closeSession *connect.Client[v1.CloseSessionRequest, v1.CloseSessionResponse]
 	resize       *connect.Client[v1.ResizeRequest, v1.ResizeResponse]
+	listSessions *connect.Client[v1.ListSessionsRequest, v1.ListSessionsResponse]
 }
 
 // OpenSession calls nexus.v1.TerminalService.OpenSession.
@@ -167,6 +181,11 @@ func (c *terminalServiceClient) Resize(ctx context.Context, req *connect.Request
 	return c.resize.CallUnary(ctx, req)
 }
 
+// ListSessions calls nexus.v1.TerminalService.ListSessions.
+func (c *terminalServiceClient) ListSessions(ctx context.Context, req *connect.Request[v1.ListSessionsRequest]) (*connect.Response[v1.ListSessionsResponse], error) {
+	return c.listSessions.CallUnary(ctx, req)
+}
+
 // TerminalServiceHandler is an implementation of the nexus.v1.TerminalService service.
 type TerminalServiceHandler interface {
 	// OpenSession starts a persistent session on a device.
@@ -192,6 +211,10 @@ type TerminalServiceHandler interface {
 	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
 	// Resize changes a session's terminal size.
 	Resize(context.Context, *connect.Request[v1.ResizeRequest]) (*connect.Response[v1.ResizeResponse], error)
+	// ListSessions lists every session the daemon knows (I5-C2b,
+	// R156): local and remote, attached or detached, live or dead.
+	// It carries no scrollback — Attach replays that on demand.
+	ListSessions(context.Context, *connect.Request[v1.ListSessionsRequest]) (*connect.Response[v1.ListSessionsResponse], error)
 }
 
 // NewTerminalServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -237,6 +260,12 @@ func NewTerminalServiceHandler(svc TerminalServiceHandler, opts ...connect.Handl
 		connect.WithSchema(terminalServiceMethods.ByName("Resize")),
 		connect.WithHandlerOptions(opts...),
 	)
+	terminalServiceListSessionsHandler := connect.NewUnaryHandler(
+		TerminalServiceListSessionsProcedure,
+		svc.ListSessions,
+		connect.WithSchema(terminalServiceMethods.ByName("ListSessions")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/nexus.v1.TerminalService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case TerminalServiceOpenSessionProcedure:
@@ -251,6 +280,8 @@ func NewTerminalServiceHandler(svc TerminalServiceHandler, opts ...connect.Handl
 			terminalServiceCloseSessionHandler.ServeHTTP(w, r)
 		case TerminalServiceResizeProcedure:
 			terminalServiceResizeHandler.ServeHTTP(w, r)
+		case TerminalServiceListSessionsProcedure:
+			terminalServiceListSessionsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -282,4 +313,8 @@ func (UnimplementedTerminalServiceHandler) CloseSession(context.Context, *connec
 
 func (UnimplementedTerminalServiceHandler) Resize(context.Context, *connect.Request[v1.ResizeRequest]) (*connect.Response[v1.ResizeResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.Resize is not implemented"))
+}
+
+func (UnimplementedTerminalServiceHandler) ListSessions(context.Context, *connect.Request[v1.ListSessionsRequest]) (*connect.Response[v1.ListSessionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.ListSessions is not implemented"))
 }

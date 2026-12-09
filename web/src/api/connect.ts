@@ -5,20 +5,23 @@
 // Base URL selection (see index.ts): VITE_NEXUS_API_URL at build time, or
 // ?api=<url> at runtime (for acceptance against a running daemon).
 //
-// R158 loopback token (I3 integration): when the console is served by
-// the daemon, `nexus ui` opens it as /?token=<hex>&api=<origin>; the
-// token is read from the page URL here and sent as header
-// X-Nexus-Loopback-Token on every API call (the frozen loopback
-// contract — same header the CLI sends). No token is ever stored,
-// logged, or shown in the UI by this console, and no login UI is
-// built here. Without a token the requests go out unchanged and the
-// daemon answers 401, surfaced verbatim.
+// Auth (I5-C2 web node, R28/R32): the ?token= loopback token from
+// `nexus ui` is a one-time bootstrap. The constructor exchanges it
+// for a web session (POST /web/session/exchange) kept only in JS
+// memory, then strips ?token= from the URL so the long-lived
+// loopback token does not linger in browser history. Every API call
+// then carries X-Nexus-Web-Session; if the daemon predates the web
+// plane (exchange 404/failed) the interceptor falls back to the
+// loopback-token header. No token is ever stored (no localStorage /
+// sessionStorage), logged, or shown in the UI. Closing the page
+// revokes the session (App sends a beacon on pagehide).
 import { createPromiseClient, type PromiseClient } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 import { NodeService } from "../gen/nexus/v1/node_connect.js";
 import { DirectoryService } from "../gen/nexus/v1/directory_connect.js";
 import { RoutingService } from "../gen/nexus/v1/routing_connect.js";
 import { DoctorService } from "../gen/nexus/v1/doctor_connect.js";
+import { TerminalService } from "../gen/nexus/v1/terminal_connect.js";
 import { VaultService } from "../gen/nexus/v1/vault_connect.js";
 import {
   InviteRequest,
@@ -48,6 +51,12 @@ import {
   RunRemoteChecksRequest,
 } from "../gen/nexus/v1/doctor_pb.js";
 import {
+  AttachRequest,
+  CloseSessionRequest,
+  ListSessionsRequest,
+  OpenSessionRequest,
+} from "../gen/nexus/v1/terminal_pb.js";
+import {
   GetSecretRequest,
   ListSecretsRequest,
   PutSecretRequest,
@@ -58,18 +67,44 @@ import type {
   Api,
   DoctorReport,
   InviteResult,
+  NetworkInfo,
+  PasskeyInfo,
   RouteExplanation,
+  TerminalAttach,
+  TerminalCallbacks,
+  WebSessionInfo,
 } from "./types.js";
 import type { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
+
+function b64urlEncode(buf: ArrayBuffer | Uint8Array): string {
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64urlDecode(s: string): Uint8Array<ArrayBuffer> {
+  const norm = s.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(norm + "=".repeat((4 - (norm.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 export class ConnectApi implements Api {
   private node: PromiseClient<typeof NodeService>;
   private directory: PromiseClient<typeof DirectoryService>;
   private routing: PromiseClient<typeof RoutingService>;
   private doctor: PromiseClient<typeof DoctorService>;
+  private terminal: PromiseClient<typeof TerminalService>;
   private vault: PromiseClient<typeof VaultService>;
+  private baseUrl: string;
+  private loopbackToken: string | undefined;
+  private sessionToken: string | undefined;
+  private sessionReady: Promise<void>;
 
   constructor(baseUrl: string, opts?: { token?: string }) {
+    this.baseUrl = baseUrl;
     // In the browser the token comes from the page URL (?token=, put
     // there by `nexus ui`); Node tooling (livecheck) passes it
     // explicitly instead — there is no window to read it from.
@@ -79,25 +114,88 @@ export class ConnectApi implements Api {
         ? new URLSearchParams(window.location.search).get("token") ??
           undefined
         : undefined);
+    this.loopbackToken = token;
     const transport = createConnectTransport({
       baseUrl,
-      // The R158 token, when the console was opened by `nexus ui`,
-      // rides as the X-Nexus-Loopback-Token header. Without it the
-      // request goes out unchanged and the daemon answers 401.
-      interceptors: token
-        ? [
-            (next) => async (req) => {
-              req.header.set("X-Nexus-Loopback-Token", token);
-              return next(req);
-            },
-          ]
-        : [],
+      // Auth header is resolved per call (after the session
+      // exchange below): web session first, loopback token as
+      // fallback for pre-web-plane daemons.
+      interceptors: [
+        (next) => async (req) => {
+          await this.sessionReady;
+          if (this.sessionToken) {
+            req.header.set("X-Nexus-Web-Session", this.sessionToken);
+          } else if (this.loopbackToken) {
+            req.header.set("X-Nexus-Loopback-Token", this.loopbackToken);
+          }
+          return next(req);
+        },
+      ],
     });
     this.node = createPromiseClient(NodeService, transport);
     this.directory = createPromiseClient(DirectoryService, transport);
     this.routing = createPromiseClient(RoutingService, transport);
     this.doctor = createPromiseClient(DoctorService, transport);
+    this.terminal = createPromiseClient(TerminalService, transport);
     this.vault = createPromiseClient(VaultService, transport);
+    // Exchange the bootstrap token for a memory-only web session.
+    // A failure (old daemon, no token) is not fatal: API calls
+    // fall back to the loopback header or go out unauthenticated.
+    this.sessionReady = (async () => {
+      if (!token) return;
+      try {
+        const res = await fetch(`${baseUrl}/web/session/exchange`, {
+          method: "POST",
+          headers: { "X-Nexus-Loopback-Token": token },
+        });
+        if (!res.ok) return;
+        const body = (await res.json()) as { token?: string };
+        if (typeof body.token === "string" && body.token) {
+          this.sessionToken = body.token;
+          // Strip the bootstrap token from the URL: it must not
+          // linger in history (R32 — closing the page leaves
+          // nothing behind, and neither does the address bar).
+          if (typeof window !== "undefined") {
+            const u = new URL(window.location.href);
+            if (u.searchParams.has("token")) {
+              u.searchParams.delete("token");
+              window.history.replaceState(null, "", u.toString());
+            }
+          }
+        }
+      } catch {
+        // Offline / old daemon: fall back to the loopback header.
+      }
+    })();
+  }
+
+  /** Headers for a /web/* plain-HTTP call: web session first,
+   *  loopback token as fallback. */
+  private async webHeaders(): Promise<Record<string, string>> {
+    await this.sessionReady;
+    if (this.sessionToken) return { "X-Nexus-Web-Session": this.sessionToken };
+    if (this.loopbackToken) return { "X-Nexus-Loopback-Token": this.loopbackToken };
+    return {};
+  }
+
+  private async webFetch(path: string, init?: RequestInit): Promise<unknown> {
+    const headers = new Headers(init?.headers);
+    for (const [k, v] of Object.entries(await this.webHeaders())) headers.set(k, v);
+    const res = await fetch(`${this.baseUrl}${path}`, { ...init, headers });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) detail = body.error;
+      } catch {
+        // Keep the status text.
+      }
+      const err = new Error(detail);
+      (err as Error & { status?: number }).status = res.status;
+      throw err;
+    }
+    if (res.status === 204) return null;
+    return res.json() as Promise<unknown>;
   }
 
   async listDevices() {
@@ -258,5 +356,298 @@ export class ConnectApi implements Api {
       checkedAtUnix: res.checkedAtUnix,
       summary: res.summary,
     };
+  }
+
+  // --- Web node (I5-C2) ---
+
+  async openSession(device: string, command: string): Promise<string> {
+    const res = await this.terminal.openSession(
+      new OpenSessionRequest({ device, command }),
+    );
+    return res.sessionId;
+  }
+
+  async closeSession(sessionId: string, kill: boolean): Promise<void> {
+    await this.terminal.closeSession(
+      new CloseSessionRequest({ sessionId, kill }),
+    );
+  }
+
+  async listSessions() {
+    const res = await this.terminal.listSessions(
+      new ListSessionsRequest({}),
+    );
+    return res.sessions;
+  }
+
+  attachSession(sessionId: string, cb: TerminalCallbacks): TerminalAttach {
+    // Bidi stream: a push queue feeds the request generator; an
+    // AbortController ends the call when the user detaches (R30:
+    // detach keeps the session running server-side).
+    const queue: AttachRequest[] = [];
+    let notify: (() => void) | null = null;
+    let closed = false;
+    const abort = new AbortController();
+    const push = (req: AttachRequest) => {
+      if (closed) return;
+      queue.push(req);
+      notify?.();
+      notify = null;
+    };
+    const requests = (async function* () {
+      yield new AttachRequest({ sessionId });
+      while (!closed) {
+        while (queue.length > 0) yield queue.shift()!;
+        if (closed) break;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+      }
+    })();
+    void (async () => {
+      try {
+        for await (const res of this.terminal.attach(requests, {
+          signal: abort.signal,
+        })) {
+          cb.onData(res.data, res.stream || "stdout");
+        }
+        if (!closed) cb.onEnd();
+      } catch (e) {
+        if (!closed) {
+          cb.onError(e instanceof Error ? e : new Error(String(e)));
+        }
+      }
+    })();
+    return {
+      send: (data: Uint8Array<ArrayBuffer>) =>
+        push(new AttachRequest({ sessionId, stdin: data })),
+      resize: (cols: number, rows: number) =>
+        push(new AttachRequest({ sessionId, cols, rows })),
+      close: () => {
+        if (closed) return;
+        closed = true;
+        notify?.();
+        notify = null;
+        abort.abort();
+      },
+    };
+  }
+
+  async webSession(): Promise<WebSessionInfo | null> {
+    try {
+      const body = (await this.webFetch("/web/session/me")) as {
+        valid?: boolean;
+        via?: string;
+        created_unix?: number;
+        expires_unix?: number;
+      };
+      if (!body.valid) return null;
+      return {
+        valid: true,
+        via: body.via ?? "",
+        createdUnix: BigInt(body.created_unix ?? 0),
+        expiresUnix: BigInt(body.expires_unix ?? 0),
+      };
+    } catch (e) {
+      if ((e as Error & { status?: number }).status === 401) return null;
+      throw e;
+    }
+  }
+
+  async revokeWebSession(): Promise<void> {
+    // keepalive so the pagehide beacon is not cut off (R32).
+    const headers = await this.webHeaders();
+    const body = this.sessionToken
+      ? JSON.stringify({ token: this.sessionToken })
+      : "{}";
+    try {
+      await fetch(`${this.baseUrl}/web/session/revoke`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body,
+        keepalive: true,
+      });
+    } catch {
+      // Best-effort: the server also expires the session.
+    }
+    this.sessionToken = undefined;
+  }
+
+  async listPasskeys(): Promise<PasskeyInfo[]> {
+    const body = (await this.webFetch("/web/passkey/list")) as {
+      credentials?: {
+        id: string;
+        name: string;
+        alg: number;
+        sign_count: number;
+        created_unix: number;
+      }[];
+    };
+    return (body.credentials ?? []).map((c) => ({
+      id: c.id,
+      name: c.name,
+      alg: c.alg,
+      signCount: c.sign_count,
+      createdUnix: BigInt(c.created_unix),
+    }));
+  }
+
+  async registerPasskey(label: string): Promise<PasskeyInfo> {
+    const begin = (await this.webFetch("/web/passkey/register/begin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: label }),
+    })) as {
+      challenge: string;
+      rp_id: string;
+      origin: string;
+      user_id: string;
+    };
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: b64urlDecode(begin.challenge),
+        rp: { name: "Nexus Go", id: begin.rp_id },
+        user: {
+          id: b64urlDecode(begin.user_id),
+          name: "nexus-web-node",
+          displayName: "Nexus 浏览器节点",
+        },
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 },
+          { type: "public-key", alg: -8 },
+        ],
+        authenticatorSelection: {
+          userVerification: "required",
+          residentKey: "preferred",
+        },
+        timeout: 60000,
+        attestation: "none",
+      },
+    });
+    if (!cred || cred.type !== "public-key") {
+      throw new Error("通行密钥登记未返回凭据");
+    }
+    const att = cred as PublicKeyCredential;
+    const resp = att.response as AuthenticatorAttestationResponse;
+    const done = (await this.webFetch("/web/passkey/register/finish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: att.id,
+        name: label,
+        response: {
+          clientDataJSON: b64urlEncode(resp.clientDataJSON),
+          attestationObject: b64urlEncode(resp.attestationObject),
+        },
+      }),
+    })) as { id: string; name: string };
+    return {
+      id: done.id,
+      name: done.name,
+      alg: 0,
+      signCount: 0,
+      createdUnix: BigInt(Math.floor(Date.now() / 1000)),
+    };
+  }
+
+  async revokePasskey(id: string): Promise<void> {
+    await this.webFetch("/web/passkey/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+  }
+
+  async loginWithPasskey(): Promise<WebSessionInfo> {
+    const begin = (await this.webFetch("/web/passkey/auth/begin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    })) as {
+      challenge: string;
+      rp_id: string;
+      allow_credentials: string[];
+    };
+    const cred = await navigator.credentials.get({
+      publicKey: {
+        challenge: b64urlDecode(begin.challenge),
+        rpId: begin.rp_id,
+        allowCredentials: (begin.allow_credentials ?? []).map((id) => ({
+          type: "public-key" as const,
+          id: b64urlDecode(id),
+        })),
+        userVerification: "required",
+        timeout: 60000,
+      },
+    });
+    if (!cred || cred.type !== "public-key") {
+      throw new Error("通行密钥登录未返回断言");
+    }
+    const assertion = cred as PublicKeyCredential;
+    const resp = assertion.response as AuthenticatorAssertionResponse;
+    const done = (await this.webFetch("/web/passkey/auth/finish", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: assertion.id,
+        response: {
+          clientDataJSON: b64urlEncode(resp.clientDataJSON),
+          authenticatorData: b64urlEncode(resp.authenticatorData),
+          signature: b64urlEncode(resp.signature),
+          userHandle: resp.userHandle
+            ? b64urlEncode(resp.userHandle)
+            : undefined,
+        },
+      }),
+    })) as { token: string; expires_unix: number; via: string };
+    this.sessionToken = done.token;
+    return {
+      valid: true,
+      via: done.via,
+      createdUnix: BigInt(Math.floor(Date.now() / 1000)),
+      expiresUnix: BigInt(done.expires_unix),
+    };
+  }
+
+  async networkInfo(): Promise<NetworkInfo> {
+    const b = (await this.webFetch("/web/network")) as {
+      version: string;
+      started_at_unix: number;
+      listen_addr: string;
+      control_addr: string;
+      entry_ok: boolean;
+      entry_error?: string;
+      socks5_port: number;
+      http_port: number;
+      internal_port: number;
+      upstream_socks5?: string;
+      tun_name?: string;
+      tun_addr?: string;
+      tun_ok?: boolean | null;
+      tun_error?: string;
+    };
+    return {
+      version: b.version,
+      startedAtUnix: BigInt(b.started_at_unix ?? 0),
+      listenAddr: b.listen_addr,
+      controlAddr: b.control_addr,
+      entryOk: b.entry_ok,
+      entryError: b.entry_error ?? "",
+      socks5Port: b.socks5_port,
+      httpPort: b.http_port,
+      internalPort: b.internal_port,
+      upstreamSocks5: b.upstream_socks5 ?? "",
+      tunName: b.tun_name ?? "",
+      tunAddr: b.tun_addr ?? "",
+      tunOk: b.tun_ok ?? null,
+      tunError: b.tun_error ?? "",
+    };
+  }
+
+  serviceProxyUrl(name: string, path = "/"): string | null {
+    const token = this.sessionToken ?? this.loopbackToken;
+    if (!token) return null;
+    const p = path.startsWith("/") ? path : `/${path}`;
+    return `${this.baseUrl}/svc/${encodeURIComponent(name)}${p}?token=${encodeURIComponent(token)}`;
   }
 }

@@ -281,6 +281,29 @@ func (s *TerminalService) Resize(ctx context.Context, req *connect.Request[nexus
 	return connect.NewResponse(&nexusv1.ResizeResponse{}), nil
 }
 
+// ListSessions lists every session the daemon knows (I5-C2b, R156):
+// a thin wrapper over Manager.List. It carries no scrollback —
+// Attach replays that on demand — so the list stays cheap even
+// with long-lived sessions.
+func (s *TerminalService) ListSessions(ctx context.Context, req *connect.Request[nexusv1.ListSessionsRequest]) (*connect.Response[nexusv1.ListSessionsResponse], error) {
+	recs := s.m.List()
+	out := make([]*nexusv1.TerminalSession, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, &nexusv1.TerminalSession{
+			SessionId:     r.ID,
+			Device:        string(r.Device),
+			Command:       r.Command,
+			State:         string(r.State),
+			Cols:          int32(r.Cols),
+			Rows:          int32(r.Rows),
+			CreatedAtUnix: r.CreatedAt.Unix(),
+			Remote:        r.Remote,
+			OwnerPeer:     r.Owner,
+		})
+	}
+	return connect.NewResponse(&nexusv1.ListSessionsResponse{Sessions: out}), nil
+}
+
 // mapTerminalError turns Manager errors into Connect codes. The
 // Manager's messages already name the device/session and the reason,
 // so they are passed through — they contain no secrets (session

@@ -138,6 +138,37 @@ async function main(): Promise<void> {
     "查看",
   ]);
 
+  window.location.hash = "#/terminal";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  expectContains("terminal", [
+    "新建会话",
+    "服务端会话",
+    "列出服务端全部会话",
+  ]);
+
+  window.location.hash = "#/network";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  expectContains("network", [
+    "统一入口",
+    "监听与控制面",
+    "中继池",
+    "路由规则摘要",
+    "设备级地址",
+    "多端口服务组",
+  ]);
+
+  window.location.hash = "#/browser";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  expectContains("browser", [
+    "浏览器临时节点",
+    "当前会话",
+    "通行密钥",
+    "登记通行密钥",
+  ]);
+
   // Empty scenario: fresh JSDOM with ?mock=empty, overview must show empty states.
   const dom2 = new JSDOM(
     `<!doctype html><html><body><div id="root"></div></body></html>`,
@@ -162,7 +193,7 @@ async function main(): Promise<void> {
   if (reactErrors.length > 0) {
     throw new Error(`console errors:\n${reactErrors.join("\n")}`);
   }
-  console.log("SMOKE OK: 6 pages + empty scenario, no console errors");
+  console.log("SMOKE OK: 9 pages + empty scenario, no console errors");
   process.exit(0);
 
 }

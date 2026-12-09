@@ -482,6 +482,80 @@ func TestServiceOpenAttach(t *testing.T) {
 	_ = stream.CloseResponse()
 }
 
+// TestServiceListSessions: ListSessions returns exactly what
+// Manager.List() holds (I5-C2b, R156) — same ids and fields, no
+// scrollback. The comparison is field-for-field against the
+// Manager, so a drift in either direction fails here.
+func TestServiceListSessions(t *testing.T) {
+	client, mgr := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	list, err := client.ListSessions(ctx, connect.NewRequest(&nexusv1.ListSessionsRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Msg.GetSessions()) != 0 {
+		t.Fatalf("ListSessions on a fresh manager = %d, want 0", len(list.Msg.GetSessions()))
+	}
+
+	// Two long-lived sessions (sleep keeps them alive while the
+	// test lists them).
+	var ids []string
+	for _, cmd := range []string{"sleep 60", "sleep 61"} {
+		open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+			Device: "", Command: cmd,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if open.Msg.SessionId == "" {
+			t.Fatal("empty session id")
+		}
+		ids = append(ids, open.Msg.SessionId)
+	}
+
+	checkAgainstManager := func(t *testing.T) {
+		t.Helper()
+		got, err := client.ListSessions(ctx, connect.NewRequest(&nexusv1.ListSessionsRequest{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := mgr.List()
+		if len(got.Msg.GetSessions()) != len(want) {
+			t.Fatalf("ListSessions = %d sessions, Manager.List = %d", len(got.Msg.GetSessions()), len(want))
+		}
+		byID := make(map[string]terminal.SessionRecord, len(want))
+		for _, r := range want {
+			byID[r.ID] = r
+		}
+		for _, s := range got.Msg.GetSessions() {
+			r, ok := byID[s.GetSessionId()]
+			if !ok {
+				t.Errorf("ListSessions returned unknown session %q", s.GetSessionId())
+				continue
+			}
+			if s.GetDevice() != string(r.Device) || s.GetCommand() != r.Command ||
+				s.GetState() != string(r.State) || s.GetCols() != int32(r.Cols) ||
+				s.GetRows() != int32(r.Rows) || s.GetCreatedAtUnix() != r.CreatedAt.Unix() ||
+				s.GetRemote() != r.Remote || s.GetOwnerPeer() != r.Owner {
+				t.Errorf("ListSessions row %+v != Manager record %+v", s, r)
+			}
+		}
+	}
+	checkAgainstManager(t)
+
+	// Closing one session keeps the RPC and the Manager in step
+	// (the closed record stays listed as dead, or drops — either
+	// way both views must agree).
+	if _, err := client.CloseSession(ctx, connect.NewRequest(&nexusv1.CloseSessionRequest{
+		SessionId: ids[0], Kill: true,
+	})); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	checkAgainstManager(t)
+}
+
 // TestServiceAttachUnknownSession maps to NotFound.
 func TestServiceAttachUnknownSession(t *testing.T) {
 	client, _ := testTerminalClient(t)
