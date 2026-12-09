@@ -1,6 +1,9 @@
 // Command check enforces the layering rules (DESIGN §2): code in
 // internal/core must not touch the OS, the network, or the system clock.
 // The clock is injected by the caller; time values in core are plain data.
+// It also runs the requirement-traceability check (DESIGN §M14 item ③):
+// every SCOPE entry in the table below must have its implementation /
+// test / benchmark artifact present in the tree.
 package main
 
 import (
@@ -68,4 +71,53 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("check ok: internal/core respects the layering rules")
+	if fails := traceabilityCheck(); len(fails) > 0 {
+		for _, f := range fails {
+			fmt.Println("FAIL:", f)
+		}
+		os.Exit(1)
+	}
+	fmt.Println("check ok: requirement traceability (R26/R27/R61/G13)")
+}
+
+// traceEntry maps one SCOPE requirement to the artifacts that must
+// exist for it. This is the M14 traceability table, kept small on
+// purpose: it proves each requirement has its implementation and
+// its test/benchmark in the tree (existence, not test outcome —
+// `go test` is the outcome gate). Add a row when a new requirement
+// lands its artifacts.
+var traceEntries = []struct {
+	req   string
+	files []string
+}{
+	{"R26 (deterministic sim + seed replay)", []string{
+		"internal/sim/sim.go",
+		"internal/sim/sim_test.go",
+		"internal/sim/scenario.go",
+		"cmd/nexus/dev.go",
+	}},
+	{"R27 (onboarding cost as automation benchmark)", []string{
+		"tools/onboarding/main.go",
+	}},
+	{"R61 (multipath as automation benchmark)", []string{
+		"tools/bench-multipath/main.go",
+		"internal/sim/scenario.go",
+	}},
+	{"G13 (single binary + nexus dev + check.go)", []string{
+		"cmd/nexus/main.go",
+		"cmd/nexus/dev.go",
+		"tools/check.go",
+	}},
+}
+
+func traceabilityCheck() []string {
+	var fails []string
+	for _, e := range traceEntries {
+		for _, f := range e.files {
+			if _, err := os.Stat(f); err != nil {
+				fails = append(fails, fmt.Sprintf("%s: missing artifact %s", e.req, f))
+			}
+		}
+	}
+	return fails
 }

@@ -85,6 +85,14 @@ func relayAddrScore(a netip.Addr, selfAddrs []netip.AddrPort) (int, bool) {
 	if a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() || a.IsLinkLocalUnicast() {
 		return 0, false
 	}
+	// Dropped outright (minor 5): 198.18.0.0/15 is never a
+	// peer-reachable address — it holds the .internal DNS
+	// allocation range and local TUN gateways (e.g. Clash's
+	// 198.18.0.1). Stale roster entries may still carry it;
+	// never spend a dial on it.
+	if BenchmarkPrefix.Contains(a) {
+		return 0, false
+	}
 	for _, s := range selfAddrs {
 		if sharePrefix(a, s.Addr(), 24, 64) {
 			return 0, true

@@ -485,10 +485,10 @@ func managerAddrsFor(store *identity.FileStore, peer core.PeerID, via netip.Addr
 }
 
 // localAddrs returns this machine's non-loopback IPv4 addresses with the
-// given port, for advertising as candidate addresses. RFC1918 (LAN/mesh)
-// addresses come first so the printed manager address is the reachable
-// one on a normal machine. It never fails: worst case it returns
-// loopback.
+// given port, for advertising as candidate addresses. Mesh addresses
+// (10.144.144.0/24) come first so the printed manager address is the
+// reachable one on a normal machine, then other RFC1918, then public.
+// It never fails: worst case it returns loopback.
 //
 // Docker bridge interfaces are excluded (I1 live-test catch: racknerd
 // advertised its own docker addresses and got CRYPTO_ERROR wrong peer
@@ -498,7 +498,7 @@ func localAddrs(port int) []string {
 	if err != nil {
 		return []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	}
-	var private, other []string
+	var ips []netip.Addr
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
@@ -519,19 +519,45 @@ func localAddrs(port int) []string {
 			if ip.IsLoopback() || ip.To4() == nil {
 				continue
 			}
-			s := net.JoinHostPort(ip.String(), strconv.Itoa(port))
-			if ip.IsPrivate() {
-				private = append(private, s)
-			} else {
-				other = append(other, s)
+			if addr, ok := netip.AddrFromSlice(ip.To4()); ok {
+				ips = append(ips, addr)
 			}
 		}
 	}
-	out := append(private, other...)
+	out := orderAdvertisedAddrs(ips, port)
 	if len(out) == 0 {
 		out = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 	}
 	return out
+}
+
+// orderAdvertisedAddrs orders interface addresses for the roster:
+// mesh first, then other private, then public. The 198.18.0.0/15
+// benchmarking range is dropped outright (minor 5): it holds the
+// .internal DNS allocation range and local TUN-gateway addresses
+// such as Clash's 198.18.0.1, which no peer can dial — SH-YF's
+// roster carried 198.18.0.1:4433. WSL 172.x addresses are still
+// advertised (they are ordinary RFC1918 from the IP's point of
+// view); the dial leg deprioritises non-mesh private addresses
+// (SortAddrsForJoiner), so a peer tries mesh first.
+func orderAdvertisedAddrs(ips []netip.Addr, port int) []string {
+	var mesh, private, other []string
+	for _, ip := range ips {
+		if relay.BenchmarkPrefix.Contains(ip) {
+			continue
+		}
+		s := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+		switch {
+		case relay.MeshPrefix.Contains(ip):
+			mesh = append(mesh, s)
+		case ip.IsPrivate():
+			private = append(private, s)
+		default:
+			other = append(other, s)
+		}
+	}
+	out := append(mesh, private...)
+	return append(out, other...)
 }
 
 // sysfsNetRoot is the sysfs directory listing network interfaces
