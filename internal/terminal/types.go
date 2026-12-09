@@ -19,6 +19,13 @@ const (
 	// MaxSessions is the number of session records kept. Opening past
 	// it evicts the oldest dead session first.
 	MaxSessions = 64
+	// MaxExecJournals is the number of exec journals kept (live execs
+	// plus finished ones inside their resume grace). Past it a new
+	// exec is refused instead of growing the map without bound: exec
+	// ids are client-chosen, so an unbounded map is a memory lever
+	// for any member (m6, fix-i4-review1). Same number as
+	// MaxSessions, same reasoning: one live unit per slot.
+	MaxExecJournals = 64
 	// SubscriberQueueCap is the per-attach-client output queue depth.
 	SubscriberQueueCap = 64
 	// MaxExecOutputBytes is the per-stream (stdout / stderr) cap for one

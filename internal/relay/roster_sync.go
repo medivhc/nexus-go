@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,14 +32,22 @@ import (
 //	op 0x01 join         client -> Handshake, JoinRequest; manager ->
 //	                      status frame (JoinResponse or error)
 //	op 0x02 roster-sync  client -> 9-byte request frame
-//	                      [req 0x00=query | 0x01=pull]
+//	                      [req 0x00=query | 0x01=pull | 0x02=query-versions]
 //	                      [8-byte big-endian client roster version]
 //	                      manager -> status frame:
 //	                      query: 8-byte big-endian manager version
+//	                      query-versions: 16 bytes — manager roster
+//	                      version + connection-config version (R126;
+//	                      an old manager refuses the unknown kind
+//	                      and the client falls back to query)
 //	                      pull:  uvarint len + JoinResponse protobuf
 //	                             (roster, roster_version, root public
 //	                             key) + uvarint revoked-count +
-//	                             revoked-count x 32-byte PeerIDs
+//	                             revoked-count x 32-byte PeerIDs +
+//	                             [optional trailing section, R126:
+//	                             uvarint len + JSON SignedConnectionConfig;
+//	                             old clients ignore trailing bytes,
+//	                             so a manager may always append it]
 //	op 0x03 roster-notice manager -> 8-byte big-endian new version, then
 //	                      close. The receiver pulls. A notice is a
 //	                      hint, not a delivery guarantee: the member's
@@ -134,6 +143,13 @@ const (
 	// syncReqPull asks for the full roster (devices + version + root +
 	// revoked list).
 	syncReqPull byte = 0x01
+	// syncReqQueryVersions asks for both versions (roster +
+	// connection config) in one 16-byte answer, so a config-only
+	// change still triggers a pull: the roster version alone cannot
+	// see it, and the config has no other delivery channel. An old
+	// manager refuses the unknown kind and the client falls back to
+	// syncReqQuery (config version 0). R126, fix-i4-review1.
+	syncReqQueryVersions byte = 0x02
 )
 
 // RosterSyncInterval is the member syncer's periodic pull cadence
@@ -211,6 +227,13 @@ type RosterSyncHandler struct {
 	Logger interface {
 		Printf(format string, args ...any)
 	}
+	// ConnConfig, when set, returns the signed connection config
+	// the manager currently holds (read fresh from disk per
+	// request, so a CLI-issued config is served without a daemon
+	// restart). Nil means "no config issued": query-versions
+	// reports version 0 and pulls carry no trailing section.
+	// R126 distribution, fix-i4-review1.
+	ConnConfig func() *SignedConnectionConfig
 }
 
 func (h *RosterSyncHandler) logf(format string, args ...any) {
@@ -259,7 +282,7 @@ func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stre
 	if err != nil {
 		return fmt.Errorf("roster-sync: read request: %w", err)
 	}
-	if len(req) != 9 || (req[0] != syncReqQuery && req[0] != syncReqPull) {
+	if len(req) != 9 || (req[0] != syncReqQuery && req[0] != syncReqPull && req[0] != syncReqQueryVersions) {
 		return h.fail(stream, peer, errors.New("roster-sync: malformed request (want 9 bytes: kind + 8-byte version)"))
 	}
 
@@ -280,6 +303,22 @@ func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stre
 	if req[0] == syncReqQuery {
 		var body [8]byte
 		binary.BigEndian.PutUint64(body[:], version)
+		return h.answer(stream, peer, body[:])
+	}
+
+	// Query-versions (R126): roster version + connection-config
+	// version, so a client can tell a config-only change from
+	// "already current" without a full pull.
+	if req[0] == syncReqQueryVersions {
+		var body [16]byte
+		binary.BigEndian.PutUint64(body[:8], version)
+		var cfgVersion uint64
+		if h.ConnConfig != nil {
+			if cfg := h.ConnConfig(); cfg != nil {
+				cfgVersion = cfg.Config.Version
+			}
+		}
+		binary.BigEndian.PutUint64(body[8:], cfgVersion)
 		return h.answer(stream, peer, body[:])
 	}
 
@@ -316,6 +355,21 @@ func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stre
 	for _, p := range revoked {
 		body.Write(p[:])
 	}
+	// R126 distribution: when the manager holds a signed config,
+	// append it as a trailing section (uvarint len + JSON). Old
+	// clients return after the revoked list and never see it; new
+	// clients pick it up in parsePullResponse.
+	if h.ConnConfig != nil {
+		if cfg := h.ConnConfig(); cfg != nil {
+			cfgBytes, err := json.Marshal(cfg)
+			if err != nil {
+				return h.fail(stream, peer, fmt.Errorf("roster-sync: marshal connection config: %w", err))
+			}
+			n = binary.PutUvarint(lenBuf[:], uint64(len(cfgBytes)))
+			body.Write(lenBuf[:n])
+			body.Write(cfgBytes)
+		}
+	}
 	return h.answer(stream, peer, body.Bytes())
 }
 
@@ -348,6 +402,11 @@ type RosterFetch struct {
 	Version uint64
 	Entry   identity.RosterEntry
 	Revoked []core.PeerID
+	// ConnConfig is the manager's signed connection config when the
+	// pull carried one (R126): nil when the manager has issued
+	// none. The caller applies it to the pool (signature verified
+	// there) and persists it.
+	ConnConfig *SignedConnectionConfig
 	// UnsignedResponse is true when the manager's pull response
 	// carried no signatures (old manager): the roster was accepted
 	// per the legacy trust model, not verified. The caller logs
@@ -365,11 +424,15 @@ func dialManagerForSync(ctx context.Context, tr Transport, pool *PoolImpl, peer 
 		return conn, nil
 	}
 	directErr := err
+	// M-1 observability: count the failure by reason (see
+	// dial_errors.go); the error itself is unchanged.
+	RecordDialFailure(directErr)
 	if pool == nil {
 		return nil, fmt.Errorf("roster-sync: dial manager: %w", directErr)
 	}
 	relayConn, _, err := pool.DialViaAny(ctx, peer)
 	if err != nil {
+		RecordDialFailure(err)
 		return nil, fmt.Errorf("roster-sync: dial manager: direct failed (%v) and relay fallback failed (%w)", directErr, err)
 	}
 	return relayConn, nil
@@ -398,6 +461,43 @@ func openControlStream(conn Conn, op byte) (Stream, error) {
 // caller writes the request frame and reads the status frame.
 func openSyncStream(conn Conn) (Stream, error) {
 	return openControlStream(conn, controlOpRosterSync)
+}
+
+// FetchManagerVersions asks the manager for both versions (roster +
+// connection config) in one query. An old manager refuses the
+// unknown kind and the client falls back to FetchManagerVersion
+// (config version 0) on a fresh connection; a dial failure is not
+// retried — the manager is down, not old. R126, fix-i4-review1.
+func FetchManagerVersions(ctx context.Context, tr Transport, pool *PoolImpl, peer core.PeerID, addrs []netip.AddrPort) (rosterVersion, connConfigVersion uint64, err error) {
+	conn, err := dialManagerForSync(ctx, tr, pool, peer, addrs)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer conn.Close()
+	stream, err := openSyncStream(conn)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer stream.Close()
+	var req [9]byte
+	req[0] = syncReqQueryVersions
+	if err := WriteRawFrame(stream, req[:]); err != nil {
+		return 0, 0, fmt.Errorf("roster-sync: write query-versions: %w", err)
+	}
+	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
+	body, err := ReadStatusFrame(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		// The manager refused the new kind (old manager) or the
+		// exchange broke: fall back to the plain version query,
+		// which reports config version 0.
+		rosterVersion, qerr := FetchManagerVersion(ctx, tr, pool, peer, addrs)
+		return rosterVersion, 0, qerr
+	}
+	if len(body) != 16 {
+		return 0, 0, fmt.Errorf("roster-sync: bad query-versions response (%d bytes, want 16)", len(body))
+	}
+	return binary.BigEndian.Uint64(body[:8]), binary.BigEndian.Uint64(body[8:]), nil
 }
 
 // FetchManagerVersion asks the manager for its roster version (the
@@ -507,12 +607,41 @@ func parsePullResponse(body []byte, self, manager core.PeerID) (*RosterFetch, er
 		}
 		revoked = append(revoked, p)
 	}
+	// Optional trailing section (R126): uvarint len + JSON
+	// SignedConnectionConfig. Absent when the manager has issued
+	// none — a pull without a config is the normal pre-R126 case
+	// and parses exactly as before. A present-but-unreadable
+	// section fails the pull (fail-closed: the manager's config
+	// file is damaged or the wire is tampered with, and the next
+	// pull retries); signature verification happens at apply time
+	// in the pool, not here, so a bad signature never blocks
+	// roster convergence — it is refused by the pool and logged
+	// by the caller.
+	var cfg *SignedConnectionConfig
+	if r.Len() > 0 {
+		cfgLen, err := binary.ReadUvarint(r)
+		if err != nil {
+			return nil, fmt.Errorf("roster-sync: bad pull response (connection config length): %w", err)
+		}
+		if cfgLen > uint64(r.Len()) {
+			return nil, fmt.Errorf("roster-sync: bad pull response (connection config length %d exceeds %d remaining bytes)", cfgLen, r.Len())
+		}
+		cfgBytes := make([]byte, cfgLen)
+		if _, err := io.ReadFull(r, cfgBytes); err != nil {
+			return nil, fmt.Errorf("roster-sync: bad pull response (connection config): %w", err)
+		}
+		var parsed SignedConnectionConfig
+		if err := json.Unmarshal(cfgBytes, &parsed); err != nil {
+			return nil, fmt.Errorf("roster-sync: bad pull response (connection config JSON): %w", err)
+		}
+		cfg = &parsed
+	}
 	entry, err := toRosterEntry(&resp, self, manager)
 	if err != nil {
 		return nil, fmt.Errorf("roster-sync: bad pull response: %w", err)
 	}
 	entry.Manager = manager
-	return &RosterFetch{Version: resp.GetRosterVersion(), Entry: *entry, Revoked: revoked, UnsignedResponse: unsigned}, nil
+	return &RosterFetch{Version: resp.GetRosterVersion(), Entry: *entry, Revoked: revoked, ConnConfig: cfg, UnsignedResponse: unsigned}, nil
 }
 
 // --- one-shot refresh (CLI + syncer share it) ---
@@ -530,6 +659,15 @@ type SyncResult struct {
 	// the local list did not (empty when Current, or when nothing new
 	// was revoked). The caller terminates live connections from them.
 	NewlyRevoked []core.PeerID
+	// ConnConfig is the signed connection config the pull carried
+	// and the pool applied (R126): nil when no config was served
+	// or the pulled one was not newer. The caller persists it.
+	ConnConfig *SignedConnectionConfig
+	// ConnConfigError records a pulled config the pool refused
+	// (bad signature, not newer): the roster still applied — a
+	// bad config must not block roster convergence — and the
+	// caller logs this instead of persisting anything.
+	ConnConfigError string
 	// UnsignedResponse is true when the pull response carried no
 	// signatures (old manager): the roster was accepted per the
 	// legacy trust model. The caller logs the downgrade.
@@ -596,7 +734,7 @@ func RefreshOnce(ctx context.Context, tr Transport, store identity.Store, pool *
 	ctx, cancel := context.WithTimeout(ctx, syncAttemptTimeout)
 	defer cancel()
 
-	mgrVersion, err := FetchManagerVersion(ctx, tr, pool, rec.Peer, addrs)
+	mgrVersion, mgrCfgVersion, err := FetchManagerVersions(ctx, tr, pool, rec.Peer, addrs)
 	if err != nil {
 		return SyncResult{}, err
 	}
@@ -605,7 +743,16 @@ func RefreshOnce(ctx context.Context, tr Transport, store identity.Store, pool *
 		return SyncResult{}, fmt.Errorf("roster-sync: read local roster: %w", err)
 	}
 	localVersion := rosterVersion(store, roster)
-	if mgrVersion <= localVersion {
+	// The roster version alone cannot see a config-only change, so
+	// the pull gate is the OR of both versions (R126): a config
+	// issued with no roster change still pulls, applies, and
+	// persists. Applying an equal-version roster is idempotent
+	// (ApplySyncedRoster refuses only older versions).
+	localCfgVersion := uint64(0)
+	if pool != nil {
+		localCfgVersion = pool.ConnectionConfig().Version
+	}
+	if mgrVersion <= localVersion && mgrCfgVersion <= localCfgVersion {
 		return SyncResult{Current: true, Version: localVersion, Devices: len(roster)}, nil
 	}
 
@@ -627,7 +774,20 @@ func RefreshOnce(ctx context.Context, tr Transport, store identity.Store, pool *
 			newly = append(newly, p)
 		}
 	}
-	return SyncResult{Version: fetch.Version, Devices: len(fetch.Entry.Roster), NewlyRevoked: newly, UnsignedResponse: fetch.UnsignedResponse}, nil
+	res := SyncResult{Version: fetch.Version, Devices: len(fetch.Entry.Roster), NewlyRevoked: newly, UnsignedResponse: fetch.UnsignedResponse}
+	// Apply the pulled connection config to the pool (R126): the
+	// signature is verified there against the stored root public
+	// key and an older version is refused. A refusal is non-fatal
+	// — the roster above still applied — and is reported for the
+	// caller to log instead of persisting.
+	if fetch.ConnConfig != nil && pool != nil {
+		if err := pool.ApplyConnectionConfig(*fetch.ConnConfig); err != nil {
+			res.ConnConfigError = err.Error()
+		} else {
+			res.ConnConfig = fetch.ConnConfig
+		}
+	}
+	return res, nil
 }
 
 // revokedSet reads the store's revocation list when it exposes one;
@@ -682,6 +842,12 @@ type Syncer struct {
 	// connections (I2-TASK.md §1 (b)). It runs on the syncer's
 	// goroutine and must not block long.
 	OnRevoked func(peers []core.PeerID)
+	// OnConnectionConfig, when set, is called after a successful
+	// pull that applied a new signed connection config (R126), so
+	// the daemon can persist it to connconfig.json — the file the
+	// next daemon start loads before the first pull. It runs on
+	// the syncer's goroutine and must not block long.
+	OnConnectionConfig func(SignedConnectionConfig)
 	// OnStatus, when set, is called after every attempt with the new
 	// status (the daemon persists it to sync.json).
 	OnStatus func(SyncStatus)
@@ -800,6 +966,12 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 		} else {
 			s.logf("roster sync: pulled version %d (%d devices)", res.Version, res.Devices)
 		}
+		if res.ConnConfig != nil {
+			s.logf("roster sync: connection config v%d applied (%d relay(s) allowed, transit=%v, max-hops=%d)", res.ConnConfig.Config.Version, len(res.ConnConfig.Config.Relays), res.ConnConfig.Config.TransitAllowed, res.ConnConfig.Config.MaxHopsEffective())
+		}
+		if res.ConnConfigError != "" {
+			s.logf("roster sync: pulled connection config refused (roster still applied): %v", res.ConnConfigError)
+		}
 		if res.UnsignedResponse {
 			s.logf("roster sync: manager sent an unsigned roster; accepted per the legacy trust model (upgrade the manager to a build that signs responses)")
 		}
@@ -808,6 +980,9 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 	s.mu.Unlock()
 	if s.OnStatus != nil {
 		s.OnStatus(st)
+	}
+	if err == nil && res.ConnConfig != nil && s.OnConnectionConfig != nil {
+		s.OnConnectionConfig(*res.ConnConfig)
 	}
 	if err == nil && len(res.NewlyRevoked) > 0 && s.OnRevoked != nil {
 		s.OnRevoked(res.NewlyRevoked)

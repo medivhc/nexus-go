@@ -38,6 +38,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -211,19 +212,26 @@ func (j *execJournal) detach() {
 }
 
 // execJournalFor returns the journal for id, creating it when new.
-// The second return reports whether it was created here.
-func (m *Manager) execJournalFor(id string) (*execJournal, bool) {
+// The second return reports whether it was created here. Creating
+// past MaxExecJournals is an error, not a new journal: exec ids are
+// client-chosen, so an unbounded map is a memory lever for any
+// member (m6, fix-i4-review1). An existing id is returned regardless
+// of the cap (a resume must never be refused for being over it).
+func (m *Manager) execJournalFor(id string) (*execJournal, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.execJournals == nil {
 		m.execJournals = map[string]*execJournal{}
 	}
 	if j, ok := m.execJournals[id]; ok {
-		return j, false
+		return j, false, nil
+	}
+	if len(m.execJournals) >= MaxExecJournals {
+		return nil, false, fmt.Errorf("terminal: too many concurrent execs (%d max)", MaxExecJournals)
 	}
 	j := newExecJournal(id, m.resumeGrace())
 	m.execJournals[id] = j
-	return j, true
+	return j, true, nil
 }
 
 // execJournalGet returns the journal for id, if one is still held.

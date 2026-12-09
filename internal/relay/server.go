@@ -65,6 +65,14 @@ type Server struct {
 	// connection from ManagerPeer is accepted. It must never block:
 	// the daemon wires it to the roster syncer's Trigger.
 	OnManagerConn func()
+	// ConnConfig, when set, returns the signed connection config
+	// this device currently holds (R126): the daemon sets it to a
+	// closure reading connconfig.json from the state dir, so the
+	// roster-sync handler serves a CLI-issued config without a
+	// daemon restart and members pull it on their next sync. Read
+	// at request time (the handler holds a closure over this
+	// field), so it must be set before Serve starts.
+	ConnConfig func() *SignedConnectionConfig
 	// OnRosterNotice, when set, runs when a roster-notice (op 0x03)
 	// arrives naming a new roster version. It runs on the stream
 	// handler's goroutine and must never block; the daemon wires it
@@ -139,7 +147,16 @@ func (s *Server) logf(format string, args ...any) {
 func (s *Server) init() {
 	s.once.Do(func() {
 		s.join = &JoinHandler{Store: s.Store, Verifier: s.Verifier, Logger: s.Logger}
-		s.sync = &RosterSyncHandler{Store: s.Store, Logger: s.Logger}
+		s.sync = &RosterSyncHandler{Store: s.Store, Logger: s.Logger, ConnConfig: func() *SignedConnectionConfig {
+			// Read the field at request time, not init time: the
+			// daemon sets Server.ConnConfig before Serve starts,
+			// and a closure over the field (not the value) keeps
+			// the handler serving whatever the daemon installed.
+			if s.ConnConfig == nil {
+				return nil
+			}
+			return s.ConnConfig()
+		}}
 		s.identify = &IdentifyHandler{Store: s.Store, Logger: s.Logger}
 		s.subs = NewSubscriberRegistry()
 		s.subscribe = &SubscribeHandler{Store: s.Store, Subs: s.subs, Logger: s.Logger}

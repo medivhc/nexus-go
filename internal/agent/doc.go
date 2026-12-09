@@ -61,9 +61,10 @@
 //
 // Cancel cancels the task's context and waits (up to 10s) for the
 // runner to finish. A running shell step is killed as a process
-// group (the terminal executor's watchdog), so no stray process
-// survives a cancel — that is the acceptance test, run against the
-// live process table, not a unit-test assertion. Cancel on a
+// group (the terminal executor's watchdog), so cancel returns
+// promptly and the remote process group is dead within the 30s
+// grace at the latest — that is the acceptance test, run against
+// the live process table, not a unit-test assertion. Cancel on a
 // finished task is an error.
 //
 // # Artifacts and replay

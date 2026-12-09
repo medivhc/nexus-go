@@ -105,9 +105,11 @@
 //     root-signed connection config (connconfig.go, R126), reachability
 //     adverts (reachability.go, op 0x08, R133).
 //   - P1/P2 (legacy 17): probe cache in Pool (Probe/ProbeCached/
-//     RelayStatus) + ListPaths/ListRelays (paths.go, local view only).
-//     The proto RPCs are proposed, not implemented — see
-//     m6-multipath-proto-proposal.md, awaiting coordinator approval.
+//     RelayStatus) + ListPaths/ListRelays (paths.go, local view
+//     only). The proto RPCs are implemented, not proposed:
+//     RoutingService.ListPaths/ListRelays (proto/nexus/v1/routing,
+//     internal/control/routing_service.go) were approved in I4-TASK
+//     §4 and landed with the I4 multipath track.
 //   - HTTP-over-QUIC via relay (legacy 18): the relayed control endpoint
 //     routes 0x01 through dispatchControl, so Connect/HTTP rides the
 //     relayed stream like a direct one.

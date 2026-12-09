@@ -47,6 +47,9 @@ import (
 //	domain suffix -> DOMAIN-SUFFIX,<domain>,<target>,no-resolve
 //	exact domain  -> DOMAIN,<domain>,<target>,no-resolve
 //	CIDR          -> IP-CIDR,<cidr>,<target>,no-resolve
+//	app only (L2) -> PROCESS-NAME,<app>,<target>
+//	app+domain    -> AND,((PROCESS-NAME,<app>),(DOMAIN-SUFFIX|DOMAIN,<domain>,no-resolve)),<target>
+//	app+CIDR      -> AND,((PROCESS-NAME,<app>),(IP-CIDR,<cidr>,no-resolve)),<target>
 //	direct        -> DIRECT
 //	block         -> REJECT
 //	via (socks5 upstream) -> nexus-via (a SOCKS5 proxy group at
@@ -54,6 +57,26 @@ import (
 //	via (exit:<device>)   -> REJECT with a comment: a device exit
 //	  needs the exit-forward protocol (I5) and must never
 //	  silently go direct.
+//
+// App rules (R150 L1/L2) are enforced by mihomo, not only by the
+// engine's Explain/Simulate diagnostics (review M1, fix-i4-review1):
+// mihomo v1.19.34 parses PROCESS-NAME (Linux netlink INET_DIAG +
+// /proc, macOS sysctl pcblist, Windows GetExtendedTcpTable/UdpTable,
+// FreeBSD amd64) and AND logic rules, and the process lookup runs
+// on the inbound connection's source socket — for the mixed-port
+// SOCKS5/HTTP entry that socket belongs to the app itself — so the
+// lines enforce in the data plane, in embed mode, on all three
+// platforms. The app name is the executable basename mihomo
+// resolves (Linux /proc/<pid>/exe, Windows image name: "chrome" on
+// Linux/macOS, "chrome.exe" on Windows). Limits, stated honestly:
+// the lookup needs the connecting socket still open and visible to
+// the daemon (same user, /proc readable); when it cannot resolve
+// the process the rule simply does not match and traffic falls
+// through to the next rule — a block rule then fails open. The
+// render orders app-scoped rules before the .internal catch-all so
+// they win for their app exactly as MatchRule orders them above
+// the built-in default; plain rules stay after .internal so a user
+// suffix can never swallow .internal routing for other apps.
 //
 // .internal still goes to nexus-internal (the daemon's own SOCKS5
 // server, which resolves against the roster and never touches
@@ -159,8 +182,9 @@ func (c EntryConfig) withDefaults() EntryConfig {
 // renderEntryYAML renders the mihomo config for the entry. It is a
 // pure function so tests can assert on it (bind-address, rules,
 // ports) without starting mihomo. rules are the user rules in R150
-// order; the .internal rule is always first (it must win over any
-// user suffix that could otherwise swallow .internal names).
+// order; the .internal rule sits between the app-scoped rules (which
+// must win for their app, as in MatchRule) and the plain rules (which
+// must never swallow .internal names for other apps).
 func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "mode: rule\n")
@@ -232,8 +256,23 @@ func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 		fmt.Fprintf(&b, "    udp: true\n")
 	}
 	fmt.Fprintf(&b, "rules:\n")
+	// App-scoped rules (R150 L1/L2) render before the .internal
+	// catch-all: they win for their app exactly as MatchRule
+	// orders them above the built-in default. A non-app rule can
+	// never swallow .internal traffic for another app, so only
+	// app-scoped lines go first; plain rules stay after .internal
+	// (see the guard note there).
+	for _, r := range rules {
+		if r.App == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "  - %s\n", mihomoAppRuleLine(r, viaProxies))
+	}
 	fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,internal,nexus-internal,no-resolve\n")
 	for _, r := range rules {
+		if r.App != "" {
+			continue
+		}
 		target := mihomoTarget(r, viaProxies)
 		if r.Domain != "" {
 			kind := "DOMAIN-SUFFIX"
@@ -245,16 +284,33 @@ func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 		if r.CIDR != "" {
 			fmt.Fprintf(&b, "  - IP-CIDR,%s,%s,no-resolve\n", r.CIDR, target)
 		}
-		if r.Domain == "" && r.CIDR == "" {
-			// App-only rule: mihomo has no app selector, so it
-			// cannot be expressed here. It is still enforced
-			// by the engine (Explain / SOCKS5 layer); the
-			// render notes it so the gap is visible, not silent.
-			fmt.Fprintf(&b, "  # app-only rule app=%q action=%s is enforced by the engine, not by mihomo (no app selector)\n", r.App, r.Action)
-		}
 	}
 	fmt.Fprintf(&b, "  - MATCH,DIRECT\n")
 	return b.String()
+}
+
+// mihomoAppRuleLine renders one app-scoped rule (R150 L1/L2) as a
+// mihomo rule line (see the package comment for why PROCESS-NAME +
+// AND enforce here). ValidateRule already rejects app names that
+// would break the comma/paren-delimited line format.
+func mihomoAppRuleLine(r Rule, viaProxies map[string]string) string {
+	target := mihomoTarget(r, viaProxies)
+	if r.Domain == "" && r.CIDR == "" {
+		// L2: app only.
+		return fmt.Sprintf("PROCESS-NAME,%s,%s", r.App, target)
+	}
+	// L1: app AND (domain or CIDR).
+	var sel string
+	if r.Domain != "" {
+		kind := "DOMAIN-SUFFIX"
+		if r.Exact {
+			kind = "DOMAIN"
+		}
+		sel = fmt.Sprintf("%s,%s,no-resolve", kind, r.Domain)
+	} else {
+		sel = fmt.Sprintf("IP-CIDR,%s,no-resolve", r.CIDR)
+	}
+	return fmt.Sprintf("AND,((PROCESS-NAME,%s),(%s)),%s", r.App, sel, target)
 }
 
 // mihomoTarget maps a rule action to a mihomo rule target. A device

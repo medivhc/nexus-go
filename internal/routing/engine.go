@@ -323,11 +323,14 @@ func (e *Engine) deviceByName(name string) (core.Device, bool) {
 }
 
 // unknownDeviceReason explains a .internal device name that is not
-// in the roster: a tombstone ("revoked") when this daemon has seen
-// the name before, plain "not in the roster" otherwise.
+// in the roster: a tombstone when this daemon has seen the name
+// before and it is gone now, plain "not in the roster" otherwise. A
+// tombstone only proves the name was in the roster and now is not —
+// it must not say "revoked": a device can leave the roster without
+// being revoked (m4, fix-i4-review1).
 func (e *Engine) unknownDeviceReason(name string) string {
 	if t, ok := e.lookupTombstone(name); ok {
-		return fmt.Sprintf("device %q was revoked (removed from the roster %s; peer %s)", name, time.Unix(t.RemovedUnix, 0).Format("2006-01-02 15:04:05"), t.Peer)
+		return fmt.Sprintf("device %q was removed from the roster %s (peer %s)", name, time.Unix(t.RemovedUnix, 0).Format("2006-01-02 15:04:05"), t.Peer)
 	}
 	return fmt.Sprintf("device %q is not in the roster; .internal names only resolve inside the network", name)
 }

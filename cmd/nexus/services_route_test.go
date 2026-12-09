@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
@@ -263,5 +264,24 @@ func TestUnpublishCLI(t *testing.T) {
 	}
 	if err := cmdUnpublish([]string{"web.nu-sh-1217.internal"}); err == nil {
 		t.Error("cmdUnpublish of a foreign service succeeded, want an error")
+	}
+}
+
+// TestUserRulesExcludesBuiltin (acceptance m-1, fix-i4-review1):
+// route check counts only user rules — the built-in default
+// (priority 0, domain ".internal") is not a user rule, even though
+// it carries a domain.
+func TestUserRulesExcludesBuiltin(t *testing.T) {
+	builtin := &nexusv1.Rule{Domain: ".internal", Action: nexusv1.RuleAction_RULE_ACTION_DIRECT, Priority: 0}
+	userRule := &nexusv1.Rule{Domain: "example.com", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 5}
+	got := userRules([]*nexusv1.Rule{builtin, userRule})
+	if len(got) != 1 || got[0] != userRule {
+		t.Fatalf("userRules(builtin + 1 user rule) = %d rules, want exactly the user rule", len(got))
+	}
+	if got := userRules([]*nexusv1.Rule{builtin}); len(got) != 0 {
+		t.Fatalf("userRules(builtin only) = %d, want 0", len(got))
+	}
+	if got := userRules(nil); len(got) != 0 {
+		t.Fatalf("userRules(nil) = %d, want 0", len(got))
 	}
 }

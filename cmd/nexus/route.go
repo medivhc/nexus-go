@@ -307,15 +307,7 @@ func cmdRouteCheck() error {
 		known[strings.ToLower(d.GetName())] = true
 	}
 	rules := rulesResp.Msg.GetRules()
-	// The built-in default (priority 0, no selectors) never shadows
-	// anything and is never shadowed: skip it in the check.
-	var user []*nexusv1.Rule
-	for _, r := range rules {
-		if r.GetApp() == "" && r.GetDomain() == "" && r.GetCidr() == "" {
-			continue
-		}
-		user = append(user, r)
-	}
+	user := userRules(rules)
 	issues := 0
 	for i, r := range user {
 		for j := 0; j < i; j++ {
@@ -339,6 +331,27 @@ func cmdRouteCheck() error {
 		fmt.Printf("%d user rule(s): no shadowed or dead rules\n", len(user))
 	}
 	return nil
+}
+
+// userRules filters ListRules to the user rules, for route check:
+// the built-in default (priority 0, domain ".internal") and
+// selector-less rules are not user rules. The built-in carries a
+// domain, so the no-selector filter does not catch it on its own —
+// counting it is the m-1 bug (1 user rule + built-in reported as
+// "2 user rule(s)"). A user rule with priority 0 and the same shape
+// is indistinguishable from the built-in, so the match is exact.
+func userRules(rules []*nexusv1.Rule) []*nexusv1.Rule {
+	var user []*nexusv1.Rule
+	for _, r := range rules {
+		if r.GetPriority() == 0 && r.GetDomain() == ".internal" && r.GetApp() == "" && r.GetCidr() == "" {
+			continue
+		}
+		if r.GetApp() == "" && r.GetDomain() == "" && r.GetCidr() == "" {
+			continue
+		}
+		user = append(user, r)
+	}
+	return user
 }
 
 // ruleSubsumes is the CLI-side mirror of routing.subsumes, over

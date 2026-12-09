@@ -49,7 +49,13 @@ way in; inside the network there are no further gates.
                     join: the relay admits the not-yet-member on the
                     join marker, and the manager still decides on the
                     code). Without either, the relay cannot name its
-                    target and the join is refused.
+                    target and the join is refused. Explicit
+                    --via-relay is forced: if the relay is down the
+                    join fails, it never falls back to direct. A
+                    relay that came from an invite bundle is only a
+                    suggestion — when it is unreachable the join
+                    falls back to a direct dial of the bundle's
+                    manager address and says so (review M5).
   --expect-peer <hex>
                     expect the manager to be this PeerID (64 hex
                     characters). Before the join code is presented,
@@ -143,6 +149,7 @@ func cmdJoin(args []string) error {
 	managerAddr := managerAddrs[0]
 	var viaRelay []netip.AddrPort
 	var expectRelay core.PeerID
+	viaRelaySoft := false
 	if flags["via-relay"] != "" {
 		addrs, err := parseManagerAddrs(flags["via-relay"])
 		if err != nil {
@@ -152,6 +159,11 @@ func cmdJoin(args []string) error {
 	} else if bundle != nil && bundle.HasRelay {
 		viaRelay = []netip.AddrPort{bundle.RelayAddr}
 		expectRelay = bundle.Relay
+		// The bundle's relay is a suggestion from invite time: if
+		// it is offline the join falls back to a direct dial of
+		// the bundle's manager address (review M5). An explicit
+		// --via-relay above stays forced (no fallback).
+		viaRelaySoft = true
 	}
 	// --expect-peer: 64 hex characters, the manager's PeerID.
 	// --expect-root-fingerprint: 64 hex characters, the root public
@@ -239,6 +251,7 @@ func cmdJoin(args []string) error {
 		Pool:                  relay.NewPool(adapted, store, self),
 		ManagerPeer:           managerPeer,
 		ViaRelay:              viaRelay,
+		ViaRelaySoft:          viaRelaySoft,
 		ExpectRelay:           expectRelay,
 		ExpectPeer:            expectPeer,
 		ExpectRootFingerprint: expectRootFingerprint,
@@ -398,7 +411,12 @@ func parseManagerAddrs(s string) ([]netip.AddrPort, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		return []netip.AddrPort{netip.AddrPortFrom(ip.Unmap(), uint16(port))}, nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
+	// The lookup has its own budget (m10, fix-i4-review1): with a
+	// Background context a hung resolver would hang the whole join
+	// CLI, and the dial's 30s timeout never gets a chance to fire.
+	dnsCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(dnsCtx, "ip", host)
 	if err != nil {
 		if _, origErr := netip.ParseAddrPort(s + ":4433"); origErr != nil {
 			return nil, origErr

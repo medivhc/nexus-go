@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
@@ -475,4 +477,121 @@ type testLogger struct{ out *[]string }
 
 func (l testLogger) Printf(format string, args ...any) {
 	*l.out = append(*l.out, fmt.Sprintf(format, args...))
+}
+
+// --- M-1 backoff / breaker tests (fix-i4-review1) ---
+
+// newBackoffSyncer builds a two-device syncer whose DialPeer fails
+// until failTimes calls have happened, then serves remote. It returns
+// the syncer, the dial counter, and the remote vault.
+func newBackoffSyncer(t *testing.T, failTimes int, base, max time.Duration, attempts int) (*Syncer, *atomic.Int32, Vault) {
+	t.Helper()
+	ctx := context.Background()
+	local, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Put(ctx, "k", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	store, self, _ := newTwoDeviceStore(t, t.TempDir(), "local-dev", "peer-dev")
+	var dials atomic.Int32
+	syncer := &Syncer{
+		Store: store, Vault: local, Self: self,
+		PushBaseDelay: base, PushMaxDelay: max, PushMaxAttempts: attempts,
+		DialPeer: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (RemoteVault, func(), error) {
+			if dials.Add(1) <= int32(failTimes) {
+				return nil, nil, errors.New("dial tcp 10.144.144.9:4433: connect: connection refused")
+			}
+			return fakeRemoteVault{remote}, func() {}, nil
+		},
+	}
+	return syncer, &dials, remote
+}
+
+// TestPushSecretBackoffSkipsCooldownPeer: after a failed push the
+// peer's breaker is open — an immediate second round dials nothing
+// (the old code dialed again on every OnPut, ~10 rounds a second
+// during the degradation).
+func TestPushSecretBackoffSkipsCooldownPeer(t *testing.T) {
+	ctx := context.Background()
+	syncer, dials, _ := newBackoffSyncer(t, 1<<30, 5*time.Minute, 5*time.Minute, 5)
+	if err := syncer.PushSecret(ctx, "k"); err == nil {
+		t.Fatal("first push to a dead peer succeeded, want an error")
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("first push dialed %d times, want 1", dials.Load())
+	}
+	// Second round, immediately: all peers in backoff, no new dial.
+	if err := syncer.PushSecret(ctx, "k"); err == nil {
+		t.Fatal("second push reported success with all peers in backoff, want an error")
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("second push dialed %d times, want 1 (breaker open)", dials.Load())
+	}
+}
+
+// TestPushSecretWithRetryBackoffGrows: the retry loop waits base,
+// base*2, base*4… between rounds and lands the push when the peer
+// recovers — without ever dialing during a cooldown.
+func TestPushSecretWithRetryBackoffGrows(t *testing.T) {
+	ctx := context.Background()
+	syncer, dials, remote := newBackoffSyncer(t, 3, 20*time.Millisecond, time.Second, 5)
+	start := time.Now()
+	if err := syncer.PushSecretWithRetry(ctx, "k"); err != nil {
+		t.Fatalf("PushSecretWithRetry: %v", err)
+	}
+	elapsed := time.Since(start)
+	if dials.Load() != 4 {
+		t.Fatalf("dialed %d times, want 4 (3 failures + 1 success)", dials.Load())
+	}
+	// Sleeps were 20ms + 40ms + 80ms = 140ms; the loop cannot finish
+	// faster than its own backoff.
+	if elapsed < 120*time.Millisecond {
+		t.Fatalf("retry finished in %v, want at least ~120ms of backoff", elapsed)
+	}
+	got, err := remote.Get(ctx, "k")
+	if err != nil || string(got) != "v" {
+		t.Fatalf("remote Get k = %q, %v (the push never landed)", got, err)
+	}
+}
+
+// TestPushSecretWithRetryGivesUp: a peer that never recovers is
+// dialed exactly PushMaxAttempts times, then the call gives up —
+// the breaker stays open and the periodic pull is the backstop.
+func TestPushSecretWithRetryGivesUp(t *testing.T) {
+	ctx := context.Background()
+	syncer, dials, _ := newBackoffSyncer(t, 1<<30, 5*time.Millisecond, time.Second, 3)
+	if err := syncer.PushSecretWithRetry(ctx, "k"); err == nil {
+		t.Fatal("retry to a dead peer succeeded, want an error")
+	}
+	if dials.Load() != 3 {
+		t.Fatalf("dialed %d times, want 3 (PushMaxAttempts)", dials.Load())
+	}
+}
+
+// TestPushSecretRecoversAfterCooldown: once the cooldown expires the
+// peer is dialed again (half-open probe) and a success closes the
+// breaker.
+func TestPushSecretRecoversAfterCooldown(t *testing.T) {
+	ctx := context.Background()
+	syncer, dials, remote := newBackoffSyncer(t, 1, 20*time.Millisecond, time.Second, 5)
+	if err := syncer.PushSecret(ctx, "k"); err == nil {
+		t.Fatal("first push to a dead peer succeeded, want an error")
+	}
+	time.Sleep(50 * time.Millisecond) // past the 20ms cooldown
+	if err := syncer.PushSecret(ctx, "k"); err != nil {
+		t.Fatalf("push after cooldown: %v", err)
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("dialed %d times, want 2 (failed once, probed once)", dials.Load())
+	}
+	got, err := remote.Get(ctx, "k")
+	if err != nil || string(got) != "v" {
+		t.Fatalf("remote Get k = %q, %v", got, err)
+	}
 }

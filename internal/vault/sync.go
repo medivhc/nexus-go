@@ -9,6 +9,7 @@ import (
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/relay"
 )
 
 // Vault sync (M8, R74): secrets move between the owner's devices over
@@ -19,10 +20,16 @@ import (
 // the pull + push-notice + periodic cadence mirrors the I2 roster
 // distribution (relay.RosterSyncHandler / Syncer / RosterWatcher).
 //
-//   - Push: after a local PutSecret the daemon calls PushSecret,
-//     which dials every roster peer's control plane and PutSecrets
-//     the value there. Best-effort: a peer that is offline misses
-//     the push and converges on its next pull.
+//   - Push: after a local PutSecret the daemon calls
+//     PushSecretWithRetry, which dials every roster peer's control
+//     plane and PutSecrets the value there. Best-effort: a peer that
+//     is offline misses the push and converges on its next pull.
+//     Two guards stop the push from becoming a storm (acceptance
+//     M-1): the VaultService fires OnPut only when the stored value
+//     actually changes (an identical re-Put from a peer never
+//     re-fires), and the syncer backs off per peer (exponential
+//     cooldown, capped — the circuit breaker) instead of hot
+//     retrying a failing dial.
 //   - Pull: SyncOnce lists each peer's secrets and fetches the names
 //     missing locally. A name already present locally is never
 //     overwritten by a pull (first-writer-wins per device): without
@@ -74,10 +81,105 @@ type Syncer struct {
 	Logger interface {
 		Printf(format string, args ...any)
 	}
+	// PushBaseDelay is the first backoff delay after a failed push
+	// to a peer (default 1s); PushMaxDelay caps the per-peer
+	// cooldown (default 5m); PushMaxAttempts caps one
+	// PushSecretWithRetry call (default 5). Zero means the default.
+	// See PushSecret: the per-peer cooldown is the circuit breaker
+	// (it opens on failure and half-opens at nextTry), and the
+	// 5-minute periodic pull is the recovery probe after the retry
+	// budget is spent.
+	PushBaseDelay   time.Duration
+	PushMaxDelay    time.Duration
+	PushMaxAttempts int
 
 	mu        sync.Mutex
 	triggerCh chan struct{}
 	once      sync.Once
+
+	// pushMu guards pushState: the per-peer push circuit breaker.
+	pushMu    sync.Mutex
+	pushState map[core.PeerID]pushPeerState
+}
+
+// pushPeerState is one peer's push breaker: failures counts
+// consecutive failed pushes, nextTry is when the peer may be dialed
+// again (the half-open probe time).
+type pushPeerState struct {
+	failures int
+	nextTry  time.Time
+}
+
+func (s *Syncer) pushBaseDelay() time.Duration {
+	if s.PushBaseDelay > 0 {
+		return s.PushBaseDelay
+	}
+	return time.Second
+}
+
+func (s *Syncer) pushMaxDelay() time.Duration {
+	if s.PushMaxDelay > 0 {
+		return s.PushMaxDelay
+	}
+	return 5 * time.Minute
+}
+
+func (s *Syncer) pushMaxAttempts() int {
+	if s.PushMaxAttempts > 0 {
+		return s.PushMaxAttempts
+	}
+	return 5
+}
+
+// pushCooldown returns the delay for a peer with n consecutive
+// failures: base doubling, capped at the max.
+func (s *Syncer) pushCooldown(n int) time.Duration {
+	d := s.pushBaseDelay()
+	for i := 1; i < n; i++ {
+		d *= 2
+		if d >= s.pushMaxDelay() {
+			return s.pushMaxDelay()
+		}
+	}
+	if d > s.pushMaxDelay() {
+		return s.pushMaxDelay()
+	}
+	return d
+}
+
+// inPushCooldown reports whether a peer's breaker is open, and when
+// it half-opens.
+func (s *Syncer) inPushCooldown(peer core.PeerID) (bool, time.Time) {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	st, ok := s.pushState[peer]
+	if !ok {
+		return false, time.Time{}
+	}
+	if time.Now().Before(st.nextTry) {
+		return true, st.nextTry
+	}
+	return false, time.Time{}
+}
+
+// recordPushFailure opens (or extends) a peer's breaker.
+func (s *Syncer) recordPushFailure(peer core.PeerID) {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	if s.pushState == nil {
+		s.pushState = map[core.PeerID]pushPeerState{}
+	}
+	st := s.pushState[peer]
+	st.failures++
+	st.nextTry = time.Now().Add(s.pushCooldown(st.failures))
+	s.pushState[peer] = st
+}
+
+// resetPushState closes a peer's breaker after a successful push.
+func (s *Syncer) resetPushState(peer core.PeerID) {
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
+	delete(s.pushState, peer)
 }
 
 func (s *Syncer) logf(format string, args ...any) {
@@ -215,6 +317,15 @@ func (s *Syncer) pullFromPeer(ctx context.Context, dev core.Device) (int, error)
 // periodic pull. It returns an error when any peer's push failed;
 // the caller logs it — a failed push is never fatal, the peer's
 // periodic pull is the backstop.
+//
+// Hot-retry guard (acceptance M-1, fix-i4-review1): a peer whose push
+// just failed is NOT dialed again until its cooldown expires
+// (exponential backoff, capped — the circuit breaker); a skipped peer
+// is logged, not an error. When every peer is skipped (all breakers
+// open) the call returns an error so a retrying caller keeps waiting
+// instead of reporting a success that pushed nothing. Use
+// PushSecretWithRetry for the bounded retry loop; a single PushSecret
+// is one round only.
 func (s *Syncer) PushSecret(ctx context.Context, name string) error {
 	if s.DialPeer == nil {
 		return fmt.Errorf("vault sync: no DialPeer configured (daemon wiring)")
@@ -227,10 +338,14 @@ func (s *Syncer) PushSecret(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("vault sync: cannot read roster: %w", err)
 	}
-	var failed int
-	var pushed int
+	var failed, pushed, skipped int
 	for _, dev := range roster {
 		if dev.PeerID == s.Self || len(dev.Addrs) == 0 {
+			continue
+		}
+		if inCooldown, nextTry := s.inPushCooldown(dev.PeerID); inCooldown {
+			skipped++
+			s.logf("vault sync: push %q to %s skipped (backoff until %s)", name, dev.Name, nextTry.Format(time.RFC3339))
 			continue
 		}
 		pctx, cancel := context.WithTimeout(ctx, pushPeerTimeout)
@@ -238,7 +353,8 @@ func (s *Syncer) PushSecret(ctx context.Context, name string) error {
 		if err != nil {
 			cancel()
 			failed++
-			s.logf("vault sync: push %q to %s failed (dial): %v", name, dev.Name, err)
+			s.recordPushFailure(dev.PeerID)
+			s.logf("vault sync: push %q to %s failed (dial) [dial:%s]: %v", name, dev.Name, relay.ClassifyDialError(err), err)
 			continue
 		}
 		err = remote.PutSecret(pctx, name, secret)
@@ -246,13 +362,50 @@ func (s *Syncer) PushSecret(ctx context.Context, name string) error {
 		cancel()
 		if err != nil {
 			failed++
+			s.recordPushFailure(dev.PeerID)
 			s.logf("vault sync: push %q to %s failed: %v", name, dev.Name, err)
 			continue
 		}
+		s.resetPushState(dev.PeerID)
 		pushed++
 	}
 	if failed > 0 {
 		return fmt.Errorf("vault sync: push %q reached %d peer(s), %d failed", name, pushed, failed)
 	}
+	if pushed == 0 && skipped > 0 {
+		return fmt.Errorf("vault sync: push %q skipped for all %d peer(s) (backoff)", name, skipped)
+	}
 	return nil
+}
+
+// PushSecretWithRetry pushes with exponential backoff: up to
+// PushMaxAttempts rounds, sleeping base, base*2, base*4… (capped at
+// PushMaxDelay) between rounds, ctx-aware. It returns nil as soon as
+// a round succeeds (or has nothing left to push) and the last error
+// when the budget is spent — after that the push stops (the breaker
+// stays open) until the next local put or the peer's periodic pull
+// probes again. The daemon's OnPut hook calls this, not PushSecret.
+func (s *Syncer) PushSecretWithRetry(ctx context.Context, name string) error {
+	attempts := s.pushMaxAttempts()
+	delay := s.pushBaseDelay()
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if err := s.PushSecret(ctx, name); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if i+1 < attempts {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			delay *= 2
+			if delay > s.pushMaxDelay() {
+				delay = s.pushMaxDelay()
+			}
+		}
+	}
+	return lastErr
 }
