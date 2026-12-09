@@ -1,5 +1,5 @@
 // Smoke test: render the real App in jsdom against the MockApi and assert
-// all five pages show their design-screen content without console errors.
+// all six pages show their design-screen content without console errors.
 // Run: `npm run smoke` (bundles this file with esbuild, runs it in node).
 // Not part of `npm run build`; it lives outside src/ so it never ships.
 import { JSDOM } from "jsdom";
@@ -124,6 +124,20 @@ async function main(): Promise<void> {
     "回滚策略",
   ]);
 
+  window.location.hash = "#/vault";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  if (!document.querySelector('input[placeholder*="搜索秘密名称"]')) {
+    throw new Error("[vault] search input missing");
+  }
+  expectContains("vault", [
+    "存入秘密",
+    "恢复码永不进 Vault",
+    "github-token",
+    "wifi-password",
+    "查看",
+  ]);
+
   // Empty scenario: fresh JSDOM with ?mock=empty, overview must show empty states.
   const dom2 = new JSDOM(
     `<!doctype html><html><body><div id="root"></div></body></html>`,
@@ -148,7 +162,7 @@ async function main(): Promise<void> {
   if (reactErrors.length > 0) {
     throw new Error(`console errors:\n${reactErrors.join("\n")}`);
   }
-  console.log("SMOKE OK: 5 pages + empty scenario, no console errors");
+  console.log("SMOKE OK: 6 pages + empty scenario, no console errors");
   process.exit(0);
 
 }

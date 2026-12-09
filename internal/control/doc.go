@@ -24,8 +24,9 @@
 // refuse on members.
 //
 // Services are registered with RegisterNode / RegisterTerminal /
-// RegisterDirectory / RegisterRouting / RegisterDoctor. M3 owns this
-// file and NodeService; TerminalService is M4's file, DirectoryService
-// and RoutingService are M5's, DoctorService is M3's (I3). Nobody
-// writes VaultService or AgentService in I3.
+// RegisterDirectory / RegisterRouting / RegisterDoctor / RegisterVault.
+// M3 owns this file and NodeService; TerminalService is M4's file,
+// DirectoryService and RoutingService are M5's, DoctorService is M3's
+// (I3), VaultService is M8's (I4). Nobody writes AgentService in I4
+// (that is the m9-agent track's file).
 package control

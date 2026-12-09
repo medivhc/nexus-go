@@ -77,6 +77,10 @@ export interface Api {
   rollbackPolicy(version: bigint): Promise<bigint>;
   /** Predicts a rule's impact without applying it (R110/I4). */
   simulate(rule: Rule): Promise<{ affected: string[]; summary: string }>;
+  /** Vault (M8, R74): secret names only — values are fetched on demand. */
+  listSecrets(): Promise<string[]>;
+  putSecret(name: string, secret: string): Promise<void>;
+  getSecret(name: string): Promise<string>;
   /** Streams check events as they complete; resolves when the stream ends. */
   runChecks(
     includeRemote: boolean,

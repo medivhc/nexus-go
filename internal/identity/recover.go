@@ -216,6 +216,38 @@ func (s *FileStore) VerifyRecoveryShares(shares []string) error {
 	return nil
 }
 
+// IsRecoveryShare reports whether s parses as one recovery share
+// (R145 detection: a single share is 63 Crockford base32 characters
+// with a valid version byte and checksum — see parseShare). It is the
+// single source of truth for "does this value look like recovery
+// material"; the Vault refuses anything it matches, so a share can
+// never be stored as a secret.
+func IsRecoveryShare(s string) bool {
+	_, err := parseShare(s)
+	return err == nil
+}
+
+// ContainsRecoveryShare reports whether s is a recovery share, or
+// contains one or more of them: a full recovery code is three shares
+// separated by whitespace, commas or newlines (how a user copies it),
+// so the value is split on those separators and every token is
+// checked, as well as the whole value (one share on its own). A
+// random secret essentially never matches: a share needs the exact
+// 63-character shape, version byte 1 and a SHA-256 checksum byte.
+func ContainsRecoveryShare(s string) bool {
+	if IsRecoveryShare(s) {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == ';'
+	}) {
+		if tok != "" && IsRecoveryShare(tok) {
+			return true
+		}
+	}
+	return false
+}
+
 // renderShare encodes a share payload as Crockford base32 grouped in
 // fours with '-'.
 func renderShare(payload []byte) string {

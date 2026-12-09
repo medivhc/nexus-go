@@ -19,6 +19,7 @@ import { NodeService } from "../gen/nexus/v1/node_connect.js";
 import { DirectoryService } from "../gen/nexus/v1/directory_connect.js";
 import { RoutingService } from "../gen/nexus/v1/routing_connect.js";
 import { DoctorService } from "../gen/nexus/v1/doctor_connect.js";
+import { VaultService } from "../gen/nexus/v1/vault_connect.js";
 import {
   InviteRequest,
   JoinRequest,
@@ -46,6 +47,11 @@ import {
   RunChecksRequest,
   RunRemoteChecksRequest,
 } from "../gen/nexus/v1/doctor_pb.js";
+import {
+  GetSecretRequest,
+  ListSecretsRequest,
+  PutSecretRequest,
+} from "../gen/nexus/v1/vault_pb.js";
 import type { Service } from "../gen/nexus/v1/common_pb.js";
 import type { Rule } from "../gen/nexus/v1/routing_pb.js";
 import type {
@@ -61,6 +67,7 @@ export class ConnectApi implements Api {
   private directory: PromiseClient<typeof DirectoryService>;
   private routing: PromiseClient<typeof RoutingService>;
   private doctor: PromiseClient<typeof DoctorService>;
+  private vault: PromiseClient<typeof VaultService>;
 
   constructor(baseUrl: string, opts?: { token?: string }) {
     // In the browser the token comes from the page URL (?token=, put
@@ -90,6 +97,7 @@ export class ConnectApi implements Api {
     this.directory = createPromiseClient(DirectoryService, transport);
     this.routing = createPromiseClient(RoutingService, transport);
     this.doctor = createPromiseClient(DoctorService, transport);
+    this.vault = createPromiseClient(VaultService, transport);
   }
 
   async listDevices() {
@@ -195,6 +203,26 @@ export class ConnectApi implements Api {
   async simulate(rule: Rule) {
     const res = await this.routing.simulate(new SimulateRequest({ rule }));
     return { affected: res.affected, summary: res.summary };
+  }
+
+  // Vault (M8): the console treats secrets as UTF-8 text — the same
+  // PutSecret/GetSecret the CLI uses. Binary secrets stay a CLI job.
+  // The R145 recovery-code refusal is enforced server-side and
+  // surfaces here verbatim as an InvalidArgument error.
+  async listSecrets() {
+    const res = await this.vault.listSecrets(new ListSecretsRequest({}));
+    return res.names;
+  }
+
+  async putSecret(name: string, secret: string) {
+    await this.vault.putSecret(
+      new PutSecretRequest({ name, secret: new TextEncoder().encode(secret) }),
+    );
+  }
+
+  async getSecret(name: string) {
+    const res = await this.vault.getSecret(new GetSecretRequest({ name }));
+    return new TextDecoder().decode(res.secret);
   }
 
   async runChecks(
