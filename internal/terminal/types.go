@@ -42,15 +42,59 @@ const (
 	MaxFrameBytes = 1 << 20
 	// OutputChunkBytes is the largest output chunk carried in one frame.
 	OutputChunkBytes = 32 << 10
-	// FrameTimeout bounds reading one wire frame (open/attach/exec
-	// request and the first response frame).
-	FrameTimeout = 30 * time.Second
 	// persistThrottle is the minimum interval between scrollback saves
 	// to sessions.json while a session is producing output; Close
 	// always saves immediately. A crash loses at most this much
 	// scrollback.
 	persistThrottle = 2 * time.Second
 )
+
+// Liveness timings for in-flight stream migration (§8.1 fix). These
+// are vars, not consts, so the values are named in one place — but
+// they are production DEFAULTS, not the values the code reads: every
+// read goes through a Manager accessor (heartbeatInterval,
+// livenessTimeout, frameTimeout, resumeGrace), which returns a
+// per-Manager override when a test set one. A test must NEVER mutate
+// these vars: a leftover goroutine from another test (an exec
+// finisher, a pump still draining) may still be reading one, and the
+// race detector flags the unordered write. Set the fields on the
+// managers the test builds instead.
+//
+//   - streamHeartbeatInterval: how often a server-side stream pump
+//     sends an "hb" frame while its stream has been idle. The
+//     heartbeat is what turns silent one-way loss (INPUT-DROP: the
+//     writer sees no error, the reader sees nothing) into a
+//     detectable condition: without traffic in either direction, a
+//     dead path is indistinguishable from an idle peer.
+//   - streamLivenessTimeout: how long a client-side stream reader
+//     waits for any frame (data or "hb") before declaring the path
+//     dead and re-dialing. Three heartbeats fit inside it, so one
+//     delayed heartbeat (relay RTT ~1s, mesh jitter) cannot trip it,
+//     but a cut path is caught in <=3s and the re-dial (~1.4s via
+//     relay, proven in I4 §8.1 attempt 4) lands inside the 5s gate.
+//   - execResumeGrace: how long a server keeps a detached exec
+//     running while it waits for a resume. Past it the exec is
+//     cancelled: a client that never comes back must not leave a
+//     process running forever.
+//   - maxExecResumeAttempts: how many times execRemoteStream re-dials
+//     before giving up with "outcome unknown". The overall bound is
+//     still the caller's ctx (exec timeout + 30s from nexus run).
+var (
+	// FrameTimeout bounds reading one wire frame (open/attach/exec
+	// request and the first response frame), and every per-write
+	// deadline on a terminal stream. It is a var, not a const, so
+	// tests can shrink it: the Bug A regression test sets it short
+	// and proves an exec emitting past the old absolute deadline
+	// still delivers. A test that changes it must restore it with
+	// t.Cleanup.
+	FrameTimeout            = 30 * time.Second
+	streamHeartbeatInterval = time.Second
+	streamLivenessTimeout   = 3 * time.Second
+	execResumeGrace         = 30 * time.Second
+)
+
+// maxExecResumeAttempts caps the exec resume loop (see above).
+const maxExecResumeAttempts = 10
 
 // ClampExecTimeout bounds an Exec timeout: <=0 means the default,
 // above MaxExecTimeout is clamped to it. Every entry point that

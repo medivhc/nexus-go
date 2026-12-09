@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
@@ -38,7 +37,7 @@ func (m *Manager) ServeStream(ctx context.Context, peer core.PeerID, stream Stre
 		m.logf("terminal: refused 0x02 stream from revoked peer %x", peer)
 		return
 	}
-	setFrameDeadline(stream, FrameTimeout)
+	setFrameDeadline(stream, m.frameTimeout())
 	f, err := readFrame(stream)
 	clearFrameDeadline(stream)
 	if err != nil {
@@ -51,6 +50,8 @@ func (m *Manager) ServeStream(ctx context.Context, peer core.PeerID, stream Stre
 		m.serveAttach(ctx, peer, stream, f)
 	case "exec":
 		m.serveExec(ctx, peer, stream, f)
+	case "resume-exec":
+		m.serveResumeExec(ctx, peer, stream, f)
 	case "resize":
 		m.serveResize(ctx, peer, stream, f)
 	case "close":
@@ -66,7 +67,7 @@ func (m *Manager) serveOpen(ctx context.Context, peer core.PeerID, stream Stream
 		writeErrFrame(stream, err.Error())
 		return
 	}
-	setFrameDeadline(stream, FrameTimeout)
+	setFrameDeadline(stream, m.frameTimeout())
 	_ = writeFrame(stream, &wireFrame{Type: "opened", ID: id})
 	clearFrameDeadline(stream)
 }
@@ -201,7 +202,14 @@ func (m *Manager) serveAttach(ctx context.Context, peer core.PeerID, stream Stre
 	// channel. A slow client drops chunks in its own queue (R08);
 	// the write itself is bounded per frame by FrameTimeout so one
 	// stuck client cannot hold this goroutine forever.
-	setFrameDeadline(stream, FrameTimeout)
+	//
+	// Liveness (§8.1): while the session is idle the pump sends an
+	// "hb" frame every streamHeartbeatInterval, so the client's
+	// rolling read deadline can tell a dead path from an idle peer.
+	// Without it a silent one-way loss (INPUT-DROP) leaves the
+	// client's forward() blocked in readFrame until the QUIC idle
+	// timeout (60s) — the pump's re-dial never fires in time.
+	setFrameDeadline(stream, m.frameTimeout())
 	if err := writeFrame(stream, &wireFrame{Type: "resumed", ID: f.ID, From: replayFrom(replay, f.From)}); err != nil {
 		return
 	}
@@ -211,29 +219,45 @@ func (m *Manager) serveAttach(ctx context.Context, peer core.PeerID, stream Stre
 		}
 	}
 	clearFrameDeadline(stream)
+	lastWrite := time.Now()
+	hbTimer := time.NewTimer(m.heartbeatInterval())
+	defer hbTimer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-inputDone:
 			return
+		case <-hbTimer.C:
+			if time.Since(lastWrite) >= m.heartbeatInterval() {
+				setFrameDeadline(stream, m.frameTimeout())
+				err := writeFrame(stream, &wireFrame{Type: "hb"})
+				clearFrameDeadline(stream)
+				if err != nil {
+					return
+				}
+				lastWrite = time.Now()
+			}
+			resetTimer(hbTimer, m.heartbeatInterval())
 		case c, ok := <-sub.ch:
 			if !ok {
 				// The session ended (process exited, or the peer
 				// was revoked): tell the client no more output
 				// will ever come, so it stops re-dialing instead
 				// of resuming a dead session forever.
-				setFrameDeadline(stream, FrameTimeout)
+				setFrameDeadline(stream, m.frameTimeout())
 				_ = writeFrame(stream, &wireFrame{Type: "end"})
 				clearFrameDeadline(stream)
 				return
 			}
-			setFrameDeadline(stream, FrameTimeout)
+			setFrameDeadline(stream, m.frameTimeout())
 			err := writeFrame(stream, &wireFrame{Type: "out", Stream: c.Stream, Seq: c.Seq, Data: c.Data})
 			clearFrameDeadline(stream)
 			if err != nil {
 				return
 			}
+			lastWrite = time.Now()
+			resetTimer(hbTimer, m.heartbeatInterval())
 		}
 	}
 }
@@ -253,74 +277,175 @@ func (m *Manager) serveExec(ctx context.Context, peer core.PeerID, stream Stream
 		return
 	}
 	timeout := ClampExecTimeout(time.Duration(f.TimeoutMs) * time.Millisecond)
-	setFrameDeadline(stream, FrameTimeout)
-	defer clearFrameDeadline(stream)
-	// Live output (I4 M4 polish): the executor streams chunks as they
-	// arrive and each becomes an "out" frame at once, instead of the
-	// old run-to-completion-then-send-all shape. The frame types and
-	// order are unchanged ("out"* then "res"), so an old client that
-	// collects "out" frames until "res" sees the same exchange, just
-	// earlier. A write error means the caller went away: stop the
-	// command by cancelling its context.
+	// The exec id is the resume key (§8.1): the client chooses it and
+	// sends it in the "exec" frame; an empty id (an old client) gets
+	// a server-assigned one, which nobody can resume — that exec
+	// behaves like the old single-stream one.
+	id := f.ID
+	if id == "" {
+		id = newExecID()
+	}
+	j, created := m.execJournalFor(id)
+	if !created {
+		// A second "exec" for an id that already runs: the client
+		// retried the opening frame (or two clients share an id,
+		// which the randomness makes negligible). The exec is
+		// already running; serve this stream as a resume from the
+		// start and ignore this frame's argv/timeout.
+		m.serveExecStream(ctx, stream, j, 0)
+		return
+	}
+	// Live output (I4 M4 polish), journaled: the executor streams
+	// chunks as they arrive and each is appended to the journal — the
+	// callback never writes to the wire, so a dead stream cannot
+	// kill the command. Attached handlers (this stream, or a later
+	// resume) forward the journal to their client.
+	//
+	// Bug A fix (was: the entry set a 30s absolute write deadline
+	// across the whole exec, so any exec writing output after 30s
+	// died on a healthy path): no deadline is held across the exec
+	// at all. The first frame was already read under ServeStream's
+	// deadline; every wire write below goes through writeExecFrame,
+	// which sets a per-write deadline. The read side belongs to
+	// watchExecClient, which clears its deadline at start.
 	execCtx, cancelExec := context.WithCancel(ctx)
-	defer cancelExec()
-	// Watch for the caller going away (I4 M9, remote-cancel fix):
-	// a silent command produces no writes, so a write error alone
-	// cannot notice the departure — the command would run to its
-	// timeout on this daemon after the caller gave up on it. The
-	// watcher reads the stream the client never writes to again
-	// and cancels the exec when the stream ends.
-	go m.watchExecClient(stream, cancelExec)
-	// RunExecStream runs in a goroutine: the frame writes happen on
-	// the caller's goroutine via the callback, and a write failure
-	// must stop the command — the callback cancels execCtx, which
-	// kills the process group through the executor's watchdog.
-	var writeErr error
-	var writeMu sync.Mutex
-	seq := map[string]int64{"stdout": 0, "stderr": 0}
+	j.setCancel(cancelExec)
 	resCh := make(chan execResultOrErr, 1)
 	go func() {
 		res, err := m.Executor.RunExecStream(execCtx, f.Argv, f.Env, timeout, func(streamName string, data []byte) {
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			if writeErr != nil {
-				return
-			}
-			// Chunk at the wire size: a callback chunk is at most
-			// OutputChunkBytes already, but clamp anyway so no
-			// frame can exceed MaxFrameBytes.
-			for off := 0; off < len(data); off += OutputChunkBytes {
-				end := off + OutputChunkBytes
-				if end > len(data) {
-					end = len(data)
-				}
-				part := data[off:end]
-				if err := writeFrame(stream, &wireFrame{Type: "out", Stream: streamName, Seq: seq[streamName], Data: part}); err != nil {
-					writeErr = err
-					cancelExec()
-					return
-				}
-				seq[streamName] += int64(len(part))
-			}
+			j.append(streamName, data)
 		})
 		resCh <- execResultOrErr{res, err}
 	}()
-	r := <-resCh
-	if r.err != nil {
-		writeErrFrame(stream, r.err.Error())
+	// Finish the journal when the exec ends, then forget it after
+	// the late-resume window. Cancelling the exec ctx here releases
+	// it: without this, every finished exec would leave a child
+	// context registered on the daemon ctx until restart.
+	go func() {
+		r := <-resCh
+		j.finish(r.res, r.err)
+		cancelExec()
+		m.scheduleExecJournalRemoval(id, j.graceDur)
+	}()
+	// Watch for the caller going away (I4 M9, remote-cancel fix):
+	// a silent command produces no writes, so a write error alone
+	// cannot notice the departure. The watcher reads the stream the
+	// client never writes to again: an explicit "cancel" frame kills
+	// the exec at once, and a bare stream end arms the resume grace
+	// through the handler's detach (see watchExecClient).
+	go m.watchExecClient(stream, cancelExec, j)
+	// Serve this stream: replay (empty — the exec just started) +
+	// live + "res". If the stream ends first, this returns and the
+	// exec keeps running under the journal's grace; if the exec ends
+	// first, "res" is written and this returns.
+	m.serveExecStream(ctx, stream, j, 0)
+}
+
+// serveResumeExec is the server side of a "resume-exec" frame: the
+// client re-dialed after its exec stream died and re-attaches to the
+// running (or just finished) exec. An unknown id is a terminal
+// refusal — retrying a forgotten exec forever would spin the client.
+func (m *Manager) serveResumeExec(ctx context.Context, peer core.PeerID, stream Stream, f *wireFrame) {
+	j, ok := m.execJournalGet(f.ID)
+	if !ok {
+		writeErrFrame(stream, "unknown exec")
 		return
 	}
-	res := r.res
-	// A write failure mid-stream already cancelled the command; the
-	// result is moot and the stream is dead — do not try to send
-	// "res" on it.
-	writeMu.Lock()
-	failed := writeErr
-	writeMu.Unlock()
-	if failed != nil {
-		return
+	m.serveExecStream(ctx, stream, j, f.From)
+}
+
+// serveExecStream serves one exec stream — the first "exec" stream or
+// a later "resume-exec" stream — from journal offset `from`: replay,
+// then live chunks, heartbeats while idle, and "res" (or "err" when
+// the executor failed) at the end. It returns when the stream ends
+// (write error / ctx done) or the exec finishes. A stream ending
+// early does not end the exec: the journal keeps it, and the grace
+// timer (armed by the deferred detach) decides its fate.
+func (m *Manager) serveExecStream(ctx context.Context, stream Stream, j *execJournal, from int64) {
+	j.attach()
+	defer j.detach()
+	nextSeq := from
+	lastWrite := time.Now()
+	timer := time.NewTimer(m.heartbeatInterval())
+	defer timer.Stop()
+	for {
+		// Drain everything journaled past nextSeq.
+		chunks, done, res, ferr := j.snapshot(nextSeq)
+		for _, c := range chunks {
+			data := c.Data
+			seq := c.Seq
+			// Trim the already-received prefix of a straddling
+			// chunk, exactly like the attach pump does.
+			if seq < nextSeq {
+				skip := nextSeq - seq
+				if skip >= int64(len(data)) {
+					continue
+				}
+				data = data[skip:]
+				seq = nextSeq
+			}
+			if seq > nextSeq {
+				// The journal evicted bytes we never saw: jump.
+				// The client sees the same jump in Seq and marks
+				// the result truncated.
+				nextSeq = seq
+			}
+			if err := m.writeExecFrame(stream, &wireFrame{Type: "out", Stream: c.Stream, Seq: seq, Data: data}); err != nil {
+				return
+			}
+			nextSeq += int64(len(data))
+			lastWrite = time.Now()
+		}
+		if done {
+			if ferr != nil {
+				writeErrFrame(stream, ferr.Error())
+			} else {
+				_ = m.writeExecFrame(stream, &wireFrame{Type: "res", Code: res.ExitCode, Timeout: res.Timeout, Truncated: res.Truncated})
+			}
+			return
+		}
+		// Wait for more output, the heartbeat, or the end.
+		delay := time.Until(lastWrite.Add(m.heartbeatInterval()))
+		if delay < 0 {
+			delay = 0
+		}
+		resetTimer(timer, delay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-j.waitCh():
+		case <-j.doneChan():
+		case <-timer.C:
+			if time.Since(lastWrite) >= m.heartbeatInterval() {
+				if err := m.writeExecFrame(stream, &wireFrame{Type: "hb"}); err != nil {
+					return
+				}
+				lastWrite = time.Now()
+			}
+		}
 	}
-	_ = writeFrame(stream, &wireFrame{Type: "res", Code: res.ExitCode, Timeout: res.Timeout, Truncated: res.Truncated})
+}
+
+// writeExecFrame writes one frame on an exec stream with a per-write
+// deadline. Unlike setFrameDeadline it touches only the write side:
+// the stream's read side belongs to watchExecClient, and a read
+// deadline set here would stop "cancel" frames from arriving.
+func (m *Manager) writeExecFrame(s Stream, f *wireFrame) error {
+	_ = s.SetWriteDeadline(time.Now().Add(m.frameTimeout()))
+	defer func() { _ = s.SetWriteDeadline(time.Time{}) }()
+	return writeFrame(s, f)
+}
+
+// resetTimer re-arms t for d, draining a pending fire first so the
+// next Reset cannot fire immediately on a stale tick.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
 }
 
 type execResultOrErr struct {
@@ -329,25 +454,31 @@ type execResultOrErr struct {
 }
 
 // watchExecClient blocks reading the exec stream until the caller
-// goes away, then cancels the exec's context (which kills the
-// command's process group through the executor's watchdog). The
-// client sends nothing after the "exec" frame, so the first read
-// result — EOF or any error — means the caller is gone. The read has
-// no deadline: the entry set one (FrameTimeout) for the frame
-// exchange, and a firing read deadline would be misread as the caller
-// leaving and kill a healthy long exec; the exec's own timeout is
-// the bound. The watcher ends when the stream closes — ServeStream
-// closes it when serveExec returns — so it never outlives the
-// exchange.
-func (m *Manager) watchExecClient(stream Stream, cancel context.CancelFunc) {
+// goes away. The client sends nothing after "exec" except an explicit
+// "cancel" frame — which kills the exec at once, so agent Cancel stays
+// immediate (M9). A bare stream end (error or EOF, no cancel frame)
+// means the client may be re-dialing after a path cut: it does NOT
+// cancel here. The handler's detach arms the resume grace when the
+// stream is gone, and the exec is cancelled then if nobody resumes.
+// The read has no deadline: the entry set one (FrameTimeout) for the
+// frame exchange, and a firing read deadline would be misread as the
+// caller leaving — and now, with the grace in play, it would arm a
+// grace timer on a healthy long exec for no reason. The watcher ends
+// when the stream closes — ServeStream closes it when serveExec
+// returns — so it never outlives the exchange.
+func (m *Manager) watchExecClient(stream Stream, cancel context.CancelFunc, j *execJournal) {
 	_ = stream.SetReadDeadline(time.Time{})
 	for {
-		if _, err := readFrame(stream); err != nil {
+		f, err := readFrame(stream)
+		if err != nil {
+			return
+		}
+		if f.Type == "cancel" {
 			cancel()
 			return
 		}
-		// The client never sends a frame after "exec"; ignore any
-		// stray frame and keep watching.
+		// The client never sends a frame after "exec" except
+		// "cancel"; ignore any stray frame and keep watching.
 	}
 }
 
@@ -360,7 +491,7 @@ func (m *Manager) serveResize(ctx context.Context, peer core.PeerID, stream Stre
 		writeErrFrame(stream, err.Error())
 		return
 	}
-	setFrameDeadline(stream, FrameTimeout)
+	setFrameDeadline(stream, m.frameTimeout())
 	_ = writeFrame(stream, &wireFrame{Type: "ok"})
 	clearFrameDeadline(stream)
 }
@@ -384,7 +515,7 @@ func (m *Manager) serveClose(ctx context.Context, peer core.PeerID, stream Strea
 		writeErrFrame(stream, err.Error())
 		return
 	}
-	setFrameDeadline(stream, FrameTimeout)
+	setFrameDeadline(stream, m.frameTimeout())
 	_ = writeFrame(stream, &wireFrame{Type: "ok"})
 	clearFrameDeadline(stream)
 }

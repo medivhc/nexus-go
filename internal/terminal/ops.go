@@ -191,9 +191,12 @@ func (m *Manager) attachLocal(ctx context.Context, s *session, fromSeq int64) (*
 
 // Exec runs one command on device and returns the structured result
 // (R09/R19). Locally it runs with pipes; remotely it runs over a 0x02
-// exec exchange on the target daemon. Exec never retries and never
-// resumes: if the connection dies mid-exec the outcome is unknown and
-// the error says so.
+// exec exchange on the target daemon. A remote exec resumes after a
+// stream failure (§8.1 fix): the server journals its output and the
+// client re-dials and re-attaches from its last offset, so the command
+// runs once and its output arrives exactly once. Only when the journal
+// is gone or the resume attempts are exhausted is the outcome unknown,
+// and the error says so.
 func (m *Manager) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
 	dev, err := m.resolveDevice(req.Device)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/relay"
 )
 
 func init() { Register("invite", cmdInvite) }
@@ -88,7 +89,22 @@ func cmdInvite(args []string) error {
 		bundle := buildJoinBundle(code, self, []netip.AddrPort{managerAddr}, core.PeerID{}, netip.AddrPort{}, false)
 		if roster, rerr := store.Roster(); rerr == nil {
 			if relayDev, ok := selectRelay(roster, self); ok {
-				bundle = buildJoinBundle(code, self, []netip.AddrPort{managerAddr}, relayDev.PeerID, relayDev.Addrs[0], true)
+				// Score the relay's addresses against this
+				// manager's own (obs 2): Addrs[0] may be a LAN
+				// address the joiner cannot reach (NU announced
+				// 192.168.55.223 first). Best-first; when nothing
+				// is usable the bundle carries no relay instead
+				// of a dead address.
+				selfAddrs := []netip.AddrPort{managerAddr}
+				for _, d := range roster {
+					if d.PeerID == self && len(d.Addrs) > 0 {
+						selfAddrs = d.Addrs
+						break
+					}
+				}
+				if sorted := relay.SortAddrsForJoiner(relayDev.Addrs, selfAddrs); len(sorted) > 0 {
+					bundle = buildJoinBundle(code, self, []netip.AddrPort{managerAddr}, relayDev.PeerID, sorted[0], true)
+				}
 			}
 		}
 		fmt.Println("  or paste the whole invite bundle (code, manager and relay in one):")

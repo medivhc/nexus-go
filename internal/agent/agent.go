@@ -151,10 +151,24 @@ func parseSteps(goal string) ([]Step, error) {
 			steps = append(steps, Step{Tool: ToolRef(name), Args: args, Raw: line})
 			continue
 		}
+		// A goal line that already is `sh -c '<cmd>'` would otherwise
+		// be wrapped again (obs 4: the log showed `sh -c sh -c
+		// 'sleep 600'`). Collapse the redundant wrapper, but only
+		// when the line tokenises to exactly ["sh", "-c", cmd]: the
+		// inner command is then passed verbatim as the -c argument,
+		// so the executed command is identical (one fewer sh).
+		// Any other shape (extra words, unparseable quoting) keeps
+		// the wrapper — still correct, just one extra fork. Shell
+		// records the command actually executed; Raw keeps the
+		// goal line as written.
+		shell := line
+		if words, err := splitShellWords(line); err == nil && len(words) == 3 && words[0] == "sh" && words[1] == "-c" {
+			shell = words[2]
+		}
 		steps = append(steps, Step{
 			Tool:  ToolTerminalExec,
-			Args:  map[string]any{"argv": []any{"sh", "-c", line}},
-			Shell: line,
+			Args:  map[string]any{"argv": []any{"sh", "-c", shell}},
+			Shell: shell,
 			Raw:   line,
 		})
 	}
@@ -162,6 +176,83 @@ func parseSteps(goal string) ([]Step, error) {
 		return nil, fmt.Errorf("agent: goal has no steps (empty, or only blank lines and # comments)")
 	}
 	return steps, nil
+}
+
+// splitShellWords splits s into words the way a POSIX shell would,
+// for the narrow purpose of recognising a redundant `sh -c` wrapper
+// in parseSteps: single quotes (literal), double quotes (a backslash
+// keeps its meaning only before $, `, ", \ and newline), backslash
+// escapes outside quotes, whitespace separation. Anything it cannot
+// parse (an unterminated quote, a trailing backslash) is an error,
+// and the caller must not collapse — the wrapper stays, which is
+// always correct. It is deliberately not a general shell parser:
+// no expansions, no operators, no comments.
+func splitShellWords(s string) ([]string, error) {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+			i++
+		case c == '\'':
+			j := strings.IndexByte(s[i+1:], '\'')
+			if j < 0 {
+				return nil, fmt.Errorf("agent: unterminated single quote in %q", s)
+			}
+			cur.WriteString(s[i+1 : i+1+j])
+			inWord = true
+			i += 1 + j + 1
+		case c == '"':
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '"' {
+					closed = true
+					i++
+					break
+				}
+				if s[i] == '\\' && i+1 < len(s) && strings.IndexByte("$`\"\\\n", s[i+1]) >= 0 {
+					if s[i+1] != '\n' {
+						cur.WriteByte(s[i+1])
+					}
+					i += 2
+					continue
+				}
+				cur.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, fmt.Errorf("agent: unterminated double quote in %q", s)
+			}
+			inWord = true
+		case c == '\\':
+			if i+1 >= len(s) {
+				return nil, fmt.Errorf("agent: trailing backslash in %q", s)
+			}
+			if s[i+1] == '\n' {
+				i += 2
+				continue
+			}
+			cur.WriteByte(s[i+1])
+			inWord = true
+			i += 2
+		default:
+			cur.WriteByte(c)
+			inWord = true
+			i++
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words, nil
 }
 
 // normalizeBudget fills defaults and rejects absurd budgets.
