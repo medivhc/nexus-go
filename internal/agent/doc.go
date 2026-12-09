@@ -101,11 +101,17 @@
 // RPC blocks on it, and the AnswerQuestion RPC answers it —
 // `nexus agent answer` calls that RPC, with the file write as its
 // fallback when the daemon is down (the daemon's watcher notices
-// the file on restart). The V1 wake-up is the daemon log line
-// ("ASK_HUMAN <qid> ...") plus `nexus agent questions` listing the
-// pending question; pushing the question over the roster-notice
-// channel (the manager dial-out pattern) is a named follow-up, not
-// a V1 claim.
+// the file on restart). The wake-up is a push, not a poll: when a
+// question is asked, the asking daemon dials every roster member
+// and delivers it over the control plane (NotifyQuestion — the
+// manager dial-out pattern, the same shape as the vault push), and
+// each member's QuestionStore records it as a remote notice and
+// fans it out to its own WatchQuestions subscribers (console and
+// `nexus agent watch` get the prompt at once, without polling).
+// A member that is offline learns nothing new; its periodic
+// ListQuestions (or a re-ask) is the backstop. The daemon log line
+// ("ASK_HUMAN <qid> ...") and `nexus agent questions` remain as
+// the local, always-available view.
 //
 // V1 limitation: a waiting ask does not survive a daemon restart —
 // the waiter exits with "unavailable: unexpected EOF" and the ask

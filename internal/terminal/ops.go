@@ -147,6 +147,46 @@ func (m *Manager) Attach(ctx context.Context, id string, fromSeq int64) (*Subscr
 	return m.attachLocal(ctx, s, fromSeq)
 }
 
+// AttachRemote attaches to an existing session owned by another
+// device (I5 C1, R73 terminal shares): the session is remembered
+// here as a remote ref (the same shape Open creates for a remote
+// session), and the attach pump re-dials and resumes from the last
+// received offset, exactly like an opened remote session. A
+// ref for an id that is local here is refused: the caller asked
+// for another device's session, not this one.
+func (m *Manager) AttachRemote(ctx context.Context, device core.NodeID, id string, fromSeq int64) (*Subscription, error) {
+	dev, err := m.resolveDevice(device)
+	if err != nil {
+		return nil, err
+	}
+	if dev.PeerID == m.SelfPeer {
+		return m.Attach(ctx, id, fromSeq)
+	}
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	if ok && !s.rec.Remote {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("terminal: session %q is local, not on %q", id, device)
+	}
+	if !ok {
+		s = &session{
+			rec: SessionRecord{
+				ID: id, Device: dev.Name, State: core.SessionAttached,
+				Cols: 80, Rows: 24, Remote: true,
+				Owner: hex.EncodeToString(dev.PeerID[:]),
+			},
+			subs:     map[*subscriber]struct{}{},
+			ownerHex: hex.EncodeToString(dev.PeerID[:]),
+			journal:  journalPath(m.Dir, id),
+			logf:     m.logf,
+		}
+		m.sessions[id] = s
+		m.saveSoon()
+	}
+	m.mu.Unlock()
+	return m.attachRemote(ctx, s, fromSeq)
+}
+
 func (m *Manager) attachLocal(ctx context.Context, s *session, fromSeq int64) (*Subscription, error) {
 	if s.isDead() && len(s.scroll) == 0 {
 		return nil, fmt.Errorf("terminal: session %q is dead and has no scrollback", s.rec.ID)

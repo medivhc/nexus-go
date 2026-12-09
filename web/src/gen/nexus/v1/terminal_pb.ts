@@ -110,6 +110,26 @@ export class AttachRequest extends Message<AttachRequest> {
    */
   rows = 0;
 
+  /**
+   * device names the owning device (I5 C1, terminal shares): empty
+   * means this device; a remote device attaches through this
+   * daemon's terminal Manager (remote ref, re-dial on drop, same as
+   * `nexus run <device>`). Unknown device -> NotFound.
+   *
+   * @generated from field: string device = 5;
+   */
+  device = "";
+
+  /**
+   * read_only attaches without input (I5 C1, R73 terminal shares):
+   * stdin frames and resizes are ignored server-side, so a guest
+   * can watch but never type. It does not change what the session
+   * shows.
+   *
+   * @generated from field: bool read_only = 6;
+   */
+  readOnly = false;
+
   constructor(data?: PartialMessage<AttachRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -122,6 +142,8 @@ export class AttachRequest extends Message<AttachRequest> {
     { no: 2, name: "stdin", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 3, name: "cols", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
     { no: 4, name: "rows", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 5, name: "device", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 6, name: "read_only", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AttachRequest {

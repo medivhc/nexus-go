@@ -587,3 +587,81 @@ func TestServiceResizeUnknownSession(t *testing.T) {
 		t.Fatalf("code = %v, want NotFound (%v)", connect.CodeOf(err), err)
 	}
 }
+
+// TestServiceAttachReadOnly (I5 C1, R73): a read-only attach streams
+// the session's output, and stdin sent on it never reaches the
+// session. The session reads one line with a 3s timeout and then
+// echoes what it got: if a keystroke leaked through, the line would
+// be "typed-input" and the read would return at once; if the input
+// was dropped (the point of the test), the read times out after ~3s
+// with an empty line. (The pty runs in raw mode, so there is no line
+// echo to rely on — the variable is the distinguisher.)
+func TestServiceAttachReadOnly(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		// bash, not sh: dash's read has no -t (it fails at once
+		// with "Illegal option -t", which would make the test
+		// vacuous — the read must actually wait 3s).
+		Device: "", Command: "bash -c 'read -t 3 line || true; echo \"got:$line done\"'",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := client.Attach(ctx)
+	if err := stream.Send(&nexusv1.AttachRequest{SessionId: open.Msg.SessionId, ReadOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Type into the read-only attach: the bytes must be dropped.
+	start := time.Now()
+	if err := stream.Send(&nexusv1.AttachRequest{SessionId: open.Msg.SessionId, Stdin: []byte("typed-input\n")}); err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		msg, err := stream.Receive()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatalf("receive: %v (got %q)", err, sb.String())
+		}
+		sb.Write(msg.Data)
+		if strings.Contains(sb.String(), " done") {
+			break
+		}
+	}
+	elapsed := time.Since(start)
+	if !strings.Contains(sb.String(), "got: done") {
+		t.Fatalf("attach output %q never contained \"got: done\" (input leaked or read failed)", sb.String())
+	}
+	if strings.Contains(sb.String(), "typed-input") {
+		t.Fatalf("read-only attach leaked input into the session: %q", sb.String())
+	}
+	if elapsed < 2*time.Second {
+		t.Fatalf("read returned after %v, want ~3s (input must have been delivered, not dropped)", elapsed)
+	}
+	_ = stream.CloseRequest()
+	_ = stream.CloseResponse()
+}
+
+// TestServiceAttachUnknownDevice maps a remote attach to an unknown
+// device to NotFound.
+func TestServiceAttachUnknownDevice(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream := client.Attach(ctx)
+	if err := stream.Send(&nexusv1.AttachRequest{SessionId: "sess-1", Device: "no-such-device"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := stream.Receive()
+	if err == nil {
+		t.Fatal("expected an error for an unknown device")
+	}
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (%v)", connect.CodeOf(err), err)
+	}
+}

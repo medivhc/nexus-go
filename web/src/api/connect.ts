@@ -23,6 +23,22 @@ import { RoutingService } from "../gen/nexus/v1/routing_connect.js";
 import { DoctorService } from "../gen/nexus/v1/doctor_connect.js";
 import { TerminalService } from "../gen/nexus/v1/terminal_connect.js";
 import { VaultService } from "../gen/nexus/v1/vault_connect.js";
+import { AgentService } from "../gen/nexus/v1/agent_connect.js";
+import { ShareService } from "../gen/nexus/v1/share_connect.js";
+import {
+  AnswerQuestionRequest,
+  ListQuestionsRequest,
+  WatchQuestionsRequest,
+} from "../gen/nexus/v1/agent_pb.js";
+import type { QuestionInfo } from "../gen/nexus/v1/agent_pb.js";
+import {
+  CreateShareRequest,
+  DiscoverDesktopRequest,
+  ListShareFilesRequest,
+  ListSharesRequest,
+  ResolveShareRequest,
+  RevokeShareRequest,
+} from "../gen/nexus/v1/share_pb.js";
 import {
   InviteRequest,
   JoinRequest,
@@ -97,7 +113,8 @@ export class ConnectApi implements Api {
   private routing: PromiseClient<typeof RoutingService>;
   private doctor: PromiseClient<typeof DoctorService>;
   private terminal: PromiseClient<typeof TerminalService>;
-  private vault: PromiseClient<typeof VaultService>;
+  private agent: PromiseClient<typeof AgentService>;
+  private share: PromiseClient<typeof ShareService>;
   private baseUrl: string;
   private loopbackToken: string | undefined;
   private sessionToken: string | undefined;
@@ -138,6 +155,8 @@ export class ConnectApi implements Api {
     this.doctor = createPromiseClient(DoctorService, transport);
     this.terminal = createPromiseClient(TerminalService, transport);
     this.vault = createPromiseClient(VaultService, transport);
+    this.agent = createPromiseClient(AgentService, transport);
+    this.share = createPromiseClient(ShareService, transport);
     // Exchange the bootstrap token for a memory-only web session.
     // A failure (old daemon, no token) is not fatal: API calls
     // fall back to the loopback header or go out unauthenticated.
@@ -649,5 +668,67 @@ export class ConnectApi implements Api {
     if (!token) return null;
     const p = path.startsWith("/") ? path : `/${path}`;
     return `${this.baseUrl}/svc/${encodeURIComponent(name)}${p}?token=${encodeURIComponent(token)}`;
+  // ask_human push (I5 C1, m8): the console subscribes to the same
+  // WatchQuestions stream `nexus agent watch` uses — questions
+  // arrive as they are asked, never by polling.
+  async listQuestions() {
+    const res = await this.agent.listQuestions(new ListQuestionsRequest({}));
+    return res.questions;
+  }
+
+  async watchQuestions(
+    onEvent: (event: string, question: QuestionInfo) => void,
+  ): Promise<void> {
+    for await (const res of this.agent.watchQuestions(
+      new WatchQuestionsRequest({}),
+    )) {
+      if (res.question) onEvent(res.event, res.question);
+    }
+  }
+
+  async answerQuestion(id: string, answer: string, device = "") {
+    const res = await this.agent.answerQuestion(
+      new AnswerQuestionRequest({ questionId: id, answer, device }),
+    );
+    return res.normalizedAnswer;
+  }
+
+  // Temporary shares (I5 C1, R73/R160/R161).
+  async createShare(
+    kind: string,
+    target: string,
+    ttlSeconds: bigint,
+    maxUses: bigint,
+    readWrite: boolean,
+  ) {
+    const res = await this.share.createShare(
+      new CreateShareRequest({ kind, target, ttlSeconds, maxUses, readWrite }),
+    );
+    return { share: res.share, token: res.token };
+  }
+
+  async listShares() {
+    const res = await this.share.listShares(new ListSharesRequest({}));
+    return res.shares;
+  }
+
+  async revokeShare(id: string) {
+    await this.share.revokeShare(new RevokeShareRequest({ id }));
+  }
+
+  async resolveShare(token: string) {
+    return this.share.resolveShare(new ResolveShareRequest({ token }));
+  }
+
+  async discoverDesktop() {
+    const res = await this.share.discoverDesktop(new DiscoverDesktopRequest({}));
+    return res.servers;
+  }
+
+  async listShareFiles(token: string, relPath: string) {
+    const res = await this.share.listShareFiles(
+      new ListShareFilesRequest({ token, relPath }),
+    );
+    return res.entries;
   }
 }

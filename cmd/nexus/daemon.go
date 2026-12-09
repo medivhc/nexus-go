@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"connectrpc.com/connect"
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/agent"
 	"github.com/medivhc/nexus-go/internal/console"
 	"github.com/medivhc/nexus-go/internal/control"
@@ -29,6 +31,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/platform"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/routing"
+	"github.com/medivhc/nexus-go/internal/share"
 	"github.com/medivhc/nexus-go/internal/transport"
 	"github.com/medivhc/nexus-go/internal/upgrade"
 	"github.com/medivhc/nexus-go/internal/vault"
@@ -812,12 +815,93 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	agentDir := filepath.Join(dir, "agent")
 	agentQuestions := agent.NewQuestionStore(filepath.Join(agentDir, "questions"))
 	agentQuestions.Logger = logger
+	// m8 push (I5 C1): the asking daemon dials every roster member
+	// and delivers the question over the control plane
+	// (NotifyQuestion), the same dial-out shape as the vault push
+	// above — best-effort, in a goroutine, never stalling Ask.
+	// A member that is offline learns nothing new; its periodic
+	// ListQuestions (or a re-ask) is the backstop. The question
+	// stays data-only: it asks, it never authorises.
+	agentQuestions.Device = deviceName
+	agentQuestions.OnAsk = func(q agent.Question) {
+		go func() {
+			roster, err := store.Roster()
+			if err != nil {
+				logger.Printf("ask_human: push: read roster: %v", err)
+				return
+			}
+			for _, dev := range roster {
+				if dev.PeerID == self {
+					continue
+				}
+				dev := dev
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					c, closeFn, err := control.DialPeer(ctx, adapted, dev.PeerID, dev.Addrs)
+					if err != nil {
+						logger.Printf("ask_human: push to %s: %v", dev.Name, err)
+						return
+					}
+					defer closeFn()
+					_, err = c.Agent.NotifyQuestion(ctx, connect.NewRequest(&nexusv1.NotifyQuestionRequest{
+						Question: &nexusv1.QuestionInfo{
+							Id: q.ID, TaskId: q.TaskID, Question: q.Question,
+							Kind: q.Kind, Options: q.Options, Status: "pending",
+							CreatedAtUnix: q.CreatedAt, OriginDevice: deviceName,
+						},
+					}))
+					if err != nil {
+						logger.Printf("ask_human: push to %s: %v", dev.Name, err)
+					}
+				}()
+			}
+		}()
+	}
 	agentRunner, err := agent.NewRunner(agentDir, termMgr, engine, agentQuestions)
 	if err != nil {
 		return fmt.Errorf("agent runtime: %w", err)
 	}
 	agentRunner.Logger = logger
-	ctrlSrv.RegisterAgent(control.NewAgentService(agentRunner, agentQuestions))
+	agentSvc := control.NewAgentService(agentRunner, agentQuestions)
+	// m8 push, answer leg (I5 C1): answering a question asked on
+	// another device dials that device's daemon over the control
+	// plane (same DialPeer shape as the vault push) and answers
+	// where the waiter is listening. Best-effort dial errors are
+	// the caller's verdict — no local fallback, which would
+	// answer a question that does not exist here.
+	agentSvc.RemoteAnswer = func(ctx context.Context, device, questionID, answer string) (string, error) {
+		roster, err := store.Roster()
+		if err != nil {
+			return "", fmt.Errorf("agent: answer on %q: read roster: %w", device, err)
+		}
+		var dev core.Device
+		found := false
+		for _, d := range roster {
+			if string(d.Name) == device {
+				dev, found = d, true
+				break
+			}
+		}
+		if !found {
+			return "", fmt.Errorf("agent: answer on %q: device is not in the roster", device)
+		}
+		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		c, closeFn, err := control.DialPeer(dctx, adapted, dev.PeerID, dev.Addrs)
+		if err != nil {
+			return "", fmt.Errorf("agent: answer on %q: dial: %w", device, err)
+		}
+		defer closeFn()
+		resp, err := c.Agent.AnswerQuestion(dctx, connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+			QuestionId: questionID, Answer: answer,
+		}))
+		if err != nil {
+			return "", err
+		}
+		return resp.Msg.GetNormalizedAnswer(), nil
+	}
+	ctrlSrv.RegisterAgent(agentSvc)
 	// R67/R68 (I5 wave C3): the upgrade service. The manager owns
 	// the state dir, the live binary path and the running version;
 	// the fleet path reuses the daemon's transport, pool and roster.
@@ -833,6 +917,40 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		WithWatcher(func(target string, rollback bool) error {
 			return spawnUpgradeWatcher(upgExe, dir, target, rollback)
 		}))
+	// Temporary shares (I5 C1, R73/R160/R161): the store lives under
+	// the daemon dir (shares.json, 0600); the service resolves
+	// targets through the routing engine and fans remote shares out
+	// to the owning daemon over the QUIC control plane.
+	shareStore, err := share.NewStore(filepath.Join(dir, "shares"), deviceName)
+	if err != nil {
+		return fmt.Errorf("shares: %w", err)
+	}
+	shareSvc := control.NewShareService(shareStore, engine, deviceName, self)
+	shareSvc.Roster = func() ([]core.Device, error) { return store.Roster() }
+	shareSvc.Remote = &remoteShareDialer{store: store, dialer: routing.NewRelayDialer(adapted, pool)}
+	shareSvc.SessionExists = func(device, sessionID string) bool {
+		if device == "" || device == deviceName {
+			for _, s := range termMgr.List() {
+				if s.ID == sessionID {
+					return true
+				}
+			}
+			return false
+		}
+		// Remote: unknown without dialing — accept the target and
+		// fail at use time instead of refusing a live session.
+		return true
+	}
+	ctrlSrv.RegisterShare(shareSvc)
+	// Guest surface (I5 C1): browser guests reach shares and the
+	// VNC websocket through the loopback listener without the R158
+	// token — the share token IS the credential. The owner mode of
+	// the VNC websocket takes the daemon's loopback token.
+	ctrlSrv.SetGuestHandler(&control.GuestHandler{
+		Shares:        shareSvc,
+		Engine:        engine,
+		LoopbackToken: func() string { return token },
+	})
 	// Web console (M10, I3 integration): the daemon serves the built
 	// console at "/" on the loopback listener. Static files are not
 	// token-gated (see control.Server.SetConsoleHandler); every API

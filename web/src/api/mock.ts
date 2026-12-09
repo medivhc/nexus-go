@@ -21,6 +21,13 @@ import {
   Service,
 } from "../gen/nexus/v1/common_pb.js";
 import { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
+import { QuestionInfo } from "../gen/nexus/v1/agent_pb.js";
+import {
+  DesktopServer,
+  ResolveShareResponse,
+  Share,
+  ShareFileEntry,
+} from "../gen/nexus/v1/share_pb.js";
 import {
   ListPathsResponse,
   RelayStatus,
@@ -803,5 +810,162 @@ export class MockApi implements Api {
     // Mock mode has no daemon to proxy through: the Services page
     // falls back to copying the .internal address.
     return null;
+  }
+  // ask_human push + shares (I5 C1): canned mock data in the same
+  // shape as the live API, so the new pages render in mock mode.
+  // watchQuestions replays the one pending question and then ends
+  // (the mock has no second daemon to push from).
+  async listQuestions() {
+    await this.lag();
+    if (this.empty) return [];
+    return [
+      new QuestionInfo({
+        id: "q-demo-1",
+        taskId: "task-demo-1",
+        question: "是否把这次构建部署到测试节点？",
+        kind: "single",
+        options: ["yes", "no"],
+        status: "pending",
+        createdAtUnix: BigInt(Math.floor(Date.now() / 1000) - 120),
+        originDevice: "",
+        remote: false,
+      }),
+    ];
+  }
+
+  async watchQuestions(
+    onEvent: (event: string, question: QuestionInfo) => void,
+  ): Promise<void> {
+    const qs = await this.listQuestions();
+    for (const q of qs) {
+      await sleep(300);
+      onEvent(q.remote ? "notice" : "asked", q);
+    }
+  }
+
+  async answerQuestion(id: string, answer: string, _device = "") {
+    await this.lag();
+    if (id !== "q-demo-1") {
+      throw new ConnectError(`未知问题 ${id}`, Code.NotFound);
+    }
+    if (!["yes", "no"].includes(answer)) {
+      throw new ConnectError(`答案必须是 yes 或 no`, Code.InvalidArgument);
+    }
+    return answer;
+  }
+
+  async createShare(
+    kind: string,
+    target: string,
+    ttlSeconds: bigint,
+    maxUses: bigint,
+    readWrite: boolean,
+  ) {
+    await this.lag();
+    const share = new Share({
+      id: "sh-demo-1",
+      kind,
+      target,
+      device: "xc-pc-linux",
+      ttlSeconds,
+      maxUses,
+      uses: 0n,
+      readOnly: !readWrite,
+      createdAtUnix: BigInt(Math.floor(Date.now() / 1000)),
+      expiresAtUnix:
+        ttlSeconds > 0n
+          ? BigInt(Math.floor(Date.now() / 1000)) + ttlSeconds
+          : 0n,
+      status: "active",
+    });
+    return { share, token: "sh_demo00000000000000000000000000" };
+  }
+
+  async listShares() {
+    await this.lag();
+    if (this.empty) return [];
+    return [
+      new Share({
+        id: "sh-demo-1",
+        kind: "tcp",
+        target: "vnc",
+        device: "xc-pc-linux",
+        ttlSeconds: 3600n,
+        maxUses: 5n,
+        uses: 2n,
+        readOnly: true,
+        createdAtUnix: BigInt(Math.floor(Date.now() / 1000) - 600),
+        expiresAtUnix: BigInt(Math.floor(Date.now() / 1000) + 3000),
+        status: "active",
+      }),
+    ];
+  }
+
+  async revokeShare(id: string) {
+    await this.lag();
+    if (id !== "sh-demo-1") {
+      throw new ConnectError(`未知分享 ${id}`, Code.NotFound);
+    }
+  }
+
+  async resolveShare(token: string) {
+    await this.lag();
+    if (!token.startsWith("sh_")) {
+      throw new ConnectError("分享不存在或已失效", Code.NotFound);
+    }
+    return new ResolveShareResponse({
+      share: new Share({
+        id: "sh-demo-1",
+        kind: "tcp",
+        target: "vnc",
+        device: "xc-pc-linux",
+        ttlSeconds: 3600n,
+        maxUses: 5n,
+        uses: 2n,
+        readOnly: true,
+        createdAtUnix: BigInt(Math.floor(Date.now() / 1000) - 600),
+        expiresAtUnix: BigInt(Math.floor(Date.now() / 1000) + 3000),
+        status: "active",
+      }),
+      originDevice: "xc-pc-linux",
+      browserPath: `/#/share/${token}`,
+      connectCommand: `nexus connect --share ${token}`,
+      nativeHint:
+        "VNC，只读：用浏览器打开，或先转发再用 VNC 客户端连接。",
+    });
+  }
+
+  async discoverDesktop() {
+    await this.lag();
+    if (this.empty) return [];
+    return [
+      new DesktopServer({
+        kind: "vnc",
+        port: 5900,
+        banner: "RFB 003.008",
+        published: true,
+        serviceName: "vnc.xc-pc-linux.internal",
+      }),
+    ];
+  }
+
+  async listShareFiles(token: string, relPath: string) {
+    await this.lag();
+    if (!token.startsWith("sh_")) {
+      throw new ConnectError("分享不存在或已失效", Code.NotFound);
+    }
+    if (relPath !== "") return [];
+    return [
+      new ShareFileEntry({
+        name: "README.md",
+        isDir: false,
+        size: 128n,
+      }),
+      new ShareFileEntry({
+        name: "docs",
+        isDir: true,
+        size: 0n,
+      }),
+    ];
   }
 }

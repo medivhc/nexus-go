@@ -118,11 +118,21 @@ func (x *OpenSessionResponse) GetSessionId() string {
 }
 
 type AttachRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Stdin         []byte                 `protobuf:"bytes,2,opt,name=stdin,proto3" json:"stdin,omitempty"`
-	Cols          int32                  `protobuf:"varint,3,opt,name=cols,proto3" json:"cols,omitempty"`
-	Rows          int32                  `protobuf:"varint,4,opt,name=rows,proto3" json:"rows,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Stdin     []byte                 `protobuf:"bytes,2,opt,name=stdin,proto3" json:"stdin,omitempty"`
+	Cols      int32                  `protobuf:"varint,3,opt,name=cols,proto3" json:"cols,omitempty"`
+	Rows      int32                  `protobuf:"varint,4,opt,name=rows,proto3" json:"rows,omitempty"`
+	// device names the owning device (I5 C1, terminal shares): empty
+	// means this device; a remote device attaches through this
+	// daemon's terminal Manager (remote ref, re-dial on drop, same as
+	// `nexus run <device>`). Unknown device -> NotFound.
+	Device string `protobuf:"bytes,5,opt,name=device,proto3" json:"device,omitempty"`
+	// read_only attaches without input (I5 C1, R73 terminal shares):
+	// stdin frames and resizes are ignored server-side, so a guest
+	// can watch but never type. It does not change what the session
+	// shows.
+	ReadOnly      bool `protobuf:"varint,6,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -183,6 +193,20 @@ func (x *AttachRequest) GetRows() int32 {
 		return x.Rows
 	}
 	return 0
+}
+
+func (x *AttachRequest) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *AttachRequest) GetReadOnly() bool {
+	if x != nil {
+		return x.ReadOnly
+	}
+	return false
 }
 
 type AttachResponse struct {
@@ -961,13 +985,15 @@ const file_nexus_v1_terminal_proto_rawDesc = "" +
 	"\acommand\x18\x02 \x01(\tR\acommand\"4\n" +
 	"\x13OpenSessionResponse\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"l\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\xa1\x01\n" +
 	"\rAttachRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
 	"\x05stdin\x18\x02 \x01(\fR\x05stdin\x12\x12\n" +
 	"\x04cols\x18\x03 \x01(\x05R\x04cols\x12\x12\n" +
-	"\x04rows\x18\x04 \x01(\x05R\x04rows\"<\n" +
+	"\x04rows\x18\x04 \x01(\x05R\x04rows\x12\x16\n" +
+	"\x06device\x18\x05 \x01(\tR\x06device\x12\x1b\n" +
+	"\tread_only\x18\x06 \x01(\bR\breadOnly\"<\n" +
 	"\x0eAttachResponse\x12\x12\n" +
 	"\x04data\x18\x01 \x01(\fR\x04data\x12\x16\n" +
 	"\x06stream\x18\x02 \x01(\tR\x06stream\"\xc2\x01\n" +

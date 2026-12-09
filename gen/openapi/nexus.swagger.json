@@ -22,6 +22,9 @@
       "name": "RoutingService"
     },
     {
+      "name": "ShareService"
+    },
+    {
       "name": "TerminalService"
     },
     {
@@ -137,6 +140,72 @@
         ]
       }
     },
+    "/nexus.v1.AgentService/ListQuestions": {
+      "post": {
+        "summary": "ListQuestions lists pending questions on this daemon (R139, I5\nC1): the owner's own questions plus remote notices this daemon\nhas received. The CLI's file listing stays as the fallback when\nthe daemon is down.",
+        "operationId": "AgentService_ListQuestions",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListQuestionsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListQuestionsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
+    "/nexus.v1.AgentService/NotifyQuestion": {
+      "post": {
+        "summary": "NotifyQuestion delivers a question asked on another device to\nthis daemon (R139, I5 C1, m8 push). It is the daemon-to-daemon\nform of the roster-notice dial-out pattern (doc.go ask_human):\nthe asking daemon dials each roster member best-effort, and the\nreceiving daemon fans the notice out to its own WatchQuestions\nsubscribers and logs it. The notice carries no authority — the\nquestion still lives on the asking daemon, and answering it\ndials AnswerQuestion there. Admission is roster membership,\nenforced by the QUIC control-plane dispatcher before this RPC\nis served.",
+        "operationId": "AgentService_NotifyQuestion",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1NotifyQuestionResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1NotifyQuestionRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
     "/nexus.v1.AgentService/SubmitTask": {
       "post": {
         "summary": "SubmitTask starts a long task.",
@@ -204,6 +273,48 @@
             "required": true,
             "schema": {
               "$ref": "#/definitions/v1TaskEventsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "AgentService"
+        ]
+      }
+    },
+    "/nexus.v1.AgentService/WatchQuestions": {
+      "post": {
+        "summary": "WatchQuestions streams question events as they happen (R139, I5\nC1): on subscribe it replays every currently pending question,\nthen pushes each new question (asked), each remote notice\n(notice), and each answer (answered) immediately — subscribers\nnever poll. This is the push/event-stream mechanism C2 consumes\nread-only for the console; no second channel exists.",
+        "operationId": "AgentService_WatchQuestions",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1WatchQuestionsResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1WatchQuestionsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1WatchQuestionsRequest"
             }
           }
         ],
@@ -956,6 +1067,313 @@
         ]
       }
     },
+    "/nexus.v1.ShareService/ConsumeShare": {
+      "post": {
+        "summary": "ConsumeShare consumes one use of a share (R73/R160). The data\nplane calls it on the ORIGIN daemon before opening: a guest\ndaemon that dials the target itself (the R78 viewer proxy) calls\nthis first, so the use is counted where the share lives even\nwhen the bytes never pass through the origin's OpenShare.\nResolving is free; consuming is the act that counts.",
+        "operationId": "ShareService_ConsumeShare",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ConsumeShareResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ConsumeShareRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/CreateShare": {
+      "post": {
+        "summary": "CreateShare creates a share on this device.",
+        "operationId": "ShareService_CreateShare",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1CreateShareResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1CreateShareRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/DiscoverDesktop": {
+      "post": {
+        "summary": "DiscoverDesktop finds VNC/RDP servers listening on this device\n(R77): a TCP probe of 5900 (VNC, RFB banner read) and 3389\n(RDP, connect only). Publishing is the existing PublishService;\nthis RPC only reports what is there and whether it is already\npublished. A device with no server reports an empty list — the\nRPC never pretends a server exists.",
+        "operationId": "ShareService_DiscoverDesktop",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1DiscoverDesktopResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1DiscoverDesktopRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/FetchShareFileChunk": {
+      "post": {
+        "summary": "FetchShareFileChunk downloads one chunk of a file share (R73).\nOne call consumes one use. Chunks are capped at 1 MiB.",
+        "operationId": "ShareService_FetchShareFileChunk",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1FetchShareFileChunkResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1FetchShareFileChunkRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/ListShareFiles": {
+      "post": {
+        "summary": "ListShareFiles lists a file share's directory (R73). Browsing\ndoes not consume a use; downloading does.",
+        "operationId": "ShareService_ListShareFiles",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListShareFilesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListShareFilesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/ListShares": {
+      "post": {
+        "summary": "ListShares lists this device's shares (no tokens).",
+        "operationId": "ShareService_ListShares",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListSharesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListSharesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/OpenShare": {
+      "post": {
+        "summary": "OpenShare opens a byte stream to a tcp/http share's target\n(R160/R161 CLI guest). The first message carries the token; later\nmessages carry upstream bytes. Read-only shares drop upstream\nbytes (VNC shares pass the RFB-aware filter instead, so the\nviewer handshake still works). The stream opens only when the\nshare is usable; opening consumes one use.",
+        "operationId": "ShareService_OpenShare",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1OpenShareResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1OpenShareResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": " (streaming inputs)",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1OpenShareRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/ResolveShare": {
+      "post": {
+        "summary": "ResolveShare resolves a token to its share plus the three-tier\nguest guidance (R161): a browser path, a `nexus connect --share`\ncommand, and a native-client hint. It fans out to roster\nmembers, so a guest daemon can resolve a share created on any\ndevice. Resolving does not consume a use; opening the data\nplane does (one use per guest session).",
+        "operationId": "ShareService_ResolveShare",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ResolveShareResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ResolveShareRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
+    "/nexus.v1.ShareService/RevokeShare": {
+      "post": {
+        "summary": "RevokeShare revokes a share by id.",
+        "operationId": "ShareService_RevokeShare",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RevokeShareResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RevokeShareRequest"
+            }
+          }
+        ],
+        "tags": [
+          "ShareService"
+        ]
+      }
+    },
     "/nexus.v1.TerminalService/Attach": {
       "post": {
         "summary": "Attach streams a session both ways: client stdin / resize in,\nsession output out. Each attached client is isolated (R08).",
@@ -1476,6 +1894,10 @@
         },
         "answer": {
           "type": "string"
+        },
+        "device": {
+          "type": "string",
+          "description": "I5 C1: the device that asked, for answering a remote notice\n(ListQuestions shows it as origin_device). Empty means \"this\ndevice\"; a remote device is dialled over the control plane and\nthe answer lands where the waiter is listening."
         }
       }
     },
@@ -1534,6 +1956,14 @@
         "rows": {
           "type": "integer",
           "format": "int32"
+        },
+        "device": {
+          "type": "string",
+          "description": "device names the owning device (I5 C1, terminal shares): empty\nmeans this device; a remote device attaches through this\ndaemon's terminal Manager (remote ref, re-dial on drop, same as\n`nexus run \u003cdevice\u003e`). Unknown device -\u003e NotFound."
+        },
+        "readOnly": {
+          "type": "boolean",
+          "description": "read_only attaches without input (I5 C1, R73 terminal shares):\nstdin frames and resizes are ignored server-side, so a guest\ncan watch but never type. It does not change what the session\nshows."
         }
       }
     },
@@ -1595,6 +2025,87 @@
     "v1CloseSessionResponse": {
       "type": "object"
     },
+    "v1ConsumeShareRequest": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        }
+      }
+    },
+    "v1ConsumeShareResponse": {
+      "type": "object",
+      "properties": {
+        "share": {
+          "$ref": "#/definitions/v1Share",
+          "title": "after consuming (uses incremented)"
+        }
+      }
+    },
+    "v1CreateShareRequest": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "title": "file | http | terminal | tcp"
+        },
+        "target": {
+          "type": "string"
+        },
+        "ttlSeconds": {
+          "type": "string",
+          "format": "int64",
+          "title": "0 = never expires by time"
+        },
+        "maxUses": {
+          "type": "string",
+          "format": "int64",
+          "title": "0 = unlimited uses"
+        },
+        "readWrite": {
+          "type": "boolean",
+          "description": "read_write opts out of the default: shares are read-only unless\nthe creator asks otherwise (proto3 bools default false, so the\nsafe default is the field's absence)."
+        }
+      }
+    },
+    "v1CreateShareResponse": {
+      "type": "object",
+      "properties": {
+        "share": {
+          "$ref": "#/definitions/v1Share"
+        },
+        "token": {
+          "type": "string",
+          "title": "shown once, never stored in clear next to the share"
+        }
+      }
+    },
+    "v1DesktopServer": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "title": "vnc | rdp"
+        },
+        "port": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "banner": {
+          "type": "string",
+          "title": "VNC: the RFB version banner, e.g. \"RFB 003.008\"; RDP: \"\" (connect only)"
+        },
+        "published": {
+          "type": "boolean",
+          "title": "already published as a service on this device"
+        },
+        "serviceName": {
+          "type": "string",
+          "title": "published service name, when published"
+        }
+      },
+      "description": "DesktopServer is one discovered remote-desktop server (R77)."
+    },
     "v1Device": {
       "type": "object",
       "properties": {
@@ -1652,6 +2163,21 @@
         },
         "error": {
           "type": "string"
+        }
+      }
+    },
+    "v1DiscoverDesktopRequest": {
+      "type": "object"
+    },
+    "v1DiscoverDesktopResponse": {
+      "type": "object",
+      "properties": {
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1DesktopServer"
+          }
         }
       }
     },
@@ -1792,6 +2318,39 @@
           "title": "direct | relay | transit | blocked"
         },
         "rttMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      }
+    },
+    "v1FetchShareFileChunkRequest": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "relPath": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "string",
+          "format": "int64"
+        },
+        "length": {
+          "type": "string",
+          "format": "int64",
+          "title": "capped at 1 MiB by the server"
+        }
+      }
+    },
+    "v1FetchShareFileChunkResponse": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string",
+          "format": "byte"
+        },
+        "totalSize": {
           "type": "string",
           "format": "int64"
         }
@@ -2081,6 +2640,21 @@
         }
       }
     },
+    "v1ListQuestionsRequest": {
+      "type": "object"
+    },
+    "v1ListQuestionsResponse": {
+      "type": "object",
+      "properties": {
+        "questions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1QuestionInfo"
+          }
+        }
+      }
+    },
     "v1ListRelaysRequest": {
       "type": "object"
     },
@@ -2160,6 +2734,56 @@
         }
       }
     },
+    "v1ListShareFilesRequest": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "relPath": {
+          "type": "string",
+          "title": "\"\" = the share root; never escapes it"
+        }
+      }
+    },
+    "v1ListShareFilesResponse": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1ShareFileEntry"
+          }
+        }
+      }
+    },
+    "v1ListSharesRequest": {
+      "type": "object"
+    },
+    "v1ListSharesResponse": {
+      "type": "object",
+      "properties": {
+        "shares": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Share"
+          }
+        }
+      }
+    },
+    "v1NotifyQuestionRequest": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "$ref": "#/definitions/v1QuestionInfo"
+        }
+      }
+    },
+    "v1NotifyQuestionResponse": {
+      "type": "object"
+    },
     "v1OpenSessionRequest": {
       "type": "object",
       "properties": {
@@ -2176,6 +2800,30 @@
       "properties": {
         "sessionId": {
           "type": "string"
+        }
+      }
+    },
+    "v1OpenShareRequest": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string",
+          "title": "first message only"
+        },
+        "data": {
+          "type": "string",
+          "format": "byte",
+          "title": "upstream bytes (empty on the first message)"
+        }
+      }
+    },
+    "v1OpenShareResponse": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string",
+          "format": "byte",
+          "title": "downstream bytes"
         }
       }
     },
@@ -2237,6 +2885,48 @@
     },
     "v1PutSecretResponse": {
       "type": "object"
+    },
+    "v1QuestionInfo": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "title": "confirm | single | multi | text"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "title": "pending | answered"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "createdAtUnix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "originDevice": {
+          "type": "string"
+        },
+        "remote": {
+          "type": "boolean"
+        }
+      },
+      "description": "QuestionInfo is one pending (or answered) question, as listed or\nstreamed (R139, I5 C1). origin_device is the device that asked;\nremote is true when this daemon only holds a notice of a question\nowned by another daemon (answering dials AnswerQuestion there)."
     },
     "v1RelayStatus": {
       "type": "object",
@@ -2310,6 +3000,37 @@
         }
       }
     },
+    "v1ResolveShareRequest": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        }
+      }
+    },
+    "v1ResolveShareResponse": {
+      "type": "object",
+      "properties": {
+        "share": {
+          "$ref": "#/definitions/v1Share"
+        },
+        "originDevice": {
+          "type": "string"
+        },
+        "browserPath": {
+          "type": "string",
+          "description": "browser_path is the guest-console path on the caller's own\ndaemon (prefix it with the guest console's origin), e.g.\n\"/#/share/\u003ctoken\u003e\"."
+        },
+        "connectCommand": {
+          "type": "string",
+          "description": "connect_command is the tier-2 CLI guest command, e.g.\n\"nexus connect --share \u003ctoken\u003e\"."
+        },
+        "nativeHint": {
+          "type": "string",
+          "description": "native_hint is the tier-3 native-client guidance, e.g. for VNC\n\"point a VNC viewer at 127.0.0.1:15900 after running:\nnexus connect --share \u003ctoken\u003e --listen 127.0.0.1:15900\"."
+        }
+      }
+    },
     "v1RevokeRequest": {
       "type": "object",
       "properties": {
@@ -2337,6 +3058,17 @@
       }
     },
     "v1RevokeServiceResponse": {
+      "type": "object"
+    },
+    "v1RevokeShareRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "v1RevokeShareResponse": {
       "type": "object"
     },
     "v1RollbackPolicyRequest": {
@@ -2518,6 +3250,68 @@
         "version": {
           "type": "string",
           "format": "uint64"
+        }
+      }
+    },
+    "v1Share": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "title": "file | http | terminal | tcp"
+        },
+        "target": {
+          "type": "string",
+          "title": "file: absolute path; http/tcp: service name; terminal: \u003cdevice\u003e/\u003csession-id\u003e"
+        },
+        "device": {
+          "type": "string",
+          "title": "origin device name"
+        },
+        "ttlSeconds": {
+          "type": "string",
+          "format": "int64"
+        },
+        "maxUses": {
+          "type": "string",
+          "format": "int64"
+        },
+        "uses": {
+          "type": "string",
+          "format": "int64"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "createdAtUnix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "expiresAtUnix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "description": "Share is one temporary share. expires_at_unix is 0 when the share\nnever expires by time; max_uses is 0 when uses are unlimited.\nstatus is active | expired | exhausted | revoked."
+    },
+    "v1ShareFileEntry": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "isDir": {
+          "type": "boolean"
+        },
+        "size": {
+          "type": "string",
+          "format": "int64"
         }
       }
     },
@@ -2737,6 +3531,21 @@
         "UPGRADE_STATE_ROLLING_BACK"
       ],
       "default": "UPGRADE_STATE_UNSPECIFIED"
+    },
+    "v1WatchQuestionsRequest": {
+      "type": "object"
+    },
+    "v1WatchQuestionsResponse": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "$ref": "#/definitions/v1QuestionInfo"
+        },
+        "event": {
+          "type": "string",
+          "title": "asked | answered | notice"
+        }
+      }
     }
   }
 }

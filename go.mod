@@ -6,6 +6,7 @@ toolchain go1.26.12
 
 require (
 	connectrpc.com/connect v1.18.1
+	github.com/coder/websocket v1.8.12
 	github.com/creack/pty v1.1.24
 	github.com/metacubex/mihomo v1.19.34
 	github.com/quic-go/quic-go v0.54.0
@@ -24,7 +25,6 @@ require (
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
 	github.com/bodgit/plumbing v1.3.0 // indirect
 	github.com/bodgit/windows v1.0.1 // indirect
-	github.com/coder/websocket v1.8.12 // indirect
 	github.com/coreos/go-iptables v0.8.0 // indirect
 	github.com/dlclark/regexp2 v1.12.0 // indirect
 	github.com/dunglas/httpsfv v1.0.2 // indirect

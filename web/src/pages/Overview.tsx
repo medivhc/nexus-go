@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Device, Path, Service } from "../gen/nexus/v1/common_pb.js";
+import type { QuestionInfo } from "../gen/nexus/v1/agent_pb.js";
 import { useApi } from "../api/context.js";
 import {
   CardTitle,
@@ -8,8 +9,11 @@ import {
   ErrorBox,
   GlassCard,
   GhostButton,
+  PrimaryButton,
   Spinner,
   StatusDot,
+  errMsg,
+  inputClass,
   useLoad,
 } from "../components/ui.js";
 import {
@@ -104,6 +108,128 @@ function Topology({
         );
       })}
     </svg>
+  );
+}
+
+// QuestionsCard: pending ask_human questions (R139, I5 C1, m8
+// push). The list loads once, then the WatchQuestions stream
+// pushes each new question, notice, and answer live — the console
+// never polls. A remote notice (from another device) is answered
+// on its origin device; the answer still lands where the waiter
+// is listening. A question is data only, never an authorization.
+function QuestionsCard() {
+  const { api } = useApi();
+  const [questions, setQuestions] = useState<QuestionInfo[]>([]);
+  const [streamError, setStreamError] = useState("");
+  const [textAnswer, setTextAnswer] = useState<Record<string, string>>({});
+  const [answering, setAnswering] = useState<string | null>(null);
+  const [answerError, setAnswerError] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .listQuestions()
+      .then((qs) => {
+        if (alive) setQuestions(qs.filter((q) => q.status === "pending"));
+      })
+      .catch((e: unknown) => {
+        if (alive) setStreamError(errMsg(e));
+      });
+    api
+      .watchQuestions((event, q) => {
+        if (!alive) return;
+        setQuestions((prev) => {
+          if (event === "answered") return prev.filter((x) => x.id !== q.id);
+          if (prev.some((x) => x.id === q.id)) return prev;
+          return [...prev, q];
+        });
+      })
+      .catch((e: unknown) => {
+        if (alive) setStreamError(`问题推送断开：${errMsg(e)}（刷新页面重连）`);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api]);
+
+  const answer = async (q: QuestionInfo, value: string) => {
+    setAnswering(q.id);
+    setAnswerError("");
+    try {
+      await api.answerQuestion(q.id, value, q.remote ? q.originDevice : "");
+      setQuestions((prev) => prev.filter((x) => x.id !== q.id));
+    } catch (e) {
+      setAnswerError(errMsg(e));
+    } finally {
+      setAnswering(null);
+    }
+  };
+
+  return (
+    <GlassCard>
+      <CardTitle right={<Chip tone={questions.length > 0 ? "amber" : "green"}>
+        {questions.length > 0 ? `${questions.length} 个待回答` : "无待回答"}
+      </Chip>}>
+        待回答的问题
+        <span className="block text-xs font-normal text-slate-400">
+          代理向主人提问（ask_human）——实时推送，收到即显示
+        </span>
+      </CardTitle>
+      <div className="px-5 pb-4">
+        {streamError && <p className="mb-2 text-sm text-amber-300">{streamError}</p>}
+        {answerError && <p className="mb-2 text-sm text-red-300">回答失败：{answerError}</p>}
+        {questions.length === 0 ? (
+          <EmptyState text="暂无待回答的问题" />
+        ) : (
+          <ul className="divide-y divide-white/5">
+            {questions.map((q) => (
+              <li key={q.id} className="py-3">
+                <p className="text-[15px] text-slate-100">{q.question}</p>
+                <p className="mt-1 font-mono text-xs text-slate-500">
+                  {q.id} · {q.kind}
+                  {q.taskId ? ` · ${q.taskId}` : ""}
+                  {q.remote ? ` · 来自 ${q.originDevice}` : ""}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {q.options.length > 0 ? (
+                    q.options.map((opt) => (
+                      <button
+                        key={opt}
+                        className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/10 disabled:opacity-50"
+                        disabled={answering === q.id}
+                        onClick={() => answer(q, opt)}
+                      >
+                        {opt}
+                      </button>
+                    ))
+                  ) : (
+                    <>
+                      <input
+                        className={`${inputClass} w-64`}
+                        value={textAnswer[q.id] ?? ""}
+                        onChange={(e) =>
+                          setTextAnswer((prev) => ({ ...prev, [q.id]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") answer(q, textAnswer[q.id] ?? "");
+                        }}
+                        placeholder="输入答案…"
+                      />
+                      <PrimaryButton
+                        onClick={() => answer(q, textAnswer[q.id] ?? "")}
+                        disabled={answering === q.id}
+                      >
+                        回答
+                      </PrimaryButton>
+                    </>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </GlassCard>
   );
 }
 
@@ -356,6 +482,8 @@ export function Overview() {
           </div>
         </GlassCard>
       </div>
+
+      <QuestionsCard />
 
       {/* Bottom banner: only the first warn/fail check, only itself. */}
       {reportLoad.data && firstWarning && (

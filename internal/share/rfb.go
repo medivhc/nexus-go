@@ -1,0 +1,339 @@
+package share
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+// RFBFilter is the read-only filter for VNC shares (R160): it passes
+// the RFB handshake through untouched, then drops client input
+// messages (KeyEvent, PointerEvent, ClientCutText) while passing
+// display messages (SetPixelFormat, SetEncodings,
+// FramebufferUpdateRequest). The filtering happens on the Nexus side,
+// never in the viewer: a guest that speaks raw RFB to the proxy
+// still cannot type.
+//
+// The filter is a small handshake state machine fed from both
+// directions: it must see the server's security list to know how
+// long the client's selection is, and the server's SecurityResult
+// to know when ClientInit follows. Only RFB 3.7/3.8 with security
+// types None (1) and VNC-Auth (2) are supported; any other security
+// type fails closed (the connection is refused) rather than letting
+// input through unparsed. Owner (read-write) viewing never uses a
+// filter.
+//
+// A filter is used by one connection only and is not safe for
+// concurrent use: the pump calls Client and Server from its two
+// pump goroutines, so the caller serialises them with a mutex (the
+// pump in internal/control owns that lock).
+type RFBFilter struct {
+	// state is the handshake state; stTyped means the filter is
+	// active on client messages.
+	state rfbState
+	// verMinor is 7 or 8, from the client's version string.
+	verMinor int
+	// secType is the client's selected security type.
+	secType byte
+	// secLeft is the bytes still needed for the server's security
+	// list (3.8: 1 + count, read in two steps via secCount).
+	secCount int
+	// initLeft is the bytes still needed for the server's ServerInit
+	// (24 + 4 + name, read in three steps).
+	initName int
+	// msgType/msgNeed track one typed client message in flight.
+	msgType byte
+	msgNeed int // total bytes of the message once known, 0 = unknown yet
+	msgBuf  []byte
+
+	cpend []byte // unprocessed client bytes
+	spend []byte // unprocessed server bytes
+}
+
+type rfbState int
+
+const (
+	stClientVersion rfbState = iota
+	stServerSecList
+	stClientSecSel
+	stServerChallenge
+	stClientResponse
+	stServerSecResult
+	stClientInit
+	stServerInit
+	stTyped
+	stDead // auth failed; pass through, the connection is dying
+)
+
+// ErrUnsupportedSecurity is returned when the handshake takes a path
+// the filter cannot parse (unknown RFB version, unknown security
+// type). The connection must be closed: a read-only share cannot let
+// unparsed bytes through.
+var ErrUnsupportedSecurity = errors.New("share: unsupported RFB security handshake (read-only view needs RFB 3.7/3.8 with None or VNC-Auth)")
+
+// NewRFBFilter returns a filter in its initial state.
+func NewRFBFilter() *RFBFilter { return &RFBFilter{state: stClientVersion} }
+
+// Client feeds client->server bytes and returns the bytes safe to
+// forward (possibly empty while a message is buffered, possibly
+// shorter than the input when input messages were dropped).
+func (f *RFBFilter) Client(p []byte) ([]byte, error) {
+	f.cpend = append(f.cpend, p...)
+	out, err := f.process()
+	if err != nil {
+		return nil, err
+	}
+	return out.client, nil
+}
+
+// Server feeds server->client bytes and returns the bytes safe to
+// forward.
+func (f *RFBFilter) Server(p []byte) ([]byte, error) {
+	f.spend = append(f.spend, p...)
+	out, err := f.process()
+	if err != nil {
+		return nil, err
+	}
+	return out.server, nil
+}
+
+type rfbOut struct {
+	client []byte
+	server []byte
+}
+
+// process advances the state machine as far as the buffered bytes
+// allow. It loops because one feed can complete several states
+// (a pipelining client) — but RFB is lockstep in practice, so the
+// loop normally runs once.
+func (f *RFBFilter) process() (rfbOut, error) {
+	var out rfbOut
+	for {
+		progress := false
+		switch f.state {
+		case stClientVersion:
+			// The server speaks first in RFB: its version banner
+			// arrives on connect, before the client's version.
+			// Holding the banner until the client version arrives
+			// deadlocks a real client (it waits for the banner
+			// before sending its version) — observed live
+			// 2026-12-10 against a real VNC server, which the
+			// unit tests never caught because the fake server
+			// waits for the client's version instead. Emit
+			// server bytes as they arrive; the state still only
+			// advances on the client's version.
+			if len(f.spend) > 0 {
+				out.server = append(out.server, f.spend...)
+				f.spend = nil
+				progress = true
+			}
+			if len(f.cpend) < 12 {
+				return out, nil
+			}
+			ver := string(f.cpend[:12])
+			// "RFB 003.008\n": R F B SP 0 0 3 . 0 0 8 LF.
+			if len(ver) != 12 || ver[:4] != "RFB " || ver[7] != '.' {
+				return out, fmt.Errorf("%w: bad version banner %q", ErrUnsupportedSecurity, ver)
+			}
+			switch ver[10] {
+			case '7':
+				f.verMinor = 7
+			case '8':
+				f.verMinor = 8
+			default:
+				return out, fmt.Errorf("%w: RFB 3.%c", ErrUnsupportedSecurity, ver[10])
+			}
+			out.client = append(out.client, f.cpend[:12]...)
+			f.cpend = f.cpend[12:]
+			f.state = stServerSecList
+			progress = true
+		case stServerSecList:
+			if f.verMinor == 7 {
+				if len(f.spend) < 4 {
+					return out, nil
+				}
+				out.server = append(out.server, f.spend[:4]...)
+				f.spend = f.spend[4:]
+				f.state = stClientSecSel
+				progress = true
+			} else {
+				if len(f.spend) < 1 {
+					return out, nil
+				}
+				f.secCount = int(f.spend[0])
+				if f.secCount == 0 {
+					return out, fmt.Errorf("%w: server offers no security type", ErrUnsupportedSecurity)
+				}
+				if len(f.spend) < 1+f.secCount {
+					return out, nil
+				}
+				out.server = append(out.server, f.spend[:1+f.secCount]...)
+				f.spend = f.spend[1+f.secCount:]
+				f.state = stClientSecSel
+				progress = true
+			}
+		case stClientSecSel:
+			if len(f.cpend) < 1 {
+				return out, nil
+			}
+			f.secType = f.cpend[0]
+			out.client = append(out.client, f.cpend[0])
+			f.cpend = f.cpend[1:]
+			switch f.secType {
+			case 1:
+				f.state = stServerSecResult
+			case 2:
+				f.state = stServerChallenge
+			default:
+				return out, fmt.Errorf("%w: security type %d", ErrUnsupportedSecurity, f.secType)
+			}
+			progress = true
+		case stServerChallenge:
+			if len(f.spend) < 16 {
+				return out, nil
+			}
+			out.server = append(out.server, f.spend[:16]...)
+			f.spend = f.spend[16:]
+			f.state = stClientResponse
+			progress = true
+		case stClientResponse:
+			if len(f.cpend) < 16 {
+				return out, nil
+			}
+			out.client = append(out.client, f.cpend[:16]...)
+			f.cpend = f.cpend[16:]
+			f.state = stServerSecResult
+			progress = true
+		case stServerSecResult:
+			if len(f.spend) < 4 {
+				return out, nil
+			}
+			out.server = append(out.server, f.spend[:4]...)
+			ok := binary.BigEndian.Uint32(f.spend[:4]) == 0
+			f.spend = f.spend[4:]
+			if ok {
+				f.state = stClientInit
+			} else {
+				f.state = stDead
+			}
+			progress = true
+		case stClientInit:
+			if len(f.cpend) < 1 {
+				return out, nil
+			}
+			out.client = append(out.client, f.cpend[0])
+			f.cpend = f.cpend[1:]
+			f.state = stServerInit
+			f.initName = -1
+			progress = true
+		case stServerInit:
+			// 24 fixed bytes, then a 4-byte name length, then the name.
+			if f.initName < 0 {
+				if len(f.spend) < 28 {
+					return out, nil
+				}
+				f.initName = int(binary.BigEndian.Uint32(f.spend[24:28]))
+				out.server = append(out.server, f.spend[:28]...)
+				f.spend = f.spend[28:]
+				progress = true
+			} else {
+				if len(f.spend) < f.initName {
+					return out, nil
+				}
+				out.server = append(out.server, f.spend[:f.initName]...)
+				f.spend = f.spend[f.initName:]
+				f.state = stTyped
+				progress = true
+			}
+		case stTyped:
+			// Server bytes pass through untouched.
+			if len(f.spend) > 0 {
+				out.server = append(out.server, f.spend...)
+				f.spend = nil
+				progress = true
+			}
+			// Client bytes are parsed message by message. The
+			// condition also fires on a buffered partial message:
+			// one feed can carry several messages, and the second
+			// must not wait for the next feed to be forwarded.
+			if len(f.cpend) > 0 || len(f.msgBuf) > 0 {
+				consumed, emit, err := f.parseTyped()
+				if err != nil {
+					return out, err
+				}
+				if consumed == 0 {
+					return out, nil // need more bytes for this message
+				}
+				out.client = append(out.client, emit...)
+				progress = true
+			}
+		case stDead:
+			if len(f.cpend) > 0 {
+				out.client = append(out.client, f.cpend...)
+				f.cpend = nil
+				progress = true
+			}
+			if len(f.spend) > 0 {
+				out.server = append(out.server, f.spend...)
+				f.spend = nil
+				progress = true
+			}
+		}
+		if !progress {
+			return out, nil
+		}
+	}
+}
+
+// parseTyped consumes one complete client message from f.cpend when
+// enough bytes are buffered. It returns (consumed, emit): emit is
+// empty for a dropped input message. consumed 0 means "need more
+// bytes" — the partial message stays buffered in f.msgBuf.
+func (f *RFBFilter) parseTyped() (int, []byte, error) {
+	f.msgBuf = append(f.msgBuf, f.cpend...)
+	f.cpend = nil
+	if len(f.msgBuf) == 0 {
+		return 0, nil, nil
+	}
+	t := f.msgBuf[0]
+	// Learn the total length once enough header bytes are present.
+	if f.msgNeed == 0 {
+		f.msgType = t
+		switch t {
+		case 0: // SetPixelFormat: 20 bytes
+			f.msgNeed = 20
+		case 2: // SetEncodings: 4 + 4*count
+			if len(f.msgBuf) < 4 {
+				return 0, nil, nil
+			}
+			f.msgNeed = 4 + 4*int(binary.BigEndian.Uint16(f.msgBuf[2:4]))
+		case 3: // FramebufferUpdateRequest: 10 bytes
+			f.msgNeed = 10
+		case 4: // KeyEvent: 8 bytes
+			f.msgNeed = 8
+		case 5: // PointerEvent: 6 bytes
+			f.msgNeed = 6
+		case 6: // ClientCutText: 8 + length
+			if len(f.msgBuf) < 8 {
+				return 0, nil, nil
+			}
+			f.msgNeed = 8 + int(binary.BigEndian.Uint32(f.msgBuf[4:8]))
+		default:
+			return 0, nil, fmt.Errorf("share: unknown RFB client message type %d (read-only view refuses unparsable input)", t)
+		}
+	}
+	if len(f.msgBuf) < f.msgNeed {
+		return 0, nil, nil
+	}
+	msg := f.msgBuf[:f.msgNeed]
+	f.msgBuf = f.msgBuf[f.msgNeed:]
+	need := f.msgNeed
+	f.msgNeed = 0
+	switch f.msgType {
+	case 4, 5, 6:
+		// Input: dropped, never forwarded.
+		return need, nil, nil
+	default:
+		return need, msg, nil
+	}
+}

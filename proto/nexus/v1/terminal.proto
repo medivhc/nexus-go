@@ -51,6 +51,16 @@ message AttachRequest {
   bytes stdin = 2;
   int32 cols = 3;
   int32 rows = 4;
+  // device names the owning device (I5 C1, terminal shares): empty
+  // means this device; a remote device attaches through this
+  // daemon's terminal Manager (remote ref, re-dial on drop, same as
+  // `nexus run <device>`). Unknown device -> NotFound.
+  string device = 5;
+  // read_only attaches without input (I5 C1, R73 terminal shares):
+  // stdin frames and resizes are ignored server-side, so a guest
+  // can watch but never type. It does not change what the session
+  // shows.
+  bool read_only = 6;
 }
 
 message AttachResponse {
