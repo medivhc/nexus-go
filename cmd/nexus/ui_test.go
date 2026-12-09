@@ -152,6 +152,81 @@ func TestUIBrowserFailureFallsBack(t *testing.T) {
 	}
 }
 
+func TestUIDaemonArgs(t *testing.T) {
+	if got := uiDaemonArgs(""); len(got) != 1 || got[0] != "daemon" {
+		t.Fatalf("uiDaemonArgs(\"\") = %q, want [daemon] (bare daemon inherits the configured address)", got)
+	}
+	if got := uiDaemonArgs(":14433"); len(got) != 3 || got[0] != "daemon" || got[1] != "--listen" || got[2] != ":14433" {
+		t.Fatalf("uiDaemonArgs(\":14433\") = %q, want [daemon --listen :14433]", got)
+	}
+}
+
+// fakeDaemonStarter returns a uiStartDaemon double that records the
+// listen value it was given and stands in a fake daemon: a live
+// loopback listener + daemon.json + loopback token, exactly what a
+// real start would produce. The pid in daemon.json is the pid the
+// starter returns, so ui can tell this daemon is the one it
+// started.
+func fakeDaemonStarter(t *testing.T, home string, gotListen *string) func(string) (int, error) {
+	t.Helper()
+	return func(listen string) (int, error) {
+		*gotListen = listen
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		// Keep the server alive for the rest of the test.
+		t.Cleanup(srv.Close)
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		raw, err := json.Marshal(map[string]any{"control_addr": addr, "pid": 424242})
+		if err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(filepath.Join(home, "daemon.json"), raw, 0o644); err != nil {
+			return 0, err
+		}
+		token, err := control.GenerateLoopbackToken()
+		if err != nil {
+			return 0, err
+		}
+		if err := control.WriteLoopbackToken(home, token); err != nil {
+			return 0, err
+		}
+		return 424242, nil
+	}
+}
+
+// TestUIStartsDaemonWithoutListenFlag: with no --listen, ui must
+// hand the starter an empty listen — the starter then launches a
+// bare `nexus daemon`, which inherits the configured address
+// (listen.json / roster / :4433, C4b) instead of ui forcing the
+// :4433 default past it. (The end-to-end leg — a real ui-started
+// daemon landing on the init-recorded port — is verified by hand
+// with a built binary; see the C4c report.)
+func TestUIStartsDaemonWithoutListenFlag(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("NEXUS_HOME", home)
+	var gotListen string
+	started := 0
+	stubUI(t, func(string) error { return nil }, func(listen string) (int, error) {
+		started++
+		return fakeDaemonStarter(t, home, &gotListen)(listen)
+	})
+	var runErr error
+	out := captureStdout(t, func() { runErr = runUI([]string{"--no-browser"}) })
+	if runErr != nil {
+		t.Fatalf("runUI with daemon start: %v\n%s", runErr, out)
+	}
+	if started != 1 {
+		t.Fatalf("daemon starter called %d times, want 1", started)
+	}
+	if gotListen != "" {
+		t.Fatalf("daemon starter got listen %q, want \"\" (no --listen flag, so the daemon inherits the configured address)", gotListen)
+	}
+	if !strings.Contains(out, "daemon: started (control plane ") {
+		t.Fatalf("output missing 'daemon: started':\n%s", out)
+	}
+}
+
 func TestUIStartsDaemonWhenDown(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("NEXUS_HOME", home)
