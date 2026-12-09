@@ -212,6 +212,22 @@ func ValidateRule(r Rule) error {
 			return fmt.Errorf("routing: --domain-exact cannot be combined with a wildcard domain %q", r.Domain)
 		}
 	}
+	if r.App != "" {
+		// The app is rendered into a mihomo PROCESS-NAME / AND
+		// rule line, which is comma- and parenthesis-delimited:
+		// those bytes would break the render (a '/' could never
+		// match either — mihomo compares against the executable
+		// basename). Fail fast here instead of storing a rule
+		// that silently does nothing.
+		for _, c := range r.App {
+			if c == ',' || c == '(' || c == ')' || c == '/' || c == '\\' || c < ' ' || c == 0x7f {
+				return fmt.Errorf("routing: bad rule app %q (must be a process executable basename: no commas, parens, slashes or control characters)", r.App)
+			}
+		}
+		if strings.TrimSpace(r.App) != r.App {
+			return fmt.Errorf("routing: bad rule app %q (no surrounding spaces)", r.App)
+		}
+	}
 	if r.CIDR != "" {
 		if _, err := netip.ParsePrefix(r.CIDR); err != nil {
 			return fmt.Errorf("routing: bad rule CIDR %q: %w", r.CIDR, err)
@@ -794,14 +810,27 @@ func (e *Engine) Simulate(r Rule) (SimulateImpact, error) {
 		return "direct (built-in default)"
 	}
 	var impact SimulateImpact
+	// Replace scenario (m7, fix-i4-review1): SetRule replaces the
+	// existing rule with the same selector, so the candidate
+	// supersedes it — the old rule is dropped from the comparison
+	// set before both the Affected computation and the Shadowed
+	// check. Without this the old rule sorts before the candidate
+	// and both shadows it and hides the decision change (MatchRule
+	// returns the old rule, so before == after).
+	effective := make([]Rule, 0, len(rules))
+	for _, old := range rules {
+		if !sameSelector(old, r) {
+			effective = append(effective, old)
+		}
+	}
 	for _, dst := range samples {
 		before := decide(rules, dst)
-		after := decide(append(append([]Rule(nil), rules...), r), dst)
+		after := decide(append(append([]Rule(nil), effective...), r), dst)
 		if before != after {
 			impact.Affected = append(impact.Affected, fmt.Sprintf("%s: %s -> %s", dst, before, after))
 		}
 	}
-	sorted := sortRules(append(append([]Rule(nil), rules...), r))
+	sorted := sortRules(append(append([]Rule(nil), effective...), r))
 	for i, x := range sorted {
 		if sameSelector(x, r) {
 			for j := 0; j < i; j++ {
@@ -813,7 +842,7 @@ func (e *Engine) Simulate(r Rule) (SimulateImpact, error) {
 			break
 		}
 	}
-	for _, old := range rules {
+	for _, old := range effective {
 		if subsumes(r, old) {
 			impact.Shadows = append(impact.Shadows, fmt.Sprintf("%+v", ruleShort(old)))
 		}
@@ -944,6 +973,24 @@ func (e *Engine) noteRoster(roster []core.Device) {
 	for _, t := range f.Entries {
 		known[t.Name] = true
 	}
+	// A name that reappears in the roster clears its tombstone
+	// (m4, fix-i4-review1): the device is back — a re-join under
+	// the same name, or a new device reusing it — and the "was
+	// removed" note would be a lie about a live device. The
+	// comparison is case-insensitive, matching lookupTombstone.
+	presentFold := make(map[string]bool, len(present))
+	for name := range present {
+		presentFold[strings.ToLower(name)] = true
+	}
+	kept := f.Entries[:0]
+	for _, t := range f.Entries {
+		if presentFold[strings.ToLower(t.Name)] {
+			changed = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	f.Entries = kept
 	for name, hexPeer := range f.Seen {
 		if present[name] || known[name] {
 			continue

@@ -195,3 +195,46 @@ func TestRecoverRootOnFreshDevice(t *testing.T) {
 	}
 	_ = plain
 }
+
+// TestContainsRecoveryShareEmbedded (m5, fix-i4-review1): a share
+// embedded in a longer token — e.g. a JSON blob — must still be
+// found. The old token-split missed it (the token carries the
+// "share":" prefix and the closing quote), so such a value could
+// have been stored in the Vault, violating R145.
+func TestContainsRecoveryShareEmbedded(t *testing.T) {
+	mgr := openTestStore(t)
+	root, err := mgr.InitAsManager()
+	if err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	gen, err := mgr.RootGeneration()
+	if err != nil {
+		t.Fatalf("RootGeneration: %v", err)
+	}
+	shares, err := SplitRoot(root, gen)
+	if err != nil {
+		t.Fatalf("SplitRoot: %v", err)
+	}
+	share := shares[0]
+	bare := strings.ReplaceAll(share, "-", "")
+	cases := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"bare share", share, true},
+		{"json grouped", `{"share":"` + share + `","note":"x"}`, true},
+		{"json bare", `{"share":"` + bare + `"}`, true},
+		{"prefixed", "share=" + share, true},
+		{"suffixed", share + ";", true},
+		{"three shares space-separated", strings.Join(shares, " "), true},
+		{"random secret", "top-secret-value-123", false},
+		{"random 63-char crockford run", strings.Repeat("A", 63), false},
+		{"corrupt share in json", `{"share":"` + share[:len(share)-1] + "0" + `"}`, false},
+	}
+	for _, c := range cases {
+		if got := ContainsRecoveryShare(c.value); got != c.want {
+			t.Errorf("ContainsRecoveryShare(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

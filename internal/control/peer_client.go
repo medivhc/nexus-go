@@ -39,6 +39,9 @@ import (
 func DialPeer(ctx context.Context, tr relay.Transport, peer core.PeerID, addrs []netip.AddrPort) (*Client, func(), error) {
 	conn, err := tr.Dial(ctx, peer, addrs)
 	if err != nil {
+		// M-1 observability: count the failure by reason (see
+		// relay/dial_errors.go); the error itself is unchanged.
+		relay.RecordDialFailure(err)
 		return nil, nil, fmt.Errorf("control: dial peer %x: %w", peer, err)
 	}
 	stream, err := conn.OpenStream(transport.StreamControl)

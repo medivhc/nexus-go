@@ -93,7 +93,22 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 	}
 	// The migration is live: keep the new transport and socket for the
 	// life of the connection. quicConn.Close tears them down.
+	//
+	// Race (review M3附带, fix-i4-review1): Close swaps closed=true
+	// FIRST and then drains extraTransports under c.mu, so a Close
+	// landing between Switch and the append below would miss the new
+	// transport entirely — one UDP socket + quic.Transport leaked.
+	// Re-check closed under the same mutex Close drains under: if
+	// the connection died mid-migration, close the new triple here
+	// instead of recording it.
 	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		_ = path.Close()
+		_ = qt.Close()
+		_ = pc.Close()
+		return netip.AddrPort{}, errors.New("transport: migrate: connection closed during migration")
+	}
 	c.extraTransports = append(c.extraTransports, migrationTransport{qt: qt, pc: pc})
 	c.mu.Unlock()
 	return bound, nil

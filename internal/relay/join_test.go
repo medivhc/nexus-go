@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -241,6 +242,75 @@ func TestJoinViaRelayForced(t *testing.T) {
 	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}})
 	if err != nil {
 		t.Fatalf("forced join via relay failed: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+}
+
+func TestJoinBundleRelayDeadFallsBackDirect(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	// Bundle shape (review M5): the relay is named but dead
+	// (nothing listens at deadAddr), the manager is directly
+	// reachable, and the identity is expected (as a bundle
+	// supplies it). The join must fall back to a direct dial and
+	// say so — not fail on the dead relay.
+	store := n.requesterStore(t, []netip.AddrPort{n.mgrAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	var notes []string
+	var mu sync.Mutex
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.mgrAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{
+		Pool: pool, ManagerPeer: n.mgrDev.PeerID,
+		ViaRelay: []netip.AddrPort{n.deadAddr}, ViaRelaySoft: true,
+		ExpectPeer: n.mgrDev.PeerID,
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			notes = append(notes, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("join with dead bundle relay failed, want a direct fallback: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+	sawFallback := false
+	for _, note := range notes {
+		if strings.Contains(note, "joined direct instead") {
+			sawFallback = true
+		}
+	}
+	if !sawFallback {
+		t.Fatalf("no direct-fallback note logged (notes=%v): the operator must be told the bundle relay was skipped", notes)
+	}
+}
+
+func TestJoinExplicitViaRelayDeadDoesNotFallBack(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	// Explicit --via-relay stays forced (review M5): a dead relay
+	// is a join failure even though the manager is directly
+	// reachable — and the code must survive for a direct retry.
+	store := n.requesterStore(t, []netip.AddrPort{n.mgrAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	_, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.mgrAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{
+		Pool: pool, ManagerPeer: n.mgrDev.PeerID,
+		ViaRelay:   []netip.AddrPort{n.deadAddr},
+		ExpectPeer: n.mgrDev.PeerID,
+	})
+	if err == nil {
+		t.Fatal("forced join via a dead relay succeeded, want a failure (no direct fallback)")
+	}
+	if !strings.Contains(err.Error(), "relay addresses failed") {
+		t.Fatalf("error = %v, want it to report the failed relay addresses", err)
+	}
+	// The code was never presented, so the same code still joins
+	// direct.
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.mgrAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{
+		Pool: pool, ManagerPeer: n.mgrDev.PeerID, ExpectPeer: n.mgrDev.PeerID,
+	})
+	if err != nil {
+		t.Fatalf("direct retry with the same code failed (the code was burned by the failed forced join): %v", err)
 	}
 	if entry.Self.PeerID != n.requester.self {
 		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
 )
 
 // TestRuleLayersAndPriority checks the R150 four-layer match order:
@@ -162,6 +163,27 @@ func TestSimulate(t *testing.T) {
 	if len(imp.Shadows) == 0 {
 		t.Errorf("Simulate broad rule shadows nothing: %q", imp.Summary)
 	}
+
+	// Replace scenario (m7, fix-i4-review1): simulating the same
+	// selector with a different action is an update, not a shadow
+	// — the old rule must not shadow its own replacement, and the
+	// decision change must show in Affected.
+	imp, err = e.Simulate(Rule{Domain: "example.com", Action: ActionDirect, Priority: 10})
+	if err != nil {
+		t.Fatalf("Simulate replace: %v", err)
+	}
+	if imp.Shadowed != "" {
+		t.Errorf("Simulate replace flagged shadowed: %q", imp.Summary)
+	}
+	found := false
+	for _, a := range imp.Affected {
+		if strings.HasPrefix(a, "example.com:") && strings.Contains(a, "block") && strings.Contains(a, "direct") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Simulate replace shows no block->direct change for example.com: %q", imp.Summary)
+	}
 }
 
 // TestCheckRules checks shadowed and dead findings (R100).
@@ -283,7 +305,7 @@ func TestRollbackAndBundle(t *testing.T) {
 // and peer — instead of "not in the roster".
 func TestTombstone(t *testing.T) {
 	gone := testDevice(t, "gone-box", "10.144.144.7:4433")
-	s, self, _ := testStore(t, "xc-pc-linux", gone)
+	s, self, root := testStore(t, "xc-pc-linux", gone)
 	e := NewEngine(s.Dir(), s, self, nil)
 
 	// Snapshot the name while it is still in the roster.
@@ -294,17 +316,19 @@ func TestTombstone(t *testing.T) {
 		t.Fatalf("Revoke: %v", err)
 	}
 	// Explain answers blocked with the tombstone wording, not an
-	// error: the destination is known to have been revoked.
+	// error: the destination is known to have been removed from
+	// the roster. The wording must not say "revoked": a tombstone
+	// only proves was-in-roster/now-gone (m4, fix-i4-review1).
 	ex, err := e.Explain("web.gone-box.internal")
 	if err != nil {
 		t.Fatalf("Explain after revoke: %v", err)
 	}
-	if ex.Via != "blocked" || !strings.Contains(ex.Reason, "was revoked") {
-		t.Errorf("Explain after revoke = %+v, want blocked + was-revoked", ex)
+	if ex.Via != "blocked" || !strings.Contains(ex.Reason, "was removed from the roster") || strings.Contains(ex.Reason, "revoked") {
+		t.Errorf("Explain after revoke = %+v, want blocked + was-removed-from-the-roster (no revoked)", ex)
 	}
 	_, err = e.Resolve("web.gone-box.internal")
-	if err == nil || !strings.Contains(err.Error(), "was revoked") {
-		t.Errorf("Resolve after revoke = %v, want a was-revoked error", err)
+	if err == nil || !strings.Contains(err.Error(), "was removed from the roster") {
+		t.Errorf("Resolve after revoke = %v, want a was-removed-from-the-roster error", err)
 	}
 	// The tombstone survives a daemon restart (a new Engine over
 	// the same dir): the name is still gone from the roster, so the
@@ -314,8 +338,8 @@ func TestTombstone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explain after restart: %v", err)
 	}
-	if ex2.Via != "blocked" || !strings.Contains(ex2.Reason, "was revoked") {
-		t.Errorf("Explain after restart = %+v, want blocked + was-revoked", ex2)
+	if ex2.Via != "blocked" || !strings.Contains(ex2.Reason, "was removed from the roster") {
+		t.Errorf("Explain after restart = %+v, want blocked + was-removed-from-the-roster", ex2)
 	}
 	// A device that was never seen has no tombstone: plain
 	// not-in-the-roster.
@@ -323,8 +347,26 @@ func TestTombstone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explain never-seen: %v", err)
 	}
-	if ex3.Via != "blocked" || strings.Contains(ex3.Reason, "was revoked") || !strings.Contains(ex3.Reason, "not in the roster") {
+	if ex3.Via != "blocked" || strings.Contains(ex3.Reason, "was removed") || !strings.Contains(ex3.Reason, "not in the roster") {
 		t.Errorf("Explain never-seen = %+v, want blocked + plain not-in-the-roster", ex3)
+	}
+	// A name that reappears in the roster clears its tombstone
+	// (m4): a new device reusing the name resolves again instead
+	// of being reported as removed.
+	back := testDevice(t, "gone-box", "10.144.144.8:4433")
+	sig, err := identity.SignDevice(root, back)
+	if err != nil {
+		t.Fatalf("SignDevice reappearing: %v", err)
+	}
+	if err := s.AddDevice(back, sig); err != nil {
+		t.Fatalf("AddDevice reappearing: %v", err)
+	}
+	ex4, err := e.Explain("web.gone-box.internal")
+	if err != nil {
+		t.Fatalf("Explain after reappearance: %v", err)
+	}
+	if strings.Contains(ex4.Reason, "was removed") {
+		t.Errorf("Explain after reappearance = %+v, want the tombstone cleared", ex4)
 	}
 }
 
@@ -531,5 +573,24 @@ func TestSOCKS5UDPHeader(t *testing.T) {
 	frag[2] = 1 // FRAG != 0
 	if _, _, _, err := parseUDPHeader(frag); err == nil {
 		t.Error("parseUDPHeader of a fragmented datagram succeeded, want an error")
+	}
+}
+
+// TestValidateRuleApp (review M1, fix-i4-review1): app names that
+// would break the mihomo PROCESS-NAME / AND line format are refused
+// at SetRule time instead of being stored as silently-dead rules.
+func TestValidateRuleApp(t *testing.T) {
+	for _, bad := range []string{
+		"chro,me", "chro(me)", "chro/me", `chro\me`, " chrome", "chrome ",
+		"chro\tme",
+	} {
+		if err := ValidateRule(Rule{App: bad, Action: ActionBlock}); err == nil {
+			t.Errorf("ValidateRule app %q accepted, want an error", bad)
+		}
+	}
+	for _, good := range []string{"chrome", "chrome.exe", "my app", "Firefox"} {
+		if err := ValidateRule(Rule{App: good, Action: ActionBlock}); err != nil {
+			t.Errorf("ValidateRule app %q rejected: %v", good, err)
+		}
 	}
 }

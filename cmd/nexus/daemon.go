@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/netip"
@@ -243,8 +244,32 @@ func cmdDaemon(args []string) error {
 		Self:      self,
 		Logger:    logger,
 	}
+	// R126 distribution (fix-i4-review1): the manager serves the
+	// signed connection config it holds, read fresh from disk per
+	// request, so `nexus connconfig issue` takes effect without a
+	// daemon restart. Members serve nothing (no file on disk).
+	srv.ConnConfig = func() *relay.SignedConnectionConfig {
+		signed, err := relay.LoadSignedConnConfig(dir)
+		if err != nil {
+			logger.Printf("connection config: read %s: %v (serving none)", relay.ConnConfigFileName, err)
+			return nil
+		}
+		return signed
+	}
 	pool := relay.NewPool(adapted, store, self)
 	pool.Observe = obs
+	// R126: apply the persisted connection config at startup — the
+	// file the syncer wrote on receipt, or the manager's last
+	// issued one — so the policy is in force before the first pull.
+	if signed, err := relay.LoadSignedConnConfig(dir); err != nil {
+		logger.Printf("connection config: read %s: %v (starting with the default policy)", relay.ConnConfigFileName, err)
+	} else if signed != nil {
+		if err := pool.ApplyConnectionConfig(*signed); err != nil {
+			logger.Printf("connection config: apply v%d failed: %v (starting with the default policy)", signed.Config.Version, err)
+		} else {
+			logger.Printf("connection config: applied v%d (%d relay(s) allowed, transit=%v, max-hops=%d)", signed.Config.Version, len(signed.Config.Relays), signed.Config.TransitAllowed, signed.Config.MaxHopsEffective())
+		}
+	}
 	// Re-advertise the listen addresses (I4 m5-rules, the
 	// :4433/:14533 fix): init/join recorded the --listen flag
 	// (default :4433), and a daemon started on another port would
@@ -327,6 +352,16 @@ func cmdDaemon(args []string) error {
 		SelfKey:        selfPriv,
 		Logger:         logger,
 		OnRevoked:      terminateRevoked,
+		// R126: persist a received connection config to disk — the
+		// file the next daemon start loads before the first pull,
+		// and the file this daemon's own poller re-reads.
+		OnConnectionConfig: func(signed relay.SignedConnectionConfig) {
+			if err := relay.SaveSignedConnConfig(dir, signed); err != nil {
+				logger.Printf("connection config: persist v%d failed: %v", signed.Config.Version, err)
+				return
+			}
+			logger.Printf("connection config: persisted v%d", signed.Config.Version)
+		},
 		OnStatus: func(st relay.SyncStatus) {
 			if err := writeSyncStatus(dir, st); err != nil {
 				logger.Printf("write sync status: %v", err)
@@ -474,7 +509,12 @@ func cmdDaemon(args []string) error {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			if err := vaultSyncer.PushSecret(ctx, name); err != nil {
+			// PushSecretWithRetry (M-1): bounded exponential
+			// backoff, never a hot retry — a failing peer backs
+			// off per attempt and the call gives up after 5
+			// rounds, leaving the peer's periodic pull as the
+			// backstop.
+			if err := vaultSyncer.PushSecretWithRetry(ctx, name); err != nil {
 				logger.Printf("vault: push secret to peers failed: %v", err)
 			}
 		}()
@@ -530,6 +570,13 @@ func cmdDaemon(args []string) error {
 	// version, and subscribing to itself would be a loopback no-op.
 	go syncer.Run(ctx)
 	go watcher.Run(ctx)
+	// R126 live reload: the manager's CLI writes connconfig.json
+	// while the daemon runs — re-read it every 10s and apply newer
+	// versions, so an issued config reaches this daemon's own pool
+	// without a restart. On a member the file only changes when the
+	// syncer persists a received config, so the poll is a no-op
+	// there (a version that is not newer is skipped).
+	go applyConnConfigPoller(ctx, dir, pool, logger)
 	if _, err := store.Root(); err != nil {
 		channel := &relay.ControlChannel{
 			Transport: adapted,
@@ -555,6 +602,38 @@ func cmdDaemon(args []string) error {
 	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err
+}
+
+// applyConnConfigPoller re-reads connconfig.json every 10s and applies
+// newer versions to the pool (R126 live reload for the manager's
+// CLI-issued configs). A version that is not newer is the steady
+// state, not an error; any other apply failure is logged loudly.
+func applyConnConfigPoller(ctx context.Context, dir string, pool *relay.PoolImpl, logger *log.Logger) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			signed, err := relay.LoadSignedConnConfig(dir)
+			if err != nil {
+				logger.Printf("connection config: read %s: %v", relay.ConnConfigFileName, err)
+				continue
+			}
+			if signed == nil || signed.Config.Version <= pool.ConnectionConfig().Version {
+				continue
+			}
+			if err := pool.ApplyConnectionConfig(*signed); err != nil {
+				if errors.Is(err, relay.ErrConnConfigNotNewer) {
+					continue // a syncer apply landed first; steady state
+				}
+				logger.Printf("connection config: apply v%d failed: %v", signed.Config.Version, err)
+				continue
+			}
+			logger.Printf("connection config: applied v%d (%d relay(s) allowed, transit=%v, max-hops=%d)", signed.Config.Version, len(signed.Config.Relays), signed.Config.TransitAllowed, signed.Config.MaxHopsEffective())
+		}
+	}
 }
 
 // parsePortFlag parses a --<name> <port> daemon flag value.

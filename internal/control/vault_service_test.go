@@ -241,3 +241,36 @@ func TestClientRemoteVaultAdapter(t *testing.T) {
 		t.Fatalf("RemoteVault.GetSecret = %q, want adapter-value", got)
 	}
 }
+
+// TestVaultServiceIdenticalPutDoesNotFireOnPut (acceptance M-1,
+// fix-i4-review1): the echo break — a re-Put of the same value
+// (what a peer push looks like on arrival) must not re-fire OnPut,
+// or one put echoes around the network. A changed value still fires.
+func TestVaultServiceIdenticalPutDoesNotFireOnPut(t *testing.T) {
+	ctx := context.Background()
+	v, err := vault.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewVaultService(v)
+	var pushed []string
+	svc.OnPut = func(name string) { pushed = append(pushed, name) }
+	put := func(value string) {
+		t.Helper()
+		if _, err := svc.PutSecret(ctx, connect.NewRequest(&nexusv1.PutSecretRequest{Name: "k", Secret: []byte(value)})); err != nil {
+			t.Fatalf("PutSecret(%q): %v", value, err)
+		}
+	}
+	put("v1")
+	if len(pushed) != 1 || pushed[0] != "k" {
+		t.Fatalf("OnPut after first put = %v, want [k]", pushed)
+	}
+	put("v1") // identical: a peer push arriving — must not re-fire
+	if len(pushed) != 1 {
+		t.Fatalf("OnPut after identical re-put = %v, want still [k] (echo!)", pushed)
+	}
+	put("v2") // changed: must fire again
+	if len(pushed) != 2 || pushed[1] != "k" {
+		t.Fatalf("OnPut after changed put = %v, want [k k]", pushed)
+	}
+}

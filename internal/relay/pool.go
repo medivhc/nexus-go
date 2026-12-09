@@ -120,6 +120,12 @@ type probeResult struct {
 	At  time.Time
 }
 
+// ErrConnConfigNotNewer reports that a signed connection config's
+// version is not strictly greater than the one in force: the old
+// policy stays. Callers treat it as the steady state, not a failure
+// (the poller and the syncer can both apply the same version).
+var ErrConnConfigNotNewer = errors.New("relay: connection config version is not newer than current")
+
 // ApplyConnectionConfig applies a root-signed connection config (R126):
 // the signature must verify against the stored root public key and the
 // version must be newer than the one in force; otherwise the config is
@@ -150,7 +156,7 @@ func (p *PoolImpl) ApplyConnectionConfig(signed SignedConnectionConfig) error {
 	p.cfgMu.Lock()
 	defer p.cfgMu.Unlock()
 	if signed.Config.Version <= p.cfg.Version {
-		return fmt.Errorf("relay: connection config version %d is not newer than current %d", signed.Config.Version, p.cfg.Version)
+		return fmt.Errorf("relay: connection config version %d is not newer than current %d: %w", signed.Config.Version, p.cfg.Version, ErrConnConfigNotNewer)
 	}
 	p.cfg = signed.Config
 	return nil

@@ -6,12 +6,20 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/metacubex/mihomo/component/process"
+	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/rules"
+	RC "github.com/metacubex/mihomo/rules/common"
 )
 
 // Entry tests exercise the real embedded mihomo (SPK-3) — they are
@@ -53,6 +61,10 @@ const (
 	testMixedPort5     = 18320
 	testHTTPPort5      = 18321
 	testInternalSOCKS5 = 18323
+	// Port set 6: app-rule enforcement test (PROCESS-NAME / AND).
+	testMixedPort6     = 18330
+	testHTTPPort6      = 18331
+	testInternalSOCKS6 = 18333
 )
 
 // recordingDNS is a minimal DNS server over TCP that records every
@@ -502,6 +514,96 @@ func TestRenderEntryYAMLWithRules(t *testing.T) {
 	}
 }
 
+// TestRenderEntryYAMLWithAppRules (review M1, fix-i4-review1): R150
+// L1/L2 rules must render as mihomo PROCESS-NAME / AND lines —
+// never as a bare domain line (which would apply to every app) and
+// never as a comment. App-scoped lines render before the .internal
+// catch-all (they win for their app, as MatchRule orders them);
+// plain rules stay after it.
+func TestRenderEntryYAMLWithAppRules(t *testing.T) {
+	rules := []Rule{
+		{App: "chrome", Domain: "example.com", Action: ActionBlock, Priority: 10},
+		{App: "chrome", Domain: "exact.example.com", Exact: true, Action: ActionDirect, Priority: 10},
+		{App: "chrome", CIDR: "10.0.0.0/8", Action: ActionBlock, Priority: 10},
+		{App: "firefox", Action: ActionBlock, Priority: 10},
+		{Domain: "plain.example.com", Action: ActionBlock, Priority: 10},
+	}
+	yaml := renderEntryYAML(DefaultEntryConfig(), rules)
+	for _, want := range []string{
+		"AND,((PROCESS-NAME,chrome),(DOMAIN-SUFFIX,example.com,no-resolve)),REJECT",
+		"AND,((PROCESS-NAME,chrome),(DOMAIN,exact.example.com,no-resolve)),DIRECT",
+		"AND,((PROCESS-NAME,chrome),(IP-CIDR,10.0.0.0/8,no-resolve)),REJECT",
+		"PROCESS-NAME,firefox,REJECT",
+		"DOMAIN-SUFFIX,plain.example.com,REJECT,no-resolve",
+	} {
+		if !strings.Contains(yaml, want) {
+			t.Errorf("rendered YAML missing %q:\n%s", want, yaml)
+		}
+	}
+	if strings.Contains(yaml, "app-only rule") {
+		t.Errorf("rendered YAML still carries the diagnostic-only app-rule comment:\n%s", yaml)
+	}
+	// No bare domain line for an app-scoped domain: that was the M1
+	// over-broad rendering (all apps blocked instead of one).
+	if strings.Contains(yaml, "DOMAIN-SUFFIX,example.com,REJECT") {
+		t.Errorf("app-scoped domain rendered as a bare domain line (applies to all apps):\n%s", yaml)
+	}
+	// App lines before .internal; plain rules after it.
+	if strings.Index(yaml, "PROCESS-NAME,chrome") > strings.Index(yaml, "DOMAIN-SUFFIX,internal,") {
+		t.Errorf("app-scoped rules must render before the .internal catch-all:\n%s", yaml)
+	}
+	if strings.Index(yaml, "DOMAIN-SUFFIX,internal,") > strings.Index(yaml, "DOMAIN-SUFFIX,plain.example.com,") {
+		t.Errorf(".internal rule must render before plain user rules:\n%s", yaml)
+	}
+}
+
+// TestRenderedAppRulesParseInMihomo parses every app-rule line the
+// render emits with mihomo v1.19.34's own rule parser and checks the
+// match semantics against a metadata carrying the process name —
+// the render is only correct if mihomo itself accepts and honours
+// it. No mihomo instance is started, so this runs under -race too.
+func TestRenderedAppRulesParseInMihomo(t *testing.T) {
+	parse := func(t *testing.T, line string) C.Rule {
+		t.Helper()
+		tp, payload, target, params := RC.ParseRulePayload(line, true)
+		r, err := rules.ParseRule(tp, payload, target, params, nil)
+		if err != nil {
+			t.Fatalf("mihomo failed to parse rendered line %q: %v", line, err)
+		}
+		return r
+	}
+	match := func(t *testing.T, line, process, host string) (bool, string) {
+		t.Helper()
+		r := parse(t, line)
+		// The helper's FindProcess is nil: Match reads the process
+		// name straight from the metadata, as the tunnel does after
+		// its own lookup filled it in.
+		return r.Match(&C.Metadata{NetWork: C.TCP, Host: host, Process: process}, C.RuleMatchHelper{})
+	}
+	l1 := "AND,((PROCESS-NAME,chrome),(DOMAIN-SUFFIX,example.com,no-resolve)),REJECT"
+	if ok, adapter := match(t, l1, "chrome", "www.example.com"); !ok || adapter != "REJECT" {
+		t.Errorf("L1 line: chrome x www.example.com: match=%v adapter=%q, want true/REJECT", ok, adapter)
+	}
+	if ok, _ := match(t, l1, "firefox", "www.example.com"); ok {
+		t.Errorf("L1 line: firefox x www.example.com matched, want no match (app-scoped)")
+	}
+	if ok, _ := match(t, l1, "chrome", "other.com"); ok {
+		t.Errorf("L1 line: chrome x other.com matched, want no match (domain-scoped)")
+	}
+	l2 := "PROCESS-NAME,firefox,REJECT"
+	if ok, adapter := match(t, l2, "firefox", "anything.example"); !ok || adapter != "REJECT" {
+		t.Errorf("L2 line: firefox x anything: match=%v adapter=%q, want true/REJECT", ok, adapter)
+	}
+	if ok, _ := match(t, l2, "chrome", "anything.example"); ok {
+		t.Errorf("L2 line: chrome matched, want no match (app-scoped)")
+	}
+	// Case-insensitive process names, as on both sides (engine
+	// Matches uses EqualFold; mihomo uses EqualFold).
+	if ok, _ := match(t, l2, "Firefox", "anything.example"); !ok {
+		t.Errorf("L2 line: Firefox (capitalised) did not match, want case-insensitive match")
+	}
+}
+
 func TestEntryServesInternalOverSOCKS5AndHTTP(t *testing.T) {
 	skipUnderRace(t)
 	// mihomo writes a cache file under $HOME/.config/mihomo: keep
@@ -712,5 +814,183 @@ func TestEntryStartRefusesOccupiedInternalSOCKS(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), fmt.Sprint(testInternalSOCKS4)) {
 		t.Fatalf("Entry.Start error = %v, want it to name the occupied port %d", err, testInternalSOCKS4)
+	}
+}
+
+// startCountingHTTPTarget is startHTTPTarget with an accept counter,
+// so a test can prove a blocked connection never reached the target
+// (not just that the client saw an error).
+func startCountingHTTPTarget(t *testing.T, body string) (int, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http target: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var count atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			count.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				br := bufio.NewReader(c)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+				}
+				fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+			}(c)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port, &count
+}
+
+// processLookupOK probes whether this environment can resolve a
+// TCP connection's owning process (mihomo's PROCESS-NAME lookup:
+// Linux netlink INET_DIAG + /proc). The sandbox cannot — its
+// netlink receive fails ("no such file or directory") — so the live
+// app-rule test skips there, exactly like the UDP test skips when
+// UDP loopback is unavailable. It runs on CI and real machines;
+// the sandbox-side proof is the live check on xc (see the fix
+// report I4-fix-review1.md).
+func processLookupOK() bool {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return false
+	}
+	defer ln.Close()
+	accepted := make(chan struct{})
+	go func() {
+		defer close(accepted)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 1)
+		_, _ = c.Read(buf)
+	}()
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	la, ok := c.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return false
+	}
+	_, _, err = process.FindProcessName("tcp", netip.AddrFrom4([4]byte{127, 0, 0, 1}), la.Port)
+	return err == nil
+}
+
+// TestEntryAppRuleEnforcedOverSOCKS5 (review M1, fix-i4-review1):
+// an app-scoped block rule must actually block that app's traffic
+// through the mixed-port entry — and only that app's. The app is
+// this test binary itself: it connects to the entry's SOCKS5 port,
+// so mihomo's PROCESS-NAME lookup resolves the test binary's own
+// executable basename (Linux /proc/<pid>/exe). Four phases on one
+// entry, reloaded between phases (the Reload path SetRule uses):
+//
+//  1. L2 block for this binary -> target.test is refused, the
+//     target sees no connection at all.
+//  2. L1 block for this binary x target.test -> still refused.
+//  3. L1 block for this binary x other.test -> target.test is
+//     served (the rule is domain-scoped, not a blanket block).
+//  4. L2 block for a process name that is not this binary ->
+//     target.test is served (the rule is app-scoped).
+func TestEntryAppRuleEnforcedOverSOCKS5(t *testing.T) {
+	skipUnderRace(t)
+	// The sandbox cannot resolve a connection's owning process
+	// (netlink INET_DIAG unavailable): PROCESS-NAME can never
+	// match there, so the test would fail on the environment, not
+	// the code. It runs on CI and real machines.
+	if !processLookupOK() {
+		t.Skip("process lookup unavailable in this environment (sandbox netlink INET_DIAG blocked)")
+	}
+	t.Setenv("HOME", t.TempDir())
+	dns := startRecordingDNS(t)
+	targetPort, accepts := startCountingHTTPTarget(t, "entry-ok")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	selfApp := filepath.Base(exe)
+
+	s, self, _ := testStore(t, "svc-box")
+	e := NewEngine(s.Dir(), s, self, nil)
+	// Phase 1 starts from the engine (SetRule before Start, as the
+	// daemon does); later phases Reload directly.
+	if _, err := e.SetRule(Rule{App: selfApp, Action: ActionBlock}); err != nil {
+		t.Fatalf("SetRule L2 block: %v", err)
+	}
+	entry := NewEntry(e, EntryConfig{
+		MixedPort:     testMixedPort6,
+		HTTPPort:      testHTTPPort6,
+		InternalSOCKS: testInternalSOCKS6,
+		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
+	})
+	if err := entry.Start(); err != nil {
+		t.Fatalf("Entry.Start: %v", err)
+	}
+	defer entry.Stop()
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort6))
+	proxy := fmt.Sprintf("127.0.0.1:%d", testMixedPort6)
+
+	blocked := func(what string) {
+		t.Helper()
+		before := accepts.Load()
+		if _, err := socks5Get(t, proxy, "target.test", targetPort); err == nil {
+			t.Fatalf("%s: SOCKS5 to target.test succeeded, want a refusal (app rule not enforced)", what)
+		}
+		// A refused connection must never have reached the target.
+		time.Sleep(200 * time.Millisecond)
+		if got := accepts.Load(); got != before {
+			t.Fatalf("%s: target accepted %d connection(s), want %d (block evaded at the dial)", what, got, before)
+		}
+	}
+	allowed := func(what string) {
+		t.Helper()
+		// Reload applies async inside mihomo; retry the fetch
+		// briefly so a slow apply cannot flake the allowed leg.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			body, err := socks5Get(t, proxy, "target.test", targetPort)
+			if err == nil && strings.Contains(body, "entry-ok") {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: SOCKS5 to target.test never served (last err %v, dns queries %v)", what, err, dns.queries)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	reload := func(rules []Rule) {
+		t.Helper()
+		if err := entry.Reload(rules); err != nil {
+			t.Fatalf("Entry.Reload %v: %v", rules, err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	// 1. L2 block for this binary: refused, target untouched.
+	blocked("phase 1 (L2 block, this binary)")
+	// 2. L1 block for this binary x target.test: still refused.
+	reload([]Rule{{App: selfApp, Domain: "target.test", Action: ActionBlock}})
+	blocked("phase 2 (L1 block, this binary x target.test)")
+	// 3. Same app, other domain: target.test is served.
+	reload([]Rule{{App: selfApp, Domain: "other.test", Action: ActionBlock}})
+	allowed("phase 3 (L1 block, this binary x other.test)")
+	// 4. Same domain shape, other app: target.test is served.
+	reload([]Rule{{App: "no-such-process-name", Action: ActionBlock}})
+	allowed("phase 4 (L2 block, another app)")
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("target accepted %d connection(s), want 2 (one per allowed phase)", got)
 	}
 }

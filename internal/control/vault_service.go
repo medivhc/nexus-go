@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"errors"
 
@@ -17,11 +18,11 @@ import (
 // same rules through this one handler.
 type VaultService struct {
 	store vault.Vault
-	// OnPut, when set, runs after a successful PutSecret with the
-	// stored name. It must not block: the daemon wires it to the
-	// vault syncer's push (launched in its own goroutine). It runs
-	// on the RPC handler's goroutine, so a blocking hook would stall
-	// the PutSecret response.
+	// OnPut, when set, runs after a successful PutSecret that
+	// changed the stored value. It must not block: the daemon
+	// wires it to the vault syncer's push (launched in its own
+	// goroutine). It runs on the RPC handler's goroutine, so a
+	// blocking hook would stall the PutSecret response.
 	OnPut func(name string)
 }
 
@@ -36,8 +37,26 @@ func NewVaultService(v vault.Vault) *VaultService {
 // never logged here or anywhere below.
 func (s *VaultService) PutSecret(ctx context.Context, req *connect.Request[nexusv1.PutSecretRequest]) (*connect.Response[nexusv1.PutSecretResponse], error) {
 	name := req.Msg.GetName()
+	// Change-gate (acceptance M-1, fix-i4-review1): fire OnPut only
+	// when the stored value actually changes. A push arriving from
+	// a peer re-Puts the same value — without this gate the
+	// receiving daemon fired OnPut again and pushed it onward, so
+	// one put echoed around the network until dial latency
+	// throttled it (observed: 3531 push rounds in ~6 min during a
+	// QUIC degradation). The pull path already bypasses this
+	// service (it writes the store directly), so pulls never
+	// echoed; this closes the push path too. A Get failure is
+	// treated as "changed" (conservative: the push still goes out
+	// and the peer's pull is the backstop); two concurrent writers
+	// of the same name can still both fire — V1 documents one
+	// writer at a time per name (vault/sync.go), and the syncer's
+	// backoff bounds even that case.
+	old, getErr := s.store.Get(ctx, name)
 	if err := s.store.Put(ctx, name, req.Msg.GetSecret()); err != nil {
 		return nil, vaultError(err)
+	}
+	if getErr == nil && bytes.Equal(old, req.Msg.GetSecret()) {
+		return connect.NewResponse(&nexusv1.PutSecretResponse{}), nil
 	}
 	if s.OnPut != nil {
 		s.OnPut(name)

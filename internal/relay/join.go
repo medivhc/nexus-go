@@ -316,6 +316,15 @@ type JoinOptions struct {
 	// manager still decides admission on the join code (see
 	// roster_sync.go and Forwarder.Handle).
 	ViaRelay []netip.AddrPort
+	// ViaRelaySoft marks ViaRelay as a suggestion, not a force: the
+	// relay came from an invite bundle (the relay address the
+	// manager named at invite time), so when every relay address
+	// fails dialManager falls back to a direct dial of
+	// managerAddrs and reports it via Logf. An explicit
+	// --via-relay leaves this false and keeps the forced semantic
+	// (all relay addresses failing is a join failure, no direct
+	// attempt). Review M5, fix-i4-review1.
+	ViaRelaySoft bool
 	// ExpectRelay, when non-zero, is the relay PeerID the joiner
 	// expects on a forced --via-relay dial (I4, legacy 7 — the
 	// invite bundle names its relay). The relay dial passes it to
@@ -522,7 +531,24 @@ func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPor
 			}
 			errs = append(errs, err)
 		}
-		return nil, false, fmt.Errorf("join: dial manager via relay: all %d relay addresses failed: %w", len(opts.ViaRelay), errors.Join(errs...))
+		relayErr := fmt.Errorf("join: dial manager via relay: all %d relay addresses failed: %w", len(opts.ViaRelay), errors.Join(errs...))
+		if !opts.ViaRelaySoft || len(managerAddrs) == 0 {
+			return nil, false, relayErr
+		}
+		// Soft relay (invite bundle, review M5): the bundle's relay
+		// is a suggestion from invite time, not an explicit operator
+		// choice — when it is offline the join falls back to a
+		// direct dial of the manager addresses the bundle also
+		// carries, and says so. An explicit --via-relay keeps the
+		// forced semantic above (no fallback).
+		conn, err := tr.Dial(ctx, core.PeerID{}, managerAddrs)
+		if err != nil {
+			return nil, false, fmt.Errorf("join: bundle relay unreachable (%v) and direct dial failed: %w", relayErr, err)
+		}
+		if opts.Logf != nil {
+			opts.Logf("bundle relay unreachable, joined direct instead (%v)", relayErr)
+		}
+		return conn, false, nil
 	}
 
 	conn, err := tr.Dial(ctx, core.PeerID{}, managerAddrs)

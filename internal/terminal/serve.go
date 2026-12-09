@@ -147,12 +147,18 @@ func (m *Manager) serveAttach(ctx context.Context, peer core.PeerID, stream Stre
 		return
 	}
 	sub, replay, _ := s.subscribe(f.From)
-	defer s.unsubscribe(sub)
 	s.mu.Lock()
 	if s.rec.State != core.SessionDead {
 		s.rec.State = core.SessionAttached
 	}
 	s.mu.Unlock()
+	// Defer order matters (m1, fix-i4-review1): the state reset is
+	// registered FIRST and the unsubscribe SECOND, so at return the
+	// unsubscribe runs first (LIFO) and the reset then sees
+	// subCount()==0 and returns the session to Detached. The old
+	// order registered unsubscribe first, so the reset ran while
+	// this subscriber was still counted and the session stayed
+	// Attached forever after the last client left.
 	defer func() {
 		if s.subCount() == 0 {
 			s.mu.Lock()
@@ -163,6 +169,7 @@ func (m *Manager) serveAttach(ctx context.Context, peer core.PeerID, stream Stre
 			m.saveSoon()
 		}
 	}()
+	defer s.unsubscribe(sub)
 
 	// The session may have been resized since the attach frame was
 	// sent; honour the frame's size when present.
@@ -209,16 +216,18 @@ func (m *Manager) serveAttach(ctx context.Context, peer core.PeerID, stream Stre
 	// Without it a silent one-way loss (INPUT-DROP) leaves the
 	// client's forward() blocked in readFrame until the QUIC idle
 	// timeout (60s) — the pump's re-dial never fires in time.
-	setFrameDeadline(stream, m.frameTimeout())
-	if err := writeFrame(stream, &wireFrame{Type: "resumed", ID: f.ID, From: replayFrom(replay, f.From)}); err != nil {
+	// Every write in this pump goes through writeAttachFrame (m2):
+	// a write-side-only deadline, like writeExecFrame. The old code
+	// used setFrameDeadline (both sides) around each write, so a
+	// blocked write could kill the concurrent input pump's reads.
+	if err := m.writeAttachFrame(stream, &wireFrame{Type: "resumed", ID: f.ID, From: replayFrom(replay, f.From)}); err != nil {
 		return
 	}
 	for _, c := range replay {
-		if err := writeFrame(stream, &wireFrame{Type: "out", Stream: c.Stream, Seq: c.Seq, Data: c.Data}); err != nil {
+		if err := m.writeAttachFrame(stream, &wireFrame{Type: "out", Stream: c.Stream, Seq: c.Seq, Data: c.Data}); err != nil {
 			return
 		}
 	}
-	clearFrameDeadline(stream)
 	lastWrite := time.Now()
 	hbTimer := time.NewTimer(m.heartbeatInterval())
 	defer hbTimer.Stop()
@@ -230,10 +239,7 @@ func (m *Manager) serveAttach(ctx context.Context, peer core.PeerID, stream Stre
 			return
 		case <-hbTimer.C:
 			if time.Since(lastWrite) >= m.heartbeatInterval() {
-				setFrameDeadline(stream, m.frameTimeout())
-				err := writeFrame(stream, &wireFrame{Type: "hb"})
-				clearFrameDeadline(stream)
-				if err != nil {
+				if err := m.writeAttachFrame(stream, &wireFrame{Type: "hb"}); err != nil {
 					return
 				}
 				lastWrite = time.Now()
@@ -245,14 +251,10 @@ func (m *Manager) serveAttach(ctx context.Context, peer core.PeerID, stream Stre
 				// was revoked): tell the client no more output
 				// will ever come, so it stops re-dialing instead
 				// of resuming a dead session forever.
-				setFrameDeadline(stream, m.frameTimeout())
-				_ = writeFrame(stream, &wireFrame{Type: "end"})
-				clearFrameDeadline(stream)
+				_ = m.writeAttachFrame(stream, &wireFrame{Type: "end"})
 				return
 			}
-			setFrameDeadline(stream, m.frameTimeout())
-			err := writeFrame(stream, &wireFrame{Type: "out", Stream: c.Stream, Seq: c.Seq, Data: c.Data})
-			clearFrameDeadline(stream)
+			err := m.writeAttachFrame(stream, &wireFrame{Type: "out", Stream: c.Stream, Seq: c.Seq, Data: c.Data})
 			if err != nil {
 				return
 			}
@@ -285,7 +287,13 @@ func (m *Manager) serveExec(ctx context.Context, peer core.PeerID, stream Stream
 	if id == "" {
 		id = newExecID()
 	}
-	j, created := m.execJournalFor(id)
+	j, created, err := m.execJournalFor(id)
+	if err != nil {
+		// Past MaxExecJournals: refuse the new exec instead of
+		// growing the journal map without bound (m6).
+		writeErrFrame(stream, err.Error())
+		return
+	}
 	if !created {
 		// A second "exec" for an id that already runs: the client
 		// retried the opening frame (or two clients share an id,
@@ -431,6 +439,16 @@ func (m *Manager) serveExecStream(ctx context.Context, stream Stream, j *execJou
 // the stream's read side belongs to watchExecClient, and a read
 // deadline set here would stop "cancel" frames from arriving.
 func (m *Manager) writeExecFrame(s Stream, f *wireFrame) error {
+	_ = s.SetWriteDeadline(time.Now().Add(m.frameTimeout()))
+	defer func() { _ = s.SetWriteDeadline(time.Time{}) }()
+	return writeFrame(s, f)
+}
+
+// writeAttachFrame is writeExecFrame for attach streams (m2,
+// fix-i4-review1): a write-side-only deadline, so a blocked output
+// write cannot kill the concurrent input pump's reads. The attach
+// pump used to wrap each write in setFrameDeadline (both sides).
+func (m *Manager) writeAttachFrame(s Stream, f *wireFrame) error {
 	_ = s.SetWriteDeadline(time.Now().Add(m.frameTimeout()))
 	defer func() { _ = s.SetWriteDeadline(time.Time{}) }()
 	return writeFrame(s, f)

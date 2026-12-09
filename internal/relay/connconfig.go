@@ -9,8 +9,10 @@
 // Wire format: this is control-plane state, not a proto message. The
 // signed bytes are canonical JSON with a domain separator (same shape as
 // identity.DeviceSigningBytes); distribution rides the existing roster
-// sync pull in a later step — this file is the sign/verify/apply core,
-// and Pool.ApplyConnectionConfig is the enforcement point.
+// sync pull (a trailing section on op 0x02 pull, gated by the 0x02
+// query-versions request — see roster_sync.go), persistence is
+// connconfig.json in the state dir, and Pool.ApplyConnectionConfig is
+// the enforcement point.
 package relay
 
 import (
@@ -19,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
@@ -114,4 +118,49 @@ type SignedConnectionConfig struct {
 // Verify checks the embedded signature against rootPub.
 func (s SignedConnectionConfig) Verify(rootPub ed25519.PublicKey) error {
 	return VerifyConnectionConfig(rootPub, s.Config, s.Signature)
+}
+
+// ConnConfigFileName is the persisted signed config in the daemon state
+// dir (same directory as the identity store): on the manager it is the
+// last issued config, on a member the last received-and-applied one.
+// The file is the durable half of the R126 closed loop — the daemon
+// loads it at startup, the roster syncer rewrites it on receipt, and
+// the manager serves it fresh from disk on every pull, so a config
+// issued while a member is offline still reaches it on the next sync.
+const ConnConfigFileName = "connconfig.json"
+
+// LoadSignedConnConfig reads the persisted signed config from dir. A
+// missing file is not an error: it returns (nil, nil) and the caller
+// keeps the default policy. A present-but-unreadable file is an error.
+func LoadSignedConnConfig(dir string) (*SignedConnectionConfig, error) {
+	b, err := os.ReadFile(filepath.Join(dir, ConnConfigFileName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("relay: read connection config: %w", err)
+	}
+	var signed SignedConnectionConfig
+	if err := json.Unmarshal(b, &signed); err != nil {
+		return nil, fmt.Errorf("relay: parse connection config: %w", err)
+	}
+	return &signed, nil
+}
+
+// SaveSignedConnConfig atomically persists signed in dir (write to a
+// temp file, rename), mode 0600: the file carries a root signature
+// over the network's connection policy.
+func SaveSignedConnConfig(dir string, signed SignedConnectionConfig) error {
+	b, err := json.Marshal(signed)
+	if err != nil {
+		return fmt.Errorf("relay: marshal connection config: %w", err)
+	}
+	tmp := filepath.Join(dir, ConnConfigFileName+".tmp")
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return fmt.Errorf("relay: write connection config: %w", err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, ConnConfigFileName)); err != nil {
+		return fmt.Errorf("relay: install connection config: %w", err)
+	}
+	return nil
 }

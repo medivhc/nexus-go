@@ -244,3 +244,86 @@ func TestMigrateFailureLeavesConnectionUsable(t *testing.T) {
 		t.Fatalf("read echo after failed migration: %v", err)
 	}
 }
+
+// TestMigrateCloseRaceNoLeak (review M3附带, fix-i4-review1): Close
+// racing Migrate must never leak a migration transport. The window
+// (Switch returns, then the append under c.mu) is microseconds, so no
+// single run can force the interleaving — instead the test asserts
+// the post-condition invariant over 20 iterations: after both
+// Migrate and Close have returned, extraTransports must be empty.
+// The old code could leave exactly one entry behind when Close's
+// drain ran between Switch and the append (the drain had already
+// passed, the append still recorded the transport, and nothing ever
+// closed it); the re-check under c.mu makes the invariant hold on
+// every run. A Migrate that reports success means the transport was
+// recorded before Close drained it; one that reports "closed during
+// migration" closed the triple itself.
+func TestMigrateCloseRaceNoLeak(t *testing.T) {
+	requireRealUDP(t)
+	srvCreds := newTestCredentials(t)
+	cliCreds := newTestCredentials(t)
+	server, err := New(Options{Credentials: srvCreds, Version: "0.1.0", DeviceName: "server"})
+	if err != nil {
+		t.Fatalf("new server transport: %v", err)
+	}
+	defer server.Close()
+	client, err := New(Options{Credentials: cliCreds, Version: "0.1.0", DeviceName: "client"})
+	if err != nil {
+		t.Fatalf("new client transport: %v", err)
+	}
+	defer client.Close()
+	if err := server.Listen(netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 0)); err != nil {
+		t.Fatalf("server listen: %v", err)
+	}
+	srvAddr := server.Addr()
+
+	for i := 0; i < 20; i++ {
+		accepted := make(chan *quicConn, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			c, err := server.Accept(ctx)
+			if err == nil {
+				accepted <- c.(*quicConn)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		dialed, err := client.Dial(ctx, srvCreds.peer, []netip.AddrPort{srvAddr})
+		cancel()
+		if err != nil {
+			t.Fatalf("iteration %d: client dial: %v", i, err)
+		}
+		cliConn := dialed.(*quicConn)
+		var srvConn *quicConn
+		select {
+		case srvConn = <-accepted:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: server accept timed out", i)
+		}
+		defer srvConn.Close()
+
+		// Migrate and Close concurrently; the close fires at a
+		// staggered delay so the two interleave differently each
+		// iteration (probe takes ~ms, so a 0–3ms close usually
+		// lands mid-migration).
+		migrateDone := make(chan error, 1)
+		go func() {
+			mctx, mcancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer mcancel()
+			_, merr := cliConn.Migrate(mctx, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 2}), 0))
+			migrateDone <- merr
+		}()
+		time.Sleep(time.Duration(i%4) * time.Millisecond)
+		_ = cliConn.Close()
+		merr := <-migrateDone
+		if merr != nil && !strings.Contains(merr.Error(), "closed during migration") && !strings.Contains(merr.Error(), "closed connection") && !strings.Contains(merr.Error(), "probe") {
+			t.Fatalf("iteration %d: unexpected Migrate error: %v", i, merr)
+		}
+		cliConn.mu.Lock()
+		leaked := len(cliConn.extraTransports)
+		cliConn.mu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("iteration %d: %d migration transport(s) left after Close (leaked)", i, leaked)
+		}
+	}
+}
