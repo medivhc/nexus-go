@@ -386,9 +386,16 @@ func TestManagerMesh(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no datagram sent for the mesh packet")
 	}
-	if st := m.Stats(); st.ForwardedMesh != 1 || st.DatagramsSent != 1 {
-		t.Errorf("stats = %+v, want 1 mesh forward + 1 datagram", st)
-	}
+	// Stats are incremented by the manager goroutine after the
+	// datagram send returns, so a single read here races the
+	// increments: receiving the frame unblocks this goroutine
+	// before forwardMesh runs its two Add(1)s (reproduced as
+	// {ForwardedMesh:0 DatagramsSent:0} and {1,0} under
+	// -race -count=100). Poll like the other TUN tests do.
+	waitFor(t, "mesh forward stats", func() bool {
+		st := m.Stats()
+		return st.ForwardedMesh == 1 && st.DatagramsSent == 1
+	})
 }
 
 // TestManagerMeshNoPeer: a TUN-network destination with no roster
