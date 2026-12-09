@@ -42,12 +42,21 @@ import (
 //	                      close. The receiver pulls. A notice is a
 //	                      hint, not a delivery guarantee: the member's
 //	                      5-minute periodic pull is the convergence
-//	                      backstop.
+//	                      backstop. Since I4 the notice is the
+//	                      fallback — the primary path is the
+//	                      persistent control channel (op 0x05).
 //	op 0x04 identify     client -> 32-byte nonce; manager -> status
 //	                      frame (manager PeerID + root public key +
 //	                      device-key signature). Pre-join manager
 //	                      authentication, including over a relay (see
 //	                      identify.go).
+//	op 0x05 subscribe   client -> 8-byte big-endian local roster
+//	                      version; manager -> status frame (ok =
+//	                      subscribed), then 8-byte version frames
+//	                      (replay when newer, then one per change);
+//	                      client acks each with an 8-byte frame.
+//	                      Persistent bidirectional control channel
+//	                      (see control_channel.go).
 //
 // The pull response carries the revocation list alongside the roster
 // because JoinResponse has no revoked field: without it a member could
@@ -62,11 +71,14 @@ import (
 // local version is refused, never written.
 //
 // Push shape (I2-TASK.md §1 allows pull-only if push cannot be done):
-// push IS implemented, as a dial-out notice from the manager
-// (RosterWatcher), not as a message on a standing connection — I1 has
-// no member→manager standing connection, so "currently connected
-// members" is empty in steady state and pushing on it would reach
-// nobody. A persistent bidirectional control channel is I4 work.
+// push IS implemented, in two layers since I4 (legacy 6). The primary
+// path is the persistent control channel (op 0x05): members subscribe
+// and the manager broadcasts each new version to live subscribers,
+// replaying the current version on (re)subscribe when the member is
+// behind. The fallback is the dial-out notice from the manager
+// (RosterWatcher, op 0x03), for members that are not subscribed (old
+// binaries, a channel that is down). Both only ever carry a version:
+// the member pulls the roster over the authenticated sync exchange.
 const (
 	// controlOpJoin is the op byte for a join exchange on a 0x01 stream.
 	controlOpJoin byte = 0x01
@@ -75,6 +87,9 @@ const (
 	// controlOpRosterNotice is the op byte for a "new roster version
 	// available" notice.
 	controlOpRosterNotice byte = 0x03
+	// controlOpSubscribe is the op byte for a persistent control
+	// channel subscription (I4, legacy 6; see control_channel.go).
+	controlOpSubscribe byte = 0x05
 )
 
 // syncReqKind distinguishes the two roster-sync requests.
@@ -697,14 +712,19 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 // RosterWatcher runs on the managing device only (Run returns
 // immediately elsewhere). It polls the local roster version; when the
 // version changes it (a) terminates live connections from newly
-// revoked peers and (b) best-effort dials every other member with a
-// roster-notice (op 0x03) so members pull promptly instead of waiting
-// for their next periodic pull. The version poll is the only way the
-// daemon learns about `nexus revoke`, which edits the roster file from
-// a separate process.
+// revoked peers, (b) broadcasts the new version to live
+// control-channel subscribers (I4, legacy 6 — the primary push path),
+// and (c) best-effort dials every other member with a roster-notice
+// (op 0x03) so members pull promptly instead of waiting for their
+// next periodic pull — the notice is the fallback for members that
+// are not subscribed. The version poll is the only way the daemon
+// learns about `nexus revoke`, which edits the roster file from a
+// separate process.
 //
 // A notice is a hint, not a guarantee: a member that is offline, or
-// whose dial fails, still converges on its next periodic pull.
+// whose dial fails, still converges on its next periodic pull. The
+// same holds for a broadcast: a subscriber that missed it
+// re-subscribes with its actual local version and gets a replay.
 type RosterWatcher struct {
 	Transport Transport
 	Store     identity.Store
@@ -712,6 +732,11 @@ type RosterWatcher struct {
 	// Terminate, when set, closes live connections from the given
 	// peers (the daemon wires Server.TerminatePeers).
 	Terminate func(peers []core.PeerID)
+	// Broadcast, when set, sends the new version to live
+	// control-channel subscribers (the daemon wires
+	// Server.Broadcast). Nil means no subscribers are served — the
+	// dial-out notice below is then the only push.
+	Broadcast func(version uint64)
 	// PollInterval is the version-poll cadence; zero means
 	// RosterWatchInterval.
 	PollInterval time.Duration
@@ -777,6 +802,11 @@ func (w *RosterWatcher) Run(ctx context.Context) {
 			w.Terminate(newly)
 		}
 		lastVersion, lastRevoked = version, revoked
+		// Primary push: live subscribers get the version at once.
+		if w.Broadcast != nil {
+			w.Broadcast(version)
+		}
+		// Fallback push: dial-out notice for members not subscribed.
 		w.notifyAll(ctx, version)
 	}
 }

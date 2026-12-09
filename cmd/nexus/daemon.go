@@ -247,6 +247,10 @@ func cmdDaemon(args []string) error {
 		Store:     store,
 		Self:      self,
 		Terminate: terminateRevoked,
+		// Primary revocation push (I4, legacy 6): broadcast each new
+		// version to live control-channel subscribers; the watcher
+		// still dials out op 0x03 notices for unsubscribed members.
+		Broadcast: srv.Broadcast,
 		Logger:    logger,
 	}
 
@@ -333,8 +337,25 @@ func cmdDaemon(args []string) error {
 	// The syncer pulls on start and every 5 minutes (and on trigger);
 	// the watcher only acts on the managing device (it logs once and
 	// returns elsewhere), so starting both unconditionally is safe.
+	// The control channel is the member side of the persistent push
+	// (I4, legacy 6): it subscribes to the manager and triggers a
+	// pull on every version frame, so revocations converge in
+	// seconds instead of on the next 5-minute pull. It runs only on
+	// non-managing devices — the manager already knows its own
+	// version, and subscribing to itself would be a loopback no-op.
 	go syncer.Run(ctx)
 	go watcher.Run(ctx)
+	if _, err := store.Root(); err != nil {
+		channel := &relay.ControlChannel{
+			Transport: adapted,
+			Store:     store,
+			Pool:      pool,
+			Self:      self,
+			Logger:    logger,
+			OnVersion: func(uint64) { syncer.Trigger() },
+		}
+		go channel.Run(ctx)
+	}
 
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)

@@ -28,8 +28,9 @@ type RevocationChecker interface {
 // accepts streams on each and routes by the first kind byte (DESIGN §4):
 //
 //	0x01 control -> control dispatcher (op byte: join / roster-sync /
-//	                  roster-notice / identify; see roster_sync.go).
-//	                  Since I2 Phase 2 the dispatcher first peeks one byte:
+//	                  roster-notice / identify / subscribe; see
+//	                  roster_sync.go). Since I2 Phase 2 the dispatcher
+//	                  first peeks one byte:
 //	                  an HTTP method start (GET/POST) goes to
 //	                  ControlHTTP (M3 Connect over the stream),
 //	                  op bytes go to the op handlers.
@@ -106,11 +107,13 @@ type Server struct {
 	// client stays attached.
 	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
 
-	join     *JoinHandler
-	sync     *RosterSyncHandler
-	identify *IdentifyHandler
-	forward  *Forwarder
-	once     sync.Once
+	join      *JoinHandler
+	sync      *RosterSyncHandler
+	identify  *IdentifyHandler
+	subscribe *SubscribeHandler
+	subs      *SubscriberRegistry
+	forward   *Forwarder
+	once      sync.Once
 
 	// conns is the live inbound connection registry, keyed by peer:
 	// revocation propagation (I2-TASK.md §1 (b)) closes a newly
@@ -131,6 +134,8 @@ func (s *Server) init() {
 		s.join = &JoinHandler{Store: s.Store, Verifier: s.Verifier, Logger: s.Logger}
 		s.sync = &RosterSyncHandler{Store: s.Store, Logger: s.Logger}
 		s.identify = &IdentifyHandler{Store: s.Store, Logger: s.Logger}
+		s.subs = NewSubscriberRegistry()
+		s.subscribe = &SubscribeHandler{Store: s.Store, Subs: s.subs, Logger: s.Logger}
 		s.conns = map[core.PeerID]map[Conn]struct{}{}
 		// Local delivery for relay streams addressed to this node. An
 		// explicit Endpoint (tests, M4/M5 later) wins; otherwise the
@@ -416,10 +421,11 @@ func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, str
 // handleControlOp routes one 0x01 control stream by its op byte (see
 // roster_sync.go for the op table): join (0x01) to the JoinHandler,
 // roster-sync (0x02) to the RosterSyncHandler, roster-notice (0x03) to
-// the notice callback, identify (0x04) to the IdentifyHandler. The op
-// byte is read here, so the join handler's own layout (Handshake first)
-// is unchanged, and the relayed control endpoint routes through this
-// same function with the originator peer.
+// the notice callback, identify (0x04) to the IdentifyHandler,
+// subscribe (0x05) to the SubscribeHandler. The op byte is read here,
+// so the join handler's own layout (Handshake first) is unchanged,
+// and the relayed control endpoint routes through this same function
+// with the originator peer.
 func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream Stream) error {
 	s.init()
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
@@ -437,10 +443,22 @@ func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream S
 		return s.handleRosterNotice(peer, stream)
 	case controlOpIdentify:
 		return s.identify.Handle(ctx, stream)
+	case controlOpSubscribe:
+		return s.subscribe.HandleAs(ctx, peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)
 	}
+}
+
+// Broadcast sends a roster version to every live control-channel
+// subscriber (I4, legacy 6). It is safe to call before Serve (the
+// registry is created lazily) and from any goroutine; a failed write
+// drops that subscriber. The RosterWatcher calls it on every roster
+// change, alongside the dial-out notice fallback.
+func (s *Server) Broadcast(version uint64) {
+	s.init()
+	s.subs.Broadcast(version)
 }
 
 // handleRosterNotice reads one roster-notice (op 0x03): an 8-byte
