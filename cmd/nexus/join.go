@@ -43,27 +43,27 @@ way in; inside the network there are no further gates.
                     target and the join is refused.
   --expect-peer <hex>
                     expect the manager to be this PeerID (64 hex
-                    characters). On a direct dial the join checks the
-                    authenticated connection peer (the manager's TLS
-                    certificate) right after dialing, before the join
-                    code is presented: a mismatch fails fast, the
-                    code stays usable and the manager admits nobody.
-                    On a relayed dial there is no authenticated peer
-                    (TLS ends at the relay), so the check is nominal
-                    and runs after the exchange instead — see the
-                    fingerprint flag below for the cost that implies.
+                    characters). Before the join code is presented,
+                    the joiner asks the manager to sign a fresh nonce
+                    with its device key (the identify pre-flight) and
+                    verifies the signature under the expected PeerID
+                    — on both the direct and the relayed dial, so the
+                    relay path is authenticated end to end even
+                    though TLS ends at the relay. A mismatch fails
+                    fast: the code stays usable and the manager
+                    admits nobody.
   --expect-root-fingerprint <hex>
                     expect the manager's network to have this root
                     public key fingerprint (64 hex characters, as
                     printed by nexus init / nexus invite on the
-                    managing device). It is checked against the root
-                    key in the manager's answer, so it can only run
-                    after the code has been presented: a mismatch
-                    still fails the join before anything is persisted
-                    locally, but the manager has already admitted
-                    this device (a phantom roster entry) and spent
-                    the code. Prefer --expect-peer on a direct dial;
-                    use this flag when only the fingerprint is known.
+                    managing device). Like --expect-peer, it is
+                    checked by the identify pre-flight before the
+                    code is presented: the manager reports its root
+                    public key under its device-key signature, and a
+                    mismatch fails the join with the code unspent and
+                    no phantom roster entry. Prefer --expect-peer
+                    when the manager's PeerID is known; use this flag
+                    when only the fingerprint is known.
                     The fingerprint is a public value, so this form
                     is only as strong as comparing it by hand: it
                     stops the joiner persisting a wrong network's

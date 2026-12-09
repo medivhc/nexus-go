@@ -43,6 +43,11 @@ import (
 //	                      hint, not a delivery guarantee: the member's
 //	                      5-minute periodic pull is the convergence
 //	                      backstop.
+//	op 0x04 identify     client -> 32-byte nonce; manager -> status
+//	                      frame (manager PeerID + root public key +
+//	                      device-key signature). Pre-join manager
+//	                      authentication, including over a relay (see
+//	                      identify.go).
 //
 // The pull response carries the revocation list alongside the roster
 // because JoinResponse has no revoked field: without it a member could

@@ -604,13 +604,13 @@ func TestJoinExpectPeerDirectRootMatch(t *testing.T) {
 // succeeded), so "no write" is observed on the store itself, not just
 // on Join's return values.
 //
-// Contrast the fingerprint form (next test): the root key is only in
-// the response, so that check runs after the code is presented and
-// the manager has already admitted the joiner and spent the code.
-// Only the PeerID form on a direct dial avoids presenting the code
-// before the manager is proven; proving the root before presentation
-// in the fingerprint case needs per-entry response signatures (I4
-// work).
+// Contrast the fingerprint form: since I4 it too fails fast — the
+// identify pre-flight proves the manager's root before the code is
+// presented (see TestJoinExpectRootFingerprintDirectMismatchNoBurn),
+// so both forms now avoid presenting the code before the manager is
+// proven. Proving the response's roster contents, as opposed to the
+// manager's identity, still needs per-entry response signatures (see
+// the proto proposal).
 func TestJoinExpectPeerDirectMismatchPersistsNothing(t *testing.T) {
 	m := setupManager(t, 10*time.Minute)
 	joiner := newFakeTransport(t, m.hub)
@@ -657,14 +657,14 @@ func TestJoinExpectPeerDirectMismatchPersistsNothing(t *testing.T) {
 	waitCodeSpent(t, m.codes, m.code)
 }
 
-// TestJoinExpectRootFingerprintDirectMismatchBurnsCode: the fingerprint
-// form can only be checked against the response, so by the time the
-// mismatch is known the manager has already admitted the joiner and
-// spent the code. The join still fails joiner-side (nothing is
-// persisted locally), but manager-side the phantom roster entry and
-// the spent code are the price of the late check — the documented
-// reason to prefer --expect-peer on a direct dial.
-func TestJoinExpectRootFingerprintDirectMismatchBurnsCode(t *testing.T) {
+// TestJoinExpectRootFingerprintDirectMismatchNoBurn: since I4 the
+// fingerprint form is checked by the identify pre-flight BEFORE the
+// code is presented, so a mismatch fails the join with the code unspent
+// and no phantom roster entry — the same fail-fast the PeerID form
+// always had on a direct dial. (Before I4 this test documented the
+// burn: the check could only run after the exchange, so the manager
+// had already admitted the joiner and spent the code.)
+func TestJoinExpectRootFingerprintDirectMismatchNoBurn(t *testing.T) {
 	m := setupManager(t, 10*time.Minute)
 	joiner := newFakeTransport(t, m.hub)
 	wrong, _, err := identity.GenerateKey()
@@ -687,37 +687,34 @@ func TestJoinExpectRootFingerprintDirectMismatchBurnsCode(t *testing.T) {
 	if _, err := local.RootPublic(); !errors.Is(err, identity.ErrNoRoot) {
 		t.Fatalf("failed join left a root key in the local store (RootPublic err = %v, want ErrNoRoot)", err)
 	}
-	// Manager side: the code was presented before the check could
-	// run, so the joiner is admitted (phantom entry) and the code
-	// is spent.
+	// Manager side: the identify pre-flight ran before the code was
+	// presented, so the manager admitted nobody and the code is still
+	// usable.
 	roster, err := m.store.Roster()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(roster) != 2 {
-		t.Fatalf("manager roster = %d devices after fingerprint mismatch, want 2 (manager + phantom joiner)", len(roster))
+	if len(roster) != 1 {
+		t.Fatalf("manager roster = %d devices after fingerprint mismatch, want 1 (manager only)", len(roster))
 	}
-	found := false
-	for _, d := range roster {
-		if d.PeerID == joiner.self {
-			found = true
-		}
+	if err := m.codes.CheckCode(m.code); err != nil {
+		t.Fatalf("code should still be usable after fingerprint mismatch, CheckCode = %v", err)
 	}
-	if !found {
-		t.Fatal("manager roster has no phantom entry for the mismatched joiner")
+	// And the same code then admits a join with the right fingerprint.
+	var exp core.PeerID
+	copy(exp[:], m.root.Public)
+	joiner2 := newFakeTransport(t, m.hub)
+	if _, err := JoinWithOptions(context.Background(), joiner2, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop", []string{"127.0.0.1:14434"}, joiner2.self, JoinOptions{ExpectRootFingerprint: exp}); err != nil {
+		t.Fatalf("re-join with the same code and the correct fingerprint failed: %v", err)
 	}
 	waitCodeSpent(t, m.codes, m.code)
-	if _, err := m.join(t, m.code, "laptop"); err == nil {
-		t.Fatal("expected the spent code to be refused on a second join")
-	} else if !strings.Contains(err.Error(), "already used") {
-		t.Fatalf("error should mention already used, got: %v", err)
-	}
 }
 
 // TestJoinExpectPeerRelayMatch: forced relay join with the manager's
-// PeerID as the expected identity verifies against the relay-named
-// target (nominal on this path — the relay names it, TLS ends at the
-// relay; see JoinOptions.ExpectPeer).
+// PeerID as the expected identity verifies via the identify pre-flight
+// (op 0x04): the manager signs a fresh nonce with its device key, so
+// the check is cryptographic end to end even though TLS ends at the
+// relay — no longer nominal on this path.
 func TestJoinExpectPeerRelayMatch(t *testing.T) {
 	n := setupRelayJoinNet(t)
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
@@ -733,8 +730,10 @@ func TestJoinExpectPeerRelayMatch(t *testing.T) {
 }
 
 // TestJoinExpectPeerRelayRootMatch: forced relay join with the root
-// fingerprint as the expected identity verifies against the root key
-// in the manager's answer.
+// fingerprint as the expected identity verifies via the identify
+// pre-flight (op 0x04): the manager's root key arrives under its
+// device-key signature before the code is presented, not only in the
+// response.
 func TestJoinExpectPeerRelayRootMatch(t *testing.T) {
 	n := setupRelayJoinNet(t)
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
@@ -751,14 +750,13 @@ func TestJoinExpectPeerRelayRootMatch(t *testing.T) {
 	}
 }
 
-// TestJoinExpectPeerRelayMismatch: forced relay join with a wrong
-// expected identity fails before returning anything persistable. The
-// relay path has no fail-fast (the connection peer is the relay-named
-// target, not an authenticated TLS peer), so the check runs after the
-// exchange — and the manager side keeps the cost: the requester is
-// admitted and the code spent, exactly as the fingerprint form on a
-// direct dial.
-func TestJoinExpectPeerRelayMismatch(t *testing.T) {
+// TestJoinExpectPeerRelayMismatchNoBurn: forced relay join with a wrong
+// expected identity fails before returning anything persistable. Since
+// I4 the identify pre-flight fails fast on the relay path too, so the
+// manager side keeps no cost: the requester is not admitted and the
+// code is not spent. (Before I4 the relay path had no fail-fast, and
+// this test documented the phantom entry + spent code.)
+func TestJoinExpectPeerRelayMismatchNoBurn(t *testing.T) {
 	n := setupRelayJoinNet(t)
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
 	pool := NewPool(n.requester, store, n.requester.self)
@@ -776,24 +774,27 @@ func TestJoinExpectPeerRelayMismatch(t *testing.T) {
 	if entry != nil {
 		t.Fatal("failed relayed join returned a roster entry")
 	}
-	// Manager side: no fail-fast on the relay path, so the requester
-	// was admitted (manager + relay + phantom requester) and the
-	// code spent.
+	// Manager side: the identify pre-flight ran before the code was
+	// presented, so the requester was not admitted (manager + relay
+	// only) and the code is still usable.
 	roster, err := n.mgrStore.Roster()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(roster) != 3 {
-		t.Fatalf("manager roster = %d devices after relayed mismatch, want 3 (manager + relay + phantom requester)", len(roster))
+	if len(roster) != 2 {
+		t.Fatalf("manager roster = %d devices after relayed mismatch, want 2 (manager + relay)", len(roster))
 	}
-	found := false
 	for _, d := range roster {
 		if d.PeerID == n.requester.self {
-			found = true
+			t.Fatal("manager roster has a phantom entry for the mismatched relayed joiner")
 		}
 	}
-	if !found {
-		t.Fatal("manager roster has no phantom entry for the mismatched relayed joiner")
+	if err := n.codes.CheckCode(n.code); err != nil {
+		t.Fatalf("code should still be usable after relayed mismatch, CheckCode = %v", err)
+	}
+	// And the same code then admits a join with the right PeerID.
+	if _, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: n.mgrDev.PeerID}); err != nil {
+		t.Fatalf("re-join with the same code and the correct --expect-peer failed: %v", err)
 	}
 	waitCodeSpent(t, n.codes, n.code)
 }

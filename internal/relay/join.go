@@ -291,28 +291,16 @@ type JoinOptions struct {
 	// the two forms are checked at different points and have
 	// different manager-side costs.
 	//
-	// On a direct dial the check runs fail-fast (N1): right after
-	// the dial, before the join exchange writes anything — no
-	// Handshake, no JoinRequest, no code presented. A mismatch
-	// there fails the join with the code unspent and the manager's
-	// roster untouched: the manager never sees the join at all.
-	// The peer compared is the authenticated connection peer (the
-	// TLS certificate on a direct dial); an impostor at --via
-	// cannot present the manager's certificate key.
-	//
-	// On a relayed dial there is no fail-fast: the connection peer
-	// is the relay-named target, not an authenticated TLS peer —
-	// relayConn.PeerID returns the target the establishment frame
-	// asked for, and TLS ends at the relay — so the PeerID form on
-	// the relay path is nominal: it checks that the relay was asked
-	// to reach the expected manager, and trusts the relay itself
-	// to have done so. The post-exchange check below still runs
-	// there, and a mismatch there still costs the code (see below).
-	// A cryptographic proof of the manager before the code is
-	// presented needs per-entry response signatures and is I4 work,
-	// not this flag. (On the relay path: the direct-dial PeerID
-	// fail-fast above is itself such a proof, via the TLS
-	// certificate, and does not need signatures.)
+	// Since I4 the check runs fail-fast on BOTH paths, before the
+	// code is presented, via the identify pre-flight (op 0x04, see
+	// identify.go): the manager signs a fresh nonce with its device
+	// key, and the joiner verifies the signature under the expected
+	// PeerID. On a direct dial the TLS certificate check below is
+	// the same proof one step earlier; on a relayed dial identify is
+	// the proof (TLS ends at the relay, but the device-key signature
+	// is end to end). A mismatch fails before any code is presented:
+	// no phantom roster entry, no spent code. The post-exchange
+	// check below still runs as defence in depth.
 	//
 	// Zero means no check (existing behaviour: print the full
 	// fingerprint and ask the operator to compare it by hand).
@@ -320,21 +308,21 @@ type JoinOptions struct {
 	// ExpectRootFingerprint, when non-zero, is the root public key
 	// fingerprint the joiner expects (`nexus join
 	// --expect-root-fingerprint`, hex as printed by `nexus init` /
-	// `nexus invite`). It is checked against
-	// JoinResponse.RootPublicKey (and, on the relay path, against
-	// the manager identity recorded in the returned roster) — only
-	// after the exchange, because the fingerprint is not on the
-	// wire until the manager answers. That ordering has a
-	// manager-side cost a mismatch cannot avoid: by the time the
-	// check runs, the manager has already admitted the joiner and
-	// consumed the code, so a failed fingerprint check leaves a
-	// phantom roster entry behind and the code spent. The same
-	// cost applies to the PeerID form on the relay path (no
-	// fail-fast there). Only the PeerID form on a direct dial
-	// avoids it. The fingerprint is a public value, so this form
-	// is only as strong as the manual compare it replaces: it
-	// stops the joiner persisting a wrong network's root, but a
-	// --via impostor can replay the public fingerprint.
+	// `nexus invite`). Since I4 it is checked by the identify
+	// pre-flight (op 0x04) BEFORE the code is presented: the manager
+	// reports its root public key under its device-key signature,
+	// and a mismatch fails the join with the code unspent and no
+	// phantom roster entry — on both the direct and the relay path.
+	// The post-exchange check below still runs as defence in depth
+	// (the response's root must match the expectation, and the
+	// identified root).
+	//
+	// The fingerprint is a public value, so this form is only as
+	// strong as the manual compare it replaces: it stops the joiner
+	// persisting a wrong network's root, but a --via impostor can
+	// replay the public fingerprint. What identify adds over the old
+	// post-exchange check is the fail-fast: the wrong network is
+	// detected before the code is spent, not after.
 	//
 	// On the direct path the returned roster is deliberately NOT
 	// accepted as proof of the manager's identity: the roster in
@@ -395,6 +383,35 @@ func JoinWithOptions(ctx context.Context, tr Transport, managerAddrs []netip.Add
 		return nil, errors.New("join: empty device name")
 	}
 
+	// Identify pre-flight (I4, legacy 3/4): authenticate the manager
+	// BEFORE the join code is presented. The identify exchange asks
+	// the manager to sign a fresh nonce with its device key, so the
+	// joiner can verify the manager end to end — including over a
+	// relay, where TLS ends at the relay and the connection peer is
+	// only the relay-named target.
+	//
+	// With an expectation set (--expect-peer or
+	// --expect-root-fingerprint) identify is REQUIRED: a mismatch or
+	// an unanswerable manager fails the join here, with the code
+	// unspent and no phantom roster entry — the fingerprint form and
+	// the relay path finally fail fast like the direct PeerID form
+	// always did. Without an expectation identify runs
+	// opportunistically: a success binds the response cross-check in
+	// joinOverConn (the response's root must match the identified
+	// root), while a failure (an old manager that does not serve op
+	// 0x04) just proceeds legacy — the joiner asked for no
+	// verification, so there is nothing to fail.
+	var identified *IdentifyResult
+	if opts.ExpectPeer != (core.PeerID{}) || opts.ExpectRootFingerprint != (core.PeerID{}) {
+		res, err := IdentifyManager(ctx, tr, managerAddrs, opts)
+		if err != nil {
+			return nil, err
+		}
+		identified = &res
+	} else if res, err := IdentifyManager(ctx, tr, managerAddrs, opts); err == nil {
+		identified = &res
+	}
+
 	conn, viaRelay, err := dialManager(ctx, tr, managerAddrs, opts)
 	if err != nil {
 		return nil, err
@@ -414,7 +431,7 @@ func JoinWithOptions(ctx context.Context, tr Transport, managerAddrs []netip.Add
 			return nil, err
 		}
 	}
-	return joinOverConn(conn, code, deviceName, addrs, self, opts, viaRelay)
+	return joinOverConn(conn, code, deviceName, addrs, self, opts, viaRelay, identified)
 }
 
 // checkDirectPeer compares the authenticated peer of a direct dial
@@ -476,7 +493,13 @@ func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPor
 // already verified fail-fast in JoinWithOptions before this exchange
 // began; the post-exchange check below re-runs for the relay path (and
 // for the fingerprint form, which is only checkable from the response).
-func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.PeerID, opts JoinOptions, viaRelay bool) (*identity.RosterEntry, error) {
+// identified, when non-nil, is the result of the identify pre-flight:
+// the response's root public key must match the identified root, so a
+// relay that substitutes a different root in the response is caught
+// (the JoinResponse itself is still unsigned — see the proto proposal —
+// so this cross-check binds the response to the identified manager
+// without proving the response's roster contents).
+func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.PeerID, opts JoinOptions, viaRelay bool, identified *IdentifyResult) (*identity.RosterEntry, error) {
 	stream, err := conn.OpenStream(transport.StreamControl)
 	if err != nil {
 		return nil, fmt.Errorf("join: open control stream: %w", err)
@@ -543,6 +566,14 @@ func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.
 	if err := verifyExpectedManager(viaRelay, peer, &resp, opts); err != nil {
 		return nil, err
 	}
+	// Cross-check against the identify pre-flight: the response's root
+	// must be the root the manager authenticated itself with before
+	// the exchange. A mismatch means the response was substituted
+	// between identify and join (or the manager rotated its root
+	// mid-join): fail, and persist nothing.
+	if identified != nil && !bytes.Equal(resp.GetRootPublicKey(), identified.Root) {
+		return nil, fmt.Errorf("join: manager identity mismatch: identified root fingerprint %x, response root fingerprint %x", identified.Root, resp.GetRootPublicKey())
+	}
 	return toRosterEntry(&resp, self, peer)
 }
 
@@ -556,10 +587,10 @@ func joinOverConn(conn Conn, code, deviceName string, addrs []string, self core.
 //  1. PeerID form: the connection peer is the expected manager — the
 //     TLS certificate peer on a direct dial (already verified
 //     fail-fast before the exchange), the relay-named target on a
-//     relayed dial, where the check is nominal (relayConn.PeerID
-//     returns the requested target; TLS ends at the relay) — or,
-//     relay path only, the returned roster records the expected
-//     manager identity.
+//     relayed dial — or, relay path only, the returned roster records
+//     the expected manager identity. Since I4 the identify pre-flight
+//     already proved the manager on both paths before the code was
+//     presented, so this is a re-check, not the only check.
 //  2. Root-fingerprint form: the response's root public key is the
 //     expected value — or, relay path only, the returned roster
 //     records it.
