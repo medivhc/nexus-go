@@ -87,7 +87,9 @@ way in; inside the network there are no further gates.
   --name <name>     this device's name (default: local hostname)
   --listen <addr>   address this device will listen on when it later
                     runs nexus daemon (default :4433); the candidate
-                    addresses advertised to the network use this port
+                    addresses advertised to the network use this port,
+                    and the daemon inherits it when started without
+                    --listen
 
 Without --via-relay the join dials direct first and, if that fails,
 falls back to the roster's relay candidates — but only when the local
@@ -266,6 +268,13 @@ func cmdJoin(args []string) error {
 	}
 	if err := store.ApplyJoinResult(*entry); err != nil {
 		return fmt.Errorf("save roster: %w", err)
+	}
+	// N-1 (scheme A): record the configured listen address, as
+	// init does — a bare `nexus daemon` on this device must listen
+	// where its roster entry says it does. A failure only warns:
+	// the roster entry stays as the fallback.
+	if err := writeConfiguredListenAddr(store.Dir(), listenAddr); err != nil {
+		fmt.Printf("  warning: could not record listen address %s: %v (daemon falls back to the roster address)\n", listenAddr, err)
 	}
 	// Record the manager for the roster syncer (I2 Phase 1): the entry
 	// names it (authenticated connection peer); fall back to the

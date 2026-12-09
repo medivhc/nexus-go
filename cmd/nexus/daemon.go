@@ -36,7 +36,9 @@ const daemonUsage = `usage: nexus daemon [--listen :4433] [--socks-port 1080] [-
 
 Start the daemon: listen for QUIC connections and serve the network.
 
-  --listen <addr>         listen address (default :4433)
+  --listen <addr>         listen address (default :4433 when nothing
+                          was recorded at init/join time; without this
+                          flag the daemon inherits the recorded address)
   --socks-port <port>     unified entry SOCKS5+HTTP mixed port (default 1080)
   --http-port <port>      unified entry HTTP proxy port (default 8080)
   --internal-port <port>  internal SOCKS5 hand-off port (default 18081, reserved)
@@ -195,13 +197,15 @@ func cmdDaemon(args []string) error {
 	if err := checkFlags(flags, "listen", "socks-port", "http-port", "internal-port", "upstream-socks5", "policy-file", "tun", "tun-name"); err != nil {
 		return err
 	}
-	listen := flags["listen"]
-	if listen == "" {
-		listen = ":4433"
-	}
-	addr, err := normalizeListenAddr(listen)
+	// N-1 (scheme A): without --listen the daemon inherits the
+	// listen address recorded at init/join time (listen.json, or
+	// the roster's own entry for stores that predate it), or the
+	// last address it successfully listened on — never silently
+	// the :4433 default, which would strand a printed join code
+	// whose --via points at the configured port.
+	addr, err := resolveDaemonListen(flags["listen"])
 	if err != nil {
-		return fmt.Errorf("bad --listen %q: %w", listen, err)
+		return err
 	}
 	entryCfg := routing.DefaultEntryConfig()
 	if v := flags["socks-port"]; v != "" {
@@ -352,6 +356,15 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		}
 	}
 	logger := observe.NewLogger(log.New(logOut, "nexus: ", log.LstdFlags))
+	// N-1 (scheme A): record the address this daemon actually
+	// listens on, so the next bare `nexus daemon` — and the
+	// Windows service, which starts it with no flags — inherits
+	// it. A failure only warns: the roster re-advertise below
+	// still records the address, and a daemon must not fail to
+	// start over its own config record.
+	if err := writeConfiguredListenAddr(dir, addr); err != nil {
+		logger.Printf("listen config: could not record listen address %s: %v (next bare start falls back to the roster/default)", addr, err)
+	}
 	adapted := relay.AdaptTransport(tr)
 	srv := &relay.Server{
 		Transport: adapted,

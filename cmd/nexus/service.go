@@ -22,8 +22,11 @@ restarts on crash, and outlives the session that started it.
 
 Windows only in this round: a daemon started from an SSH session dies
 with the session (M-W1, I5 wave B), a service does not. The service
-runs "nexus daemon" with default flags, using the state directory
+runs "nexus daemon" with no arguments, using the state directory
 of the user who installed it (pinned via the service environment);
+the daemon listens on the address configured at init/join time (or
+the last --listen it was started with) — a custom --listen is
+inherited by the service, not reset to the :4433 default.
 "nexus doctor" and the other CLI commands keep working against
 that same directory. Installing, starting and stopping need
 administrator rights.

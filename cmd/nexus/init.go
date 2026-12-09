@@ -22,7 +22,8 @@ join code for the next device.
 
   <name>            human-readable name for this device (e.g. xc-pc-linux)
   --listen <addr>   address the daemon listens on (default :4433); the
-                    printed manager address is derived from it
+                    printed manager address is derived from it, and a
+                    bare nexus daemon later inherits this address
 
 The join code is valid for 10 minutes. After init, run:
 
@@ -115,6 +116,16 @@ func cmdInit(args []string) error {
 	}
 	if err := store.AddDevice(selfDev, sig); err != nil {
 		return fmt.Errorf("admit self to roster: %w", err)
+	}
+	// N-1 (scheme A): record the configured listen address so a
+	// bare `nexus daemon` (and the service) listens where the
+	// printed join code says the manager is. The roster entry
+	// above already carries the port; this file is the durable
+	// local record — daemon.json only exists while a daemon runs,
+	// so it cannot carry the configuration across restarts. A
+	// failure only warns: the roster entry stays as the fallback.
+	if err := writeConfiguredListenAddr(store.Dir(), addr); err != nil {
+		fmt.Printf("  warning: could not record listen address %s: %v (daemon falls back to the roster address)\n", addr, err)
 	}
 	code, err := store.IssueJoinCode(10 * time.Minute)
 	if err != nil {
