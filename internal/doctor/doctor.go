@@ -52,6 +52,7 @@ import (
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/platform"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
 
@@ -167,11 +168,7 @@ func ResolveHomeDir() (string, error) {
 	if dir := os.Getenv("NEXUS_HOME"); dir != "" {
 		return dir, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("cannot locate home directory: %w", err)
-	}
-	return filepath.Join(home, ".nexus"), nil
+	return platform.DaemonHomeDir()
 }
 
 // NewRunner builds a Runner, applying defaults. Store is required.

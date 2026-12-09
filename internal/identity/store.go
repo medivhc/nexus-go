@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/platform"
 )
 
 // versionString is the software version recorded on roster entries this
@@ -88,11 +89,7 @@ func DefaultDir() (string, error) {
 	if d := os.Getenv("NEXUS_HOME"); d != "" {
 		return d, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("identity: cannot locate home directory: %w", err)
-	}
-	return filepath.Join(home, ".nexus"), nil
+	return platform.DaemonHomeDir()
 }
 
 // Open opens (creating if needed) the store in dir. It ensures the local

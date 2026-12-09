@@ -52,6 +52,7 @@ import (
 
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/platform"
 )
 
 func init() { Register("ui", runUI) }
@@ -280,7 +281,7 @@ func startDaemonDetached(listen string) (int, error) {
 	cmd.Stdin = devNull
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = daemonSysProcAttr()
+	platform.DetachForDaemon(cmd)
 	// The child keeps its own copies of the log fds; the parent
 	// closes its copies after Start returns.
 	if err := cmd.Start(); err != nil {

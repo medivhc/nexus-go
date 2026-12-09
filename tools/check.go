@@ -42,6 +42,13 @@ func main() {
 			if allowed {
 				continue
 			}
+			// Core must not depend on any other internal module — in
+			// particular not on drivers (internal/platform, DESIGN
+			// §2: "core 永远不 import 它们"). A core package that
+			// needs an OS fact takes it as an injected value.
+			if strings.HasPrefix(p, "github.com/medivhc/nexus-go/internal/") {
+				failures = append(failures, fmt.Sprintf("%s: internal import %q in core (core must not depend on modules or drivers; see DESIGN §2)", path, p))
+			}
 			for _, forb := range forbiddenImports {
 				if p == forb || strings.HasPrefix(p, forb+"/") {
 					failures = append(failures, fmt.Sprintf("%s: forbidden import %q in core", path, p))
