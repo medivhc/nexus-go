@@ -385,9 +385,18 @@ type TUNManager struct {
 	conns     map[core.PeerID]relay.Conn
 	peerMap   map[netip.Addr]core.PeerID
 	peerMapAt time.Time
-	done      chan struct{}
-	wg        sync.WaitGroup
-	stats     tunStats
+	// admitCache remembers the HandleDatagram admission verdict
+	// (roster member && not revoked) per peer, rebuilt at most
+	// every 10s — the same TTL as peerMap. Without it every
+	// inbound datagram pays two roster file reads (Roster for
+	// membership + IsRevoked), one JSON parse each (m-1, I5 wave
+	// B review). A revoked peer's datagrams can slip through for
+	// up to one TTL after revocation, the same staleness the
+	// peerMap already accepts for forwarding decisions.
+	admitCache map[core.PeerID]admitEntry
+	done       chan struct{}
+	wg         sync.WaitGroup
+	stats      tunStats
 	// open creates the TUN device; openTUNDevice by default,
 	// replaced by tests with a fake device so the forwarding
 	// legs can be exercised without privilege.
@@ -604,6 +613,39 @@ func (m *TUNManager) forwardMesh(src, dst netip.AddrPort, payload []byte) {
 	m.stats.datagramsSent.Add(1)
 }
 
+// admitEntry is one cached HandleDatagram admission verdict.
+type admitEntry struct {
+	admitted bool
+	at       time.Time
+}
+
+// isAdmitted reports whether peer may send inbound datagrams:
+// roster member and not revoked. The verdict is cached per peer
+// for 10s (same TTL as peerForAddr) so the per-datagram path does
+// not re-read roster.json twice. Caller must not hold m.mu.
+func (m *TUNManager) isAdmitted(peer core.PeerID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.admitCache[peer]; ok && time.Since(e.at) <= 10*time.Second {
+		return e.admitted
+	}
+	admitted := m.engine.isMember(peer) && !m.engine.isRevoked(peer)
+	if m.admitCache == nil {
+		m.admitCache = make(map[core.PeerID]admitEntry)
+	}
+	if len(m.admitCache) >= 256 {
+		// Bound the map: drop verdicts older than the TTL.
+		now := time.Now()
+		for p, e := range m.admitCache {
+			if now.Sub(e.at) > 10*time.Second {
+				delete(m.admitCache, p)
+			}
+		}
+	}
+	m.admitCache[peer] = admitEntry{admitted: admitted, at: time.Now()}
+	return admitted
+}
+
 // peerForAddr maps a TUN address to its roster device, through a
 // cache rebuilt at most every 10s (the roster is a file read;
 // rebuilding per packet would be a read per packet).
@@ -800,7 +842,7 @@ func (m *TUNManager) reaper() {
 func (m *TUNManager) HandleDatagram(ctx context.Context, peer core.PeerID, payload []byte) {
 	_ = ctx
 	m.stats.datagramsRecv.Add(1)
-	if !m.engine.isMember(peer) || m.engine.isRevoked(peer) {
+	if !m.isAdmitted(peer) {
 		m.stats.dropNotMember.Add(1)
 		return
 	}
@@ -824,6 +866,9 @@ func (m *TUNManager) HandleDatagram(ctx context.Context, peer core.PeerID, paylo
 // It is the Explain helper: route explain names the device a TUN
 // address belongs to instead of guessing.
 func (e *Engine) deviceByTUNAddr(addr netip.Addr) (core.Device, bool) {
+	// Normalize 4-in-6 literals (m-2): ::ffff:100.64.x.y is the
+	// same address as 100.64.x.y, but == would miss it.
+	addr = addr.Unmap()
 	roster, err := e.Store.Roster()
 	if err != nil {
 		return core.Device{}, false

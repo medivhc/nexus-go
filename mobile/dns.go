@@ -24,7 +24,13 @@ import (
 // on success, or "" plus an error string. The result is also fed
 // to RecordProbe, so the VPN state machine (R147) sees it.
 func (n *Node) ProbeDNS(host string) (string, error) {
-	return n.probeDNSVia(host, n.dnsServer)
+	// Read the server under the lock, then probe without it:
+	// probeDNSVia feeds the result back through RecordProbe,
+	// which takes the lock itself.
+	n.mu.Lock()
+	server := n.dnsServer
+	n.mu.Unlock()
+	return n.probeDNSVia(host, server)
 }
 
 // ProbeDNSWithServer resolves host through an explicit server

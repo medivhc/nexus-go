@@ -11,8 +11,27 @@
         android:orientation="vertical">
 
         <TextView
+            android:id="@+id/brandTitle"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:text="@string/join_brand"
+            android:textColor="@color/text_primary"
+            android:textSize="28sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/joinSubtitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="@string/join_subtitle"
+            android:textColor="@color/text_muted"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
             android:text="@string/join_title"
             android:textColor="@color/text_primary"
             android:textSize="24sp"

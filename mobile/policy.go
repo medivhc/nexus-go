@@ -36,6 +36,8 @@ import (
 // "TODO(crawshaw): case types.Uint, ... Uint64"), so the exported
 // API uses int64 throughout and converts at the boundary.
 func (n *Node) ApplyPolicy(rulesJSON string, version int64) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if version <= 0 {
 		return fmt.Sprintf("policy version %d is not positive", version)
 	}
@@ -60,18 +62,32 @@ func (n *Node) ApplyPolicy(rulesJSON string, version int64) string {
 
 // PolicyVersion returns the last applied daemon policy version
 // (R153), 0 when no policy has ever arrived.
-func (n *Node) PolicyVersion() int64 { return int64(n.policyVersion) }
+func (n *Node) PolicyVersion() int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return int64(n.policyVersion)
+}
 
 // PolicyChangedMs returns the Unix-millisecond arrival time of the
 // last applied policy, 0 when none has arrived.
-func (n *Node) PolicyChangedMs() int64 { return n.policyChangedMs }
+func (n *Node) PolicyChangedMs() int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.policyChangedMs
+}
 
 // PolicyChangedSince reports whether a newer policy than version
 // has been applied — the Kotlin side polls this after the daemon
 // signals a push, and raises the R153 notification when it flips.
 func (n *Node) PolicyChangedSince(version int64) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	return int64(n.policyVersion) > version
 }
 
 // PolicyRuleCount returns how many rules the applied policy holds.
-func (n *Node) PolicyRuleCount() int { return len(n.policyRules) }
+func (n *Node) PolicyRuleCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.policyRules)
+}

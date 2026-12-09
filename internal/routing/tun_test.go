@@ -181,6 +181,31 @@ func TestExplainTUN(t *testing.T) {
 	if ex.Via != "direct" || strings.Contains(ex.Reason, "TUN") {
 		t.Errorf("Explain public IP = %+v, want plain direct exit", ex)
 	}
+	// A 4-in-6 literal (::ffff:100.64.x.y) is the same address as
+	// its 4-byte form (m-2, I5 wave B review): the TUN branch
+	// must Unmap before comparing, or the peer/self cases above
+	// would fall through to blocked.
+	ex, err = e.Explain("::ffff:" + peerAddr.String())
+	if err != nil {
+		t.Fatalf("Explain peer TUN addr 4-in-6: %v", err)
+	}
+	if ex.Via != "direct" || !strings.Contains(ex.Reason, "nu-sh-1217") {
+		t.Errorf("Explain peer TUN addr 4-in-6 = %+v, want direct/nu-sh-1217", ex)
+	}
+	ex, err = e.Explain("::ffff:" + TUNAddressFor(self).String())
+	if err != nil {
+		t.Fatalf("Explain self TUN addr 4-in-6: %v", err)
+	}
+	if ex.Via != "direct" || !strings.Contains(ex.Reason, "this device") {
+		t.Errorf("Explain self TUN addr 4-in-6 = %+v, want direct/this device", ex)
+	}
+	ex, err = e.Explain("::ffff:100.64.99.99")
+	if err != nil {
+		t.Fatalf("Explain unowned TUN addr 4-in-6: %v", err)
+	}
+	if ex.Via != "blocked" {
+		t.Errorf("Explain unowned TUN addr 4-in-6 Via = %q, want blocked", ex.Via)
+	}
 }
 
 // --- manager with a fake device ---

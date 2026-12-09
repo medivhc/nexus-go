@@ -34,6 +34,8 @@ func (n *Node) KeepAliveWorkIntervalMin() int { return 15 }
 // KeepAliveProbeIntervalSec is how often the foreground service
 // re-probes DNS while connected, by power mode (R143/R155).
 func (n *Node) KeepAliveProbeIntervalSec() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	switch n.powerMode {
 	case PowerPerformance:
 		return 10
@@ -65,9 +67,15 @@ func (n *Node) BatteryOptimizationSteps() string {
 // sets from PowerManager.isIgnoringBatteryOptimizations, so the
 // UI and the keep-alive watchdog share one source of truth.
 func (n *Node) SetBatteryOptimizationIgnored(ignored bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.batteryOptIgnored = ignored
 }
 
 // BatteryOptimizationIgnored reports the last value the Kotlin
 // side set (false until the app checks).
-func (n *Node) BatteryOptimizationIgnored() bool { return n.batteryOptIgnored }
+func (n *Node) BatteryOptimizationIgnored() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.batteryOptIgnored
+}
