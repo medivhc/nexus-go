@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.26"
           cache: true
       - name: Build
         run: go build ./...
@@ -27,11 +27,12 @@ jobs:
         run: go test ./...
       - name: Proto codegen check
         run: |
-          # Pinned: @latest of these tools needs Go 1.26, project stays on 1.25.
-          # buf comes from its prebuilt release binary, NOT `go install`:
-          # buf v1.76.0 needs go >= 1.26.7, so `go install` tries to fetch
-          # the go1.26.12 toolchain and sum.golang.org 404s on it
-          # (CI 2026-12-09: main run 48114362011, PR run 48114394194).
+          # Pinned: buf comes from its prebuilt release binary, NOT
+          # `go install`: buf v1.76.0 needs go >= 1.26.7, so `go install`
+          # tries to fetch the go1.26.12 toolchain and sum.golang.org
+          # 404s on it (CI 2026-12-09: main run 48114362011, PR run
+          # 48114394194). The project itself is on Go 1.26 since I5-B1
+          # (SPK-2 route A); the toolchain line in go.mod pins 1.26.12.
           curl -sSL https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-Linux-x86_64 -o "$(go env GOPATH)/bin/buf"
           chmod +x "$(go env GOPATH)/bin/buf"
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
