@@ -50,6 +50,10 @@ import (
 //	app only (L2) -> PROCESS-NAME,<app>,<target>
 //	app+domain    -> AND,((PROCESS-NAME,<app>),(DOMAIN-SUFFIX|DOMAIN,<domain>,no-resolve)),<target>
 //	app+CIDR      -> AND,((PROCESS-NAME,<app>),(IP-CIDR,<cidr>,no-resolve)),<target>
+//	app+domain+CIDR -> two AND lines, one per selector (N1): the
+//	  engine matches a hostname against Domain and an IP literal
+//	  against CIDR (rules.go), so the two halves are alternatives,
+//	  exactly as the two separate lines a plain rule renders.
 //	direct        -> DIRECT
 //	block         -> REJECT
 //	via (socks5 upstream) -> nexus-via (a SOCKS5 proxy group at
@@ -266,7 +270,9 @@ func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 		if r.App == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "  - %s\n", mihomoAppRuleLine(r, viaProxies))
+		for _, line := range mihomoAppRuleLine(r, viaProxies) {
+			fmt.Fprintf(&b, "  - %s\n", line)
+		}
 	}
 	fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,internal,nexus-internal,no-resolve\n")
 	for _, r := range rules {
@@ -289,28 +295,41 @@ func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 	return b.String()
 }
 
-// mihomoAppRuleLine renders one app-scoped rule (R150 L1/L2) as a
-// mihomo rule line (see the package comment for why PROCESS-NAME +
-// AND enforce here). ValidateRule already rejects app names that
-// would break the comma/paren-delimited line format.
-func mihomoAppRuleLine(r Rule, viaProxies map[string]string) string {
+// mihomoAppRuleLine renders one app-scoped rule (R150 L1/L2) as one
+// or two mihomo rule lines (see the package comment for why
+// PROCESS-NAME + AND enforce here). ValidateRule already rejects app
+// names that would break the comma/paren-delimited line format.
+//
+// A rule with both Domain and CIDR renders TWO AND lines, one per
+// selector — the same OR the engine applies (Rule.Matches tests a
+// hostname against Domain, an IP literal against CIDR) and the same
+// two-line shape a plain (non-app) rule already renders. Rendering a
+// single line would silently drop the other half (review N1: the
+// CIDR half of an app block rule failed open in the data plane while
+// Explain/Simulate claimed it applied). Rejecting the combination in
+// ValidateRule was the alternative; it was not chosen because the
+// combination is expressible and already storable, the engine
+// semantics for it are defined, and the plain-rule render already
+// proves the two-line shape is the consistent one.
+func mihomoAppRuleLine(r Rule, viaProxies map[string]string) []string {
 	target := mihomoTarget(r, viaProxies)
 	if r.Domain == "" && r.CIDR == "" {
 		// L2: app only.
-		return fmt.Sprintf("PROCESS-NAME,%s,%s", r.App, target)
+		return []string{fmt.Sprintf("PROCESS-NAME,%s,%s", r.App, target)}
 	}
-	// L1: app AND (domain or CIDR).
-	var sel string
+	// L1: app AND (domain and/or CIDR) — one AND line per selector.
+	var lines []string
 	if r.Domain != "" {
 		kind := "DOMAIN-SUFFIX"
 		if r.Exact {
 			kind = "DOMAIN"
 		}
-		sel = fmt.Sprintf("%s,%s,no-resolve", kind, r.Domain)
-	} else {
-		sel = fmt.Sprintf("IP-CIDR,%s,no-resolve", r.CIDR)
+		lines = append(lines, fmt.Sprintf("AND,((PROCESS-NAME,%s),(%s,%s,no-resolve)),%s", r.App, kind, r.Domain, target))
 	}
-	return fmt.Sprintf("AND,((PROCESS-NAME,%s),(%s)),%s", r.App, sel, target)
+	if r.CIDR != "" {
+		lines = append(lines, fmt.Sprintf("AND,((PROCESS-NAME,%s),(IP-CIDR,%s,no-resolve)),%s", r.App, r.CIDR, target))
+	}
+	return lines
 }
 
 // mihomoTarget maps a rule action to a mihomo rule target. A device
