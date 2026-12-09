@@ -193,6 +193,21 @@ func (s *Server) init() {
 	})
 }
 
+// acceptPressureWindow / acceptPressureMin bound the accept-pressure
+// detector (I5-A4, M-1): a burst of failed accepts means inbound
+// handshakes arrive faster than this single serial Accept loop can
+// drain them — quic-go's accept queue is 32 deep, so a sustained
+// burst pins it full and dialers start seeing CONNECTION_REFUSED.
+// Healthy background is ~1–2 failed accepts per minute (parallel-dial
+// losers closed with "dial: superseded"); 10 failures in 10s is ~300x
+// background, so the line fires within seconds of a storm onset and
+// at most once per window while it lasts. It is a log line only: it
+// never changes accept behaviour.
+const (
+	acceptPressureWindow = 10 * time.Second
+	acceptPressureMin    = 10
+)
+
 // Serve runs the Accept loop until ctx ends or the transport can no
 // longer accept. A failed handshake (a client that connects and aborts
 // mid-handshake — e.g. a parallel-dial loser the dialer closed with
@@ -204,6 +219,9 @@ func (s *Server) init() {
 // first Accept error, so one aborted handshake killed the xc daemon.)
 func (s *Server) Serve(ctx context.Context) error {
 	s.init()
+	var failTimes []time.Time
+	var failReasons []string
+	var lastPressureLog time.Time
 	for {
 		conn, err := s.Transport.Accept(ctx)
 		if err != nil {
@@ -214,6 +232,43 @@ func (s *Server) Serve(ctx context.Context) error {
 				return fmt.Errorf("relay: accept connection: %w", err)
 			}
 			s.logf("accept failed (continuing): %v", err)
+			// Accept-pressure detector (I5-A4): count failures in a
+			// sliding window and log once per window when the rate
+			// says the serial Accept drain is saturated.
+			now := time.Now()
+			failTimes = append(failTimes, now)
+			failReasons = append(failReasons, ClassifyDialError(err))
+			cutoff := now.Add(-acceptPressureWindow)
+			keep := 0
+			for i, t := range failTimes {
+				if !t.Before(cutoff) {
+					failTimes[keep] = failTimes[i]
+					failReasons[keep] = failReasons[i]
+					keep++
+				}
+			}
+			failTimes = failTimes[:keep]
+			failReasons = failReasons[:keep]
+			if len(failTimes) >= acceptPressureMin && now.Sub(lastPressureLog) >= acceptPressureWindow {
+				lastPressureLog = now
+				var superseded, timeout, reset, unreachable, other int
+				for _, r := range failReasons {
+					switch r {
+					case "superseded":
+						superseded++
+					case "timeout":
+						timeout++
+					case "reset":
+						reset++
+					case "unreachable":
+						unreachable++
+					default:
+						other++
+					}
+				}
+				s.logf("accept pressure: %d failed accepts in %s (superseded=%d timeout=%d reset=%d unreachable=%d other=%d) — inbound handshakes exceed the serial Accept drain; dialers may see CONNECTION_REFUSED",
+					len(failTimes), acceptPressureWindow, superseded, timeout, reset, unreachable, other)
+			}
 			select {
 			case <-ctx.Done():
 				return nil

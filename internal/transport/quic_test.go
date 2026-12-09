@@ -1439,3 +1439,97 @@ func TestObserveFailedDial(t *testing.T) {
 		t.Fatalf("failed event has no peer: %+v", ev)
 	}
 }
+
+// TestObserveFailedAccept (I5-A4, M-1): a client that completes the QUIC
+// handshake and then aborts before the app handshake (a parallel-dial
+// loser closed with "dial: superseded") must leave one inbound "failed"
+// connection event on the listener, so the accept drain is observable
+// in connections.jsonl — the 2026-12-09 storm analysis had to infer it
+// from daemon.log lines. The mem pair delivers in order, so the client's
+// Finished reaches the server before its CONNECTION_CLOSE: the server
+// queues the connection and Accept fails in the app handshake. The test
+// waits 100ms after the raw dial so the server's Accept goroutine
+// dequeues first (I5-A4b): a CONNECTION_CLOSE that arrives before the
+// dequeue makes quic-go drop the queued connection and Accept blocks
+// until the context times out instead.
+func TestObserveFailedAccept(t *testing.T) {
+	srvPC, cliPC := newMemPair("10.0.0.1:4242", "10.0.0.2:5000")
+	srvCreds := newTestCredentials(t)
+	cliCreds := newTestCredentials(t)
+	srvRec := observe.NewRecorder(nil, 0)
+	server, err := New(Options{Version: "0.1.0", DeviceName: "server-node", Credentials: srvCreds, PacketConn: srvPC, Observe: srvRec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := New(Options{Version: "0.1.0", DeviceName: "client-node", Credentials: cliCreds, PacketConn: cliPC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	srvAddr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242)
+	cliAddr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 2}), 5000)
+	if err := server.Listen(srvAddr); err != nil {
+		t.Fatalf("server listen: %v", err)
+	}
+	// Bind the client's quic.Transport first (qt is created lazily by
+	// Listen/Dial): the raw Dial below needs it, and Listen on the
+	// client's own mem address is harmless here.
+	if err := client.Listen(cliAddr); err != nil {
+		t.Fatalf("client listen: %v", err)
+	}
+	acceptErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := testCtx(t, 10*time.Second)
+		defer cancel()
+		_, err := server.Accept(ctx)
+		acceptErr <- err
+	}()
+	// Raw QUIC dial (no app handshake), then abort like a losing
+	// parallel-dial attempt.
+	ctx, cancel := testCtx(t, 10*time.Second)
+	defer cancel()
+	tlsConf, err := client.clientTLSConfig(srvCreds.peer)
+	if err != nil {
+		t.Fatalf("client TLS config: %v", err)
+	}
+	qc, err := client.qt.Dial(ctx, net.UDPAddrFromAddrPort(srvAddr), tlsConf, client.quicConfig())
+	if err != nil {
+		t.Fatalf("raw dial: %v", err)
+	}
+	// I5-A4b: let the server's Accept goroutine dequeue the connection
+	// before aborting it. quic-go drops a queued connection from its
+	// accept queue when CONNECTION_CLOSE arrives before Accept dequeues
+	// it, so closing immediately after Dial returns — especially under
+	// -race, where the server goroutine is scheduled late — leaves
+	// ln.Accept blocked until the context times out and records zero
+	// events. The dequeue must happen first so the failure surfaces in
+	// acceptHandshake, which is the path the observation covers.
+	// There is no hook to observe the dequeue itself (it happens inside
+	// ln.Accept, before any recorder call), so a short sleep is the
+	// only way to order the two sides without touching product code;
+	// 100ms is orders of magnitude above goroutine scheduling latency
+	// even under -race, and the test still fails loudly (10s ctx
+	// timeout, 0 events) if the ordering ever regresses.
+	time.Sleep(100 * time.Millisecond)
+	_ = qc.CloseWithError(0, "dial: superseded")
+	select {
+	case err := <-acceptErr:
+		if err == nil {
+			t.Fatal("server Accept succeeded after the client aborted mid-handshake")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("server Accept did not return after the client aborted")
+	}
+	events := srvRec.EventsOf("connection")
+	if len(events) != 1 {
+		t.Fatalf("server recorded %d connection events, want 1 failed", len(events))
+	}
+	ev := events[0].Event.(observe.ConnectionEvent)
+	if ev.Direction != "in" || ev.Status != "failed" || ev.Error == "" {
+		t.Fatalf("event = %+v, want in/failed with an error", ev)
+	}
+	if ev.Peer == "" {
+		t.Fatalf("failed accept event has no peer: %+v", ev)
+	}
+}

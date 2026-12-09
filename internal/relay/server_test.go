@@ -95,6 +95,62 @@ func TestServeSurvivesFailedHandshake(t *testing.T) {
 	}
 }
 
+// alwaysFailAcceptTransport fails every Accept with the same error: a
+// client hammering failing handshakes (I5-A4 accept-pressure test).
+type alwaysFailAcceptTransport struct {
+	Transport
+	failErr error
+}
+
+func (f *alwaysFailAcceptTransport) Accept(ctx context.Context) (Conn, error) {
+	return nil, f.failErr
+}
+
+// TestServeAcceptPressureLogs (I5-A4, M-1): when failed accepts arrive
+// in a burst (inbound handshakes faster than the serial Accept drain),
+// Serve logs one "accept pressure" line per window with per-reason
+// counts — the early-warning signal the 2026-12-09 storm lacked — and
+// keeps serving. The detector fires at 10 failures in 10s; Serve's
+// 50ms error-path pause paces this to ~0.5s.
+func TestServeAcceptPressureLogs(t *testing.T) {
+	hub := newFakeHub()
+	tr := newFakeTransport(t, hub)
+	addr := mustAddr("127.0.0.1:14483")
+	if err := tr.Listen(addr); err != nil {
+		t.Fatal(err)
+	}
+	root := newRootKey(t)
+	store := newMemStore(tr.self, tr.priv, root)
+	lg := &testLogger{}
+	failErr := errors.New("transport: accept handshake: read handshake: Application error 0x0 (remote): dial: superseded")
+	flaky := &alwaysFailAcceptTransport{Transport: tr, failErr: failErr}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv := &Server{Transport: flaky, Store: store, Self: tr.self, Logger: lg}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(ctx) }()
+	t.Cleanup(func() { _ = tr.Close() })
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if strings.Contains(lg.String(), "accept pressure:") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no accept-pressure line in 10s, log so far: %q", lg.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := lg.String(); !strings.Contains(got, "superseded=10") {
+		t.Fatalf("pressure line lacks superseded=10: %q", got)
+	}
+	select {
+	case err := <-serveErr:
+		t.Fatalf("Serve returned early: %v", err)
+	default:
+	}
+}
+
 // TestRevokedPeerConnectionRefused (M2): a revoked peer's connection is
 // closed in handleConn before any stream is served, so its join fails
 // even though the QUIC-level dial itself succeeds.
