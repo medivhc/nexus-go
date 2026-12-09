@@ -73,6 +73,12 @@ func (m *Manager) openLocal(ctx context.Context, command string) (string, error)
 			if s.isDead() {
 				delete(m.sessions, id)
 				evicted = true
+				// The record is gone, so its journal is an orphan:
+				// remove it now rather than leaving it for Load's
+				// orphan sweep (which only runs on restart).
+				if err := removeJournal(journalPath(m.Dir, id)); err != nil {
+					m.logf("terminal: remove journal for evicted session %s: %v", id, err)
+				}
 				break
 			}
 		}
@@ -105,12 +111,15 @@ func (m *Manager) openLocal(ctx context.Context, command string) (string, error)
 		subs:     map[*subscriber]struct{}{},
 		handle:   handle,
 		ownerHex: hex.EncodeToString(m.SelfPeer[:]),
+		journal:  journalPath(m.Dir, id),
+		logf:     m.logf,
 	}
 	m.mu.Lock()
 	m.sessions[id] = s
 	m.mu.Unlock()
 	m.logf("terminal: opened session %s (%q)", id, command)
 	m.saveSoon()
+	m.pumpAdd()
 	go m.pumpSession(s, handle)
 	return id, nil
 }
@@ -194,6 +203,30 @@ func (m *Manager) Exec(ctx context.Context, req ExecRequest) (ExecResult, error)
 		return m.Executor.RunExec(ctx, req.Argv, req.Env, req.Timeout)
 	}
 	return m.execRemote(ctx, dev, req)
+}
+
+// ExecStream is Exec with live output (I4 M4 polish): onChunk is
+// called for each output chunk as it arrives (stream "stdout"|
+// "stderr"), before the result returns. Locally it runs through the
+// executor's RunExecStream; remotely the 0x02 wire already carries
+// "out" frames ahead of the "res" frame, so the frames are forwarded
+// as they arrive instead of buffered to the end. onChunk must not
+// block (it runs on the copy path); a nil onChunk behaves like Exec.
+func (m *Manager) ExecStream(ctx context.Context, req ExecRequest, onChunk func(stream string, data []byte)) (ExecResult, error) {
+	dev, err := m.resolveDevice(req.Device)
+	if err != nil {
+		return ExecResult{}, err
+	}
+	if len(req.Argv) == 0 {
+		return ExecResult{}, fmt.Errorf("terminal: exec needs a command")
+	}
+	// A caller-supplied timeout is capped (Mn3): no path — local,
+	// remote, or via the wire — may ask for an unbounded exec.
+	req.Timeout = ClampExecTimeout(req.Timeout)
+	if dev.PeerID == m.SelfPeer {
+		return m.Executor.RunExecStream(ctx, req.Argv, req.Env, req.Timeout, onChunk)
+	}
+	return m.execRemoteStream(ctx, dev, req, onChunk)
 }
 
 // Resize changes a session's window size. For a local session it

@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/agent"
 	"github.com/medivhc/nexus-go/internal/console"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
@@ -299,6 +300,20 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("doctor runner: %w", err)
 	}
 	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner))
+	// M9 (I4): the agent runtime. The Runner executes tasks on this
+	// daemon (terminal_exec via the terminal Manager, service_query
+	// via the routing Engine); its question store is the ask_human
+	// mailbox. Tasks from a previous daemon run are reconciled by
+	// NewRunner (a "running" record becomes failed, honestly).
+	agentDir := filepath.Join(dir, "agent")
+	agentQuestions := agent.NewQuestionStore(filepath.Join(agentDir, "questions"))
+	agentQuestions.Logger = logger
+	agentRunner, err := agent.NewRunner(agentDir, termMgr, engine, agentQuestions)
+	if err != nil {
+		return fmt.Errorf("agent runtime: %w", err)
+	}
+	agentRunner.Logger = logger
+	ctrlSrv.RegisterAgent(control.NewAgentService(agentRunner, agentQuestions))
 	// Web console (M10, I3 integration): the daemon serves the built
 	// console at "/" on the loopback listener. Static files are not
 	// token-gated (see control.Server.SetConsoleHandler); every API
@@ -329,6 +344,10 @@ func cmdDaemon(args []string) error {
 	// returns elsewhere), so starting both unconditionally is safe.
 	go syncer.Run(ctx)
 	go watcher.Run(ctx)
+	// M9: the question watcher wakes AskHuman waiters whose question
+	// was answered by another process (`nexus agent answer` writes
+	// the answer file; the RPC waiter lives here).
+	go agentQuestions.Watch(ctx)
 
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)

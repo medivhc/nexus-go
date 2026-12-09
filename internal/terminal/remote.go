@@ -81,6 +81,8 @@ func (m *Manager) openRemote(ctx context.Context, dev core.Device, command strin
 		},
 		subs:     map[*subscriber]struct{}{},
 		ownerHex: hex.EncodeToString(m.SelfPeer[:]),
+		journal:  journalPath(m.Dir, f.ID),
+		logf:     m.logf,
 	}
 	m.mu.Lock()
 	m.sessions[f.ID] = s
@@ -446,11 +448,37 @@ func (m *Manager) attachRemote(ctx context.Context, s *session, fromSeq int64) (
 }
 
 func (m *Manager) execRemote(ctx context.Context, dev core.Device, req ExecRequest) (ExecResult, error) {
+	return m.execRemoteStream(ctx, dev, req, nil)
+}
+
+// execRemoteStream is execRemote with live output: "out" frames are
+// forwarded to onChunk as they arrive (a nil onChunk just collects).
+// The exchange is wire-compatible with the old buffered server: the
+// frame types and order are unchanged, only the timing moved — a
+// server that still buffers sends all "out" frames before "res", and
+// this loop handles that exactly as before.
+func (m *Manager) execRemoteStream(ctx context.Context, dev core.Device, req ExecRequest, onChunk func(stream string, data []byte)) (ExecResult, error) {
 	conn, stream, err := m.openTerminalStream(ctx, dev)
 	if err != nil {
 		return ExecResult{}, err
 	}
 	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	// Cancel propagation (I4 M9): the caller's ctx can end while the
+	// remote command still runs (agent Cancel). The read loop below
+	// would otherwise wait for the "res" frame until the exec
+	// timeout, and the remote daemon would never learn the command
+	// is unwanted. Closing the stream unblocks the read and tells
+	// the server to kill the command's process group (serveExec
+	// watches for the close).
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = stream.Close()
+		case <-watchDone:
+		}
+	}()
 	timeoutMs := req.Timeout.Milliseconds()
 	if req.Timeout <= 0 {
 		timeoutMs = DefaultExecTimeout.Milliseconds()
@@ -468,6 +496,12 @@ func (m *Manager) execRemote(ctx context.Context, dev core.Device, req ExecReque
 	for {
 		f, err := readFrame(stream)
 		if err != nil {
+			// The watch above closed the stream because ctx ended:
+			// report the cancellation, not the close, so the
+			// caller (agent Cancel) sees its own reason.
+			if ctx.Err() != nil {
+				return ExecResult{}, ctx.Err()
+			}
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return ExecResult{}, fmt.Errorf("terminal: connection to %q lost during exec (the command may or may not have run; outcome unknown): %w", dev.Name, err)
 			}
@@ -477,6 +511,13 @@ func (m *Manager) execRemote(ctx context.Context, dev core.Device, req ExecReque
 		case "err":
 			return ExecResult{}, fmt.Errorf("terminal: remote refused exec: %s", f.Msg)
 		case "out":
+			if onChunk != nil {
+				streamName := f.Stream
+				if streamName == "" {
+					streamName = "stdout"
+				}
+				onChunk(streamName, f.Data)
+			}
 			switch f.Stream {
 			case "stderr":
 				res.Stderr = appendCapped(res.Stderr, f.Data)

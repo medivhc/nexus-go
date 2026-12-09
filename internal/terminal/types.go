@@ -177,6 +177,13 @@ type Executor interface {
 	StartSession(ctx context.Context, command string, cols, rows int) (SessionHandle, error)
 	// RunExec runs argv with pipes and returns the bounded result.
 	RunExec(ctx context.Context, argv []string, env map[string]string, timeout time.Duration) (ExecResult, error)
+	// RunExecStream is RunExec with live output: onChunk is called
+	// for each output chunk as it arrives (stream "stdout"|"stderr"),
+	// before the result returns. A nil onChunk behaves exactly like
+	// RunExec. onChunk must not block: it runs on the pipe-copy
+	// goroutines, and a slow callback stalls the child (its pipe
+	// fills). The result still carries the full bounded lanes.
+	RunExecStream(ctx context.Context, argv []string, env map[string]string, timeout time.Duration, onChunk func(stream string, data []byte)) (ExecResult, error)
 }
 
 // SessionHandle is a running local session process.

@@ -24,6 +24,7 @@ func init() {
 }
 
 const terminalUsage = `usage: nexus terminal <device> [--command <cmd>]
+   or: nexus terminal --attach <id>
 
 Open an interactive terminal session on a device and attach to it
 (R05, R06). The session lives in the daemon, not in this CLI process:
@@ -32,6 +33,15 @@ still there.
 
   <device>        device name from nexus devices (empty means this device)
   --command <cmd> command to run in the session (default: your shell)
+  --attach <id>   attach to an existing session instead of opening one
+
+Opening a session ALWAYS opens a new one: nexus terminal never
+reuses an existing session, even one running the same command on the
+same device. Each call gets a fresh session id (printed on stderr),
+its own process, and its own scrollback; old sessions stay listed
+only by id (re-attach with nexus attach <id> or
+nexus terminal --attach <id>). If you want to resume, attach — do
+not open again.
 
 Restart semantics — read this before trusting an attach after a
 daemon restart: attach recovers the SCREEN (scrollback) and the
@@ -40,6 +50,14 @@ restart. On load the daemon re-runs the command and marks the
 session "[nexus: session restarted, process respawned — the original
 process did not survive the daemon restart]". The session is reborn,
 not resumed.
+
+Output lanes: since I4, a session's stdout and stderr arrive as
+separate streams (a program's stderr is no longer merged into its
+stdout). An interactive attach prints both to your terminal, so
+nothing looks different — but a log, a replay, or nexus run --live
+can tell them apart. On Windows the two stay merged (no ConPTY
+split yet); that limit is stated in the terminal package, not
+hidden.
 
 Keys: Ctrl-] detaches (the session keeps running, re-attach with
 nexus attach <id>). Ctrl-C / Ctrl-D go to the remote shell, as in
@@ -73,6 +91,18 @@ func cmdTerminal(args []string) error {
 	pos, flags, err := parseMixedArgs(args)
 	if err != nil {
 		return err
+	}
+	// --attach reuses an existing session; anything else always
+	// opens a new one (see the usage text: opening never reuses).
+	if id := flags["attach"]; id != "" {
+		if len(pos) != 0 {
+			return fmt.Errorf("usage: nexus terminal --attach <id> (no device with --attach)")
+		}
+		c, err := control.DialLocal()
+		if err != nil {
+			return err
+		}
+		return attachLoop(c.Terminal, id)
 	}
 	if len(pos) != 1 {
 		return fmt.Errorf("usage: nexus terminal <device> [--command <cmd>]")

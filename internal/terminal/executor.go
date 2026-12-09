@@ -35,15 +35,11 @@ func defaultShell() (string, []string) {
 
 // StartSession runs command in a pty. An empty command starts the
 // default shell interactively; a non-empty command runs through
-// "$SHELL -c <command>". The pty merges stdout and stderr (see doc.go:
-// the merge is the terminal's own doing, and output is tagged stdout).
+// "$SHELL -c <command>". On Unix stdout stays on the pty and stderr
+// is split onto a pipe (see pty_unix.go): output chunks are tagged
+// "stdout" or "stderr". On Windows both stay merged on the pty
+// (pty_windows.go).
 func (e *localExecutor) StartSession(ctx context.Context, command string, cols, rows int) (SessionHandle, error) {
-	if cols <= 0 {
-		cols = 80
-	}
-	if rows <= 0 {
-		rows = 24
-	}
 	var cmd *exec.Cmd
 	if command == "" {
 		sh, _ := defaultShell()
@@ -53,20 +49,21 @@ func (e *localExecutor) StartSession(ctx context.Context, command string, cols, 
 		cmd = exec.CommandContext(ctx, sh, "-c", command)
 	}
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
-	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-	if err != nil {
-		return nil, fmt.Errorf("terminal: start pty session: %w", err)
-	}
-	h := &ptySession{cmd: cmd, master: master, out: make(chan chunk, 16), done: make(chan struct{})}
-	go h.pump()
-	return h, nil
+	return startPtySession(cmd, cols, rows)
 }
 
 type ptySession struct {
 	cmd    *exec.Cmd
 	master *os.File
-	out    chan chunk
-	done   chan struct{}
+	// errR, when non-nil (Unix split path), is the read end of the
+	// child's stderr pipe. Nil on the Windows merged path.
+	errR *os.File
+	out  chan chunk
+	done chan struct{}
+	// stop unblocks readers that are mid-send when the session ends.
+	// It is closed exactly once, by pump, after the process is
+	// reaped; readers select on it when offering a chunk.
+	stop chan struct{}
 
 	mu      sync.Mutex
 	waitErr error
@@ -94,24 +91,70 @@ func (h *ptySession) closeMaster() {
 // pump reads pty output until the process exits, then reaps it and
 // closes Out and Done. The executor leaves Seq zero: the Manager stamps
 // the absolute scrollback offset when it appends the chunk.
+//
+// Two readers feed one channel: the pty master ("stdout") and, on the
+// Unix split path, the stderr pipe ("stderr"). The master reader is
+// the lifetime signal — it ends when the process exits (or the master
+// is closed by Kill). The stderr reader may outlive the process (a
+// grandchild holding stderr open), so pump does NOT wait for it
+// unboundedly: after reaping, it gets a short drain grace, then stop
+// closes (unblocking any mid-send) and the pipe is closed (unblocking
+// any mid-read). Trailing stderr from a lingering grandchild after
+// the grace is lost; the session's own stderr is already in the
+// kernel pipe buffer and drains inside the grace.
 func (h *ptySession) pump() {
 	defer close(h.out)
 	defer close(h.done)
-	buf := make([]byte, OutputChunkBytes)
-	for {
-		n, err := h.master.Read(buf)
-		if n > 0 {
-			data := append([]byte(nil), buf[:n]...)
-			h.out <- chunk{Stream: "stdout", Data: data}
-		}
-		if err != nil {
-			break
-		}
+	masterDone := make(chan struct{})
+	go func() {
+		defer close(masterDone)
+		h.readLoop(h.master, "stdout")
+	}()
+	errDone := make(chan struct{})
+	if h.errR != nil {
+		go func() {
+			defer close(errDone)
+			h.readLoop(h.errR, "stderr")
+		}()
+	} else {
+		close(errDone)
 	}
+	<-masterDone
 	h.mu.Lock()
 	h.waitErr = h.cmd.Wait()
 	h.mu.Unlock()
 	h.closeMaster()
+	select {
+	case <-errDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(h.stop)
+	if h.errR != nil {
+		_ = h.errR.Close()
+	}
+	<-errDone
+}
+
+// readLoop copies one stream into h.out until EOF/error, tagging each
+// chunk. A send that cannot proceed because the session is ending
+// (stop closed) returns instead of blocking forever on a channel
+// nobody drains anymore.
+func (h *ptySession) readLoop(f *os.File, stream string) {
+	buf := make([]byte, OutputChunkBytes)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			data := append([]byte(nil), buf[:n]...)
+			select {
+			case h.out <- chunk{Stream: stream, Data: data}:
+			case <-h.stop:
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func (h *ptySession) Out() <-chan chunk { return h.out }
@@ -137,12 +180,24 @@ func (h *ptySession) Kill() error {
 	if h.cmd.Process == nil {
 		return nil
 	}
+	// Kill the whole process group, not just the session leader:
+	// the leader's children share its group (Setsid in
+	// startPtySession), and the pty SIGHUP on master close does not
+	// reliably reach them — live (2026-12-09) a revoked peer's
+	// `sleep 300` survived TerminatePeer while its leader died.
+	// Same shape as the exec watchdog's group kill. On Windows
+	// killProcessGroup degrades to the single-process kill.
+	_ = killProcessGroup(h.cmd.Process.Pid)
 	// Closing the master unblocks the pump reader; SIGKILL ends the
-	// process itself. The pty also delivers SIGHUP to the foreground
-	// process group on master close, so children of the session die
-	// with it instead of lingering.
+	// process itself (already covered by the group kill above, kept
+	// as the backstop if the group kill missed). A process the group
+	// kill already reaped reports "already finished": that is the
+	// outcome Kill wants, not an error.
 	h.closeMaster()
-	return h.cmd.Process.Kill()
+	if err := h.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	return nil
 }
 
 func (h *ptySession) Wait() error {
@@ -195,6 +250,23 @@ func (b *boundedBuffer) Truncated() bool {
 // three separate lanes (R09). On timeout the whole process group is
 // killed, so a `sh -c "sleep 100"` does not leave the sleep behind.
 func (e *localExecutor) RunExec(ctx context.Context, argv []string, env map[string]string, timeout time.Duration) (ExecResult, error) {
+	return e.RunExecStream(ctx, argv, env, timeout, nil)
+}
+
+// RunExecStream is RunExec with live output (I4 M4 polish: Exec output
+// used to arrive only after the command finished). The lanes are real
+// OS pipes, not StdoutPipe/StderrPipe: os/exec passes an *os.File
+// straight to the child, so cmd.Wait does not race the copy goroutines
+// (the race that forced the old boundedBuffer-writer shape: Wait
+// closes pipe read ends as soon as the process exits, randomly
+// dropping a lane — reproduced 2026-12-09, ~1 in 300 fast execs).
+// Instead the copy goroutines drain the pipes and the caller waits for
+// them after Wait, with a grace period for a grandchild that inherited
+// a lane: after the grace, the read ends are closed and the result
+// uses whatever was captured (the same 2s grace the old WaitDelay
+// gave). onChunk, when non-nil, is called per chunk as it arrives and
+// must not block (see the Executor interface).
+func (e *localExecutor) RunExecStream(ctx context.Context, argv []string, env map[string]string, timeout time.Duration, onChunk func(stream string, data []byte)) (ExecResult, error) {
 	if len(argv) == 0 {
 		return ExecResult{}, fmt.Errorf("terminal: exec needs a command")
 	}
@@ -208,31 +280,63 @@ func (e *localExecutor) RunExec(ctx context.Context, argv []string, env map[stri
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	// The lanes are written directly, not via StdoutPipe/StderrPipe:
-	// cmd.Wait closes pipe read ends as soon as the process exits,
-	// racing the caller's copy goroutines and randomly dropping a
-	// lane (reproduced 2026-12-09: ~1 in 300 fast execs returned an
-	// empty lane with the right exit code; TestRunExecNoLaneLoss
-	// covers it). With Stdout/Stderr set to writers, os/exec runs
-	// the copying goroutines itself and Wait awaits them, so the
-	// lanes are complete by the time Wait returns.
-	var outBuf, errBuf boundedBuffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	// A grandchild holding a lane open must not stall the answer
-	// past a short grace period: after WaitDelay, Wait closes the
-	// pipes and returns ErrWaitDelay, and the result uses whatever
-	// was captured.
-	cmd.WaitDelay = 2 * time.Second
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return ExecResult{}, fmt.Errorf("terminal: exec stdout pipe: %w", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return ExecResult{}, fmt.Errorf("terminal: exec stderr pipe: %w", err)
+	}
+	cmd.Stdout = outW
+	cmd.Stderr = errW
 	if err := cmd.Start(); err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		_ = errR.Close()
+		_ = errW.Close()
 		return ExecResult{}, fmt.Errorf("terminal: exec start %q: %w", argv[0], err)
 	}
+	// The parent's copies of the write ends must close: EOF on the
+	// read ends arrives only when every writer is gone — the child
+	// on exit, and us, now.
+	_ = outW.Close()
+	_ = errW.Close()
+
+	var outBuf, errBuf boundedBuffer
+	// copy drains one lane into its buffer (and the live callback)
+	// until EOF or until stop closes the read end. done closes when
+	// the goroutine exits, so the caller can wait for the drain.
+	copy := func(r *os.File, buf *boundedBuffer, stream string, done chan struct{}) {
+		defer close(done)
+		chunk := make([]byte, OutputChunkBytes)
+		for {
+			n, rerr := r.Read(chunk)
+			if n > 0 {
+				data := append([]byte(nil), chunk[:n]...)
+				_, _ = buf.Write(data)
+				if onChunk != nil {
+					onChunk(stream, data)
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}
+	outDone := make(chan struct{})
+	errDone := make(chan struct{})
+	go copy(outR, &outBuf, "stdout", outDone)
+	go copy(errR, &errBuf, "stderr", errDone)
+
 	// CommandContext kills the process itself on timeout; the group
 	// kill below covers children it does not know about. The watchdog
 	// exits when done closes; done is closed the moment Wait returns
-	// (below), and RunExec then waits briefly for the watchdog to
-	// observe it — so a ctx fire racing Wait's return cannot kill a
-	// pid the OS has already recycled for another process. The
+	// (below), and RunExecStream then waits briefly for the watchdog
+	// to observe it — so a ctx fire racing Wait's return cannot kill
+	// a pid the OS has already recycled for another process. The
 	// guarantee is not absolute: a watchdog already inside
 	// killProcessGroup when done closes still issues that one kill
 	// (its target is the process group, and the group is reaped with
@@ -259,6 +363,30 @@ func (e *localExecutor) RunExec(ctx context.Context, argv []string, env map[stri
 	case <-time.After(100 * time.Millisecond):
 	}
 
+	// Drain grace: the pipes hold whatever the child wrote before
+	// exiting; the copiers finish on EOF. A grandchild holding a
+	// lane open must not stall the answer past the grace: after it,
+	// the read ends close, the copiers exit, and the result uses
+	// whatever was captured. (Same 2s grace the old WaitDelay gave.)
+	drainTimer := time.NewTimer(2 * time.Second)
+	defer drainTimer.Stop()
+	drainedOut, drainedErr := false, false
+	for !(drainedOut && drainedErr) {
+		select {
+		case <-outDone:
+			drainedOut = true
+		case <-errDone:
+			drainedErr = true
+		case <-drainTimer.C:
+			drainedOut, drainedErr = true, true
+		}
+	}
+	// Unblock any copier still stuck on a lane a grandchild holds.
+	_ = outR.Close()
+	_ = errR.Close()
+	<-outDone
+	<-errDone
+
 	timedOut := ctx.Err() == context.DeadlineExceeded
 
 	res := ExecResult{
@@ -272,10 +400,6 @@ func (e *localExecutor) RunExec(ctx context.Context, argv []string, env map[stri
 		res.ExitCode = 0
 	} else if exitErr, ok := waitErr.(*exec.ExitError); ok {
 		res.ExitCode = exitErr.ExitCode()
-	} else if errors.Is(waitErr, exec.ErrWaitDelay) && cmd.ProcessState != nil {
-		// Grace expired with a lane still held open: the exit code
-		// is known, the captured lanes are what we have.
-		res.ExitCode = cmd.ProcessState.ExitCode()
 	}
 	// A timeout kill reports exit code -1 with Timeout set, so the
 	// caller can tell "killed for time" from "exited 1".
