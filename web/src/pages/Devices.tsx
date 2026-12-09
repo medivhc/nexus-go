@@ -128,12 +128,27 @@ export function Devices() {
 
   const devices = devicesLoad.data?.devices ?? [];
   const latencies = useDeviceLatencies(devices.map((d) => d.name));
+  // R148: devices sharing one machine id are nodes on the same
+  // physical/virtual machine. Group only on a non-empty id — an
+  // empty id means "unknown" (admitted by an older binary), never an
+  // identity.
+  const sameMachine = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const d of devices) {
+      if (!d.machineId) continue;
+      const names = groups.get(d.machineId) ?? [];
+      names.push(d.name);
+      groups.set(d.machineId, names);
+    }
+    return groups;
+  }, [devices]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return devices;
     return devices.filter(
       (d) =>
         d.name.toLowerCase().includes(q) ||
+        (d.machineId ?? "").toLowerCase().includes(q) ||
         capsOf(d).some((c) => c.toLowerCase().includes(q)),
     );
   }, [devices, query]);
@@ -173,6 +188,14 @@ export function Devices() {
                   <span className="w-44 shrink-0">
                     <span className="block text-[15px] text-slate-100">{d.name}</span>
                     <span className="block font-mono text-xs text-slate-500">v{d.version || "0.1.0"}</span>
+                    {d.machineId ? (
+                      <span className="block font-mono text-xs text-slate-500">
+                        机器 {d.machineId.slice(0, 8)}
+                        {(sameMachine.get(d.machineId) ?? []).length > 1
+                          ? ` · 与 ${(sameMachine.get(d.machineId) ?? []).filter((n) => n !== d.name).join("、")} 同机`
+                          : ""}
+                      </span>
+                    ) : null}
                   </span>
                   <span className="w-24 shrink-0">
                     <StatusDot tone={st.tone} label={st.label} />

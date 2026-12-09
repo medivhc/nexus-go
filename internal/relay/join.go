@@ -231,13 +231,14 @@ func (h *JoinHandler) HandleAs(ctx context.Context, peer core.PeerID, stream Str
 	}
 
 	dev := core.Device{
-		PeerID:   peer,
-		Name:     core.NodeID(req.GetDeviceName()),
-		Addrs:    addrs,
-		Caps:     hs.GetCaps(),
-		Version:  hs.GetVersion(),
-		LastSeen: time.Now(),
-		Online:   true,
+		PeerID:    peer,
+		Name:      core.NodeID(req.GetDeviceName()),
+		Addrs:     addrs,
+		Caps:      hs.GetCaps(),
+		Version:   hs.GetVersion(),
+		MachineID: hs.GetMachineId(),
+		LastSeen:  time.Now(),
+		Online:    true,
 	}
 
 	root, err := h.Store.Root()
@@ -818,12 +819,13 @@ func deviceFromProto(pd *nexusv1.Device) (core.Device, error) {
 		addrs = append(addrs, a)
 	}
 	return core.Device{
-		PeerID:   id,
-		Name:     core.NodeID(pd.GetName()),
-		Addrs:    addrs,
-		Caps:     pd.GetCaps(),
-		Version:  pd.GetVersion(),
-		LastSeen: time.Unix(pd.GetLastSeenUnix(), 0),
-		Online:   pd.GetOnline(),
+		PeerID:    id,
+		Name:      core.NodeID(pd.GetName()),
+		Addrs:     addrs,
+		Caps:      pd.GetCaps(),
+		Version:   pd.GetVersion(),
+		MachineID: pd.GetMachineId(),
+		LastSeen:  time.Unix(pd.GetLastSeenUnix(), 0),
+		Online:    pd.GetOnline(),
 	}, nil
 }

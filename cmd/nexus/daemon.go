@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +30,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
+	"github.com/medivhc/nexus-go/internal/upgrade"
 	"github.com/medivhc/nexus-go/internal/vault"
 	"github.com/medivhc/nexus-go/internal/webnode"
 )
@@ -149,6 +152,18 @@ type daemonStatus struct {
 	TunAddr       string `json:"tun_addr,omitempty"`
 	TunOK         *bool  `json:"tun_ok,omitempty"`
 	TunError      string `json:"tun_error,omitempty"`
+	// ArgsSummary is the redacted start command (R154): the flags
+	// this daemon started with, with secrets and tokens scrubbed
+	// (observe.Redact plus URL-userinfo stripping — a SOCKS5 URL
+	// can carry credentials). Never the raw argv: daemon.json is
+	// 0644. The exact argv, for the upgrade watcher's re-exec path,
+	// lives separately in daemon-argv.json (0600).
+	ArgsSummary string `json:"args_summary,omitempty"`
+	// BinarySHA256 is the first 16 hex chars of the live binary's
+	// SHA-256 at start (R154): a reader that hashes the binary on
+	// disk and finds a different value knows the binary was
+	// replaced under this running daemon — "待重启生效".
+	BinarySHA256 string `json:"binary_sha256,omitempty"`
 }
 
 // daemonTUNStatus is the TUN half of daemonStatus, built by
@@ -161,6 +176,66 @@ type daemonTUNStatus struct {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// redactStartupArgs renders the daemon's start command for
+// daemon.json (R154): the argv joined, with secrets scrubbed.
+// observe.Redact handles token-ish key=value pairs; on top of it
+// any URL userinfo (user:pass@ in a SOCKS5 URL) is stripped, since
+// a flag value is not a key=value pair and Redact would not see it.
+// The result must never contain a secret: daemon.json is 0644.
+func redactStartupArgs(args []string) string {
+	scrubbed := make([]string, len(args))
+	for i, a := range args {
+		if idx := strings.Index(a, "://"); idx >= 0 {
+			if at := strings.Index(a[idx+3:], "@"); at >= 0 {
+				a = a[:idx+3] + a[idx+3+at+1:]
+			}
+		}
+		scrubbed[i] = a
+	}
+	return observe.Redact(strings.Join(scrubbed, " "))
+}
+
+// binarySHA256Prefix returns the first 16 hex characters of the
+// running binary's SHA-256 (R154), or "" when the binary cannot be
+// read. The full hash is unnecessary: 64 bits is plenty to detect
+// "the binary on disk is not the one this daemon started from".
+func binarySHA256Prefix() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(sum.Sum(nil))[:16]
+}
+
+// writeDaemonArgv records the daemon's exact start argv in
+// daemon-argv.json (0600) for the upgrade watcher's re-exec path
+// (R67): a foreground daemon restarted after a swap must come back
+// with the same flags. The file is removed on graceful shutdown,
+// next to daemon.json. It holds the raw argv (a flag value could
+// carry credentials), so it is never 0644 and never printed.
+func writeDaemonArgv(dir string) (string, error) {
+	data, err := json.Marshal(struct {
+		Argv []string `json:"argv"`
+	}{Argv: os.Args})
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "daemon-argv.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
 
 func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryErr string, tun daemonTUNStatus) (string, error) {
 	st := daemonStatus{
@@ -175,6 +250,8 @@ func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryE
 		TunAddr:       tun.Addr,
 		TunOK:         tun.OK,
 		TunError:      tun.Error,
+		ArgsSummary:   redactStartupArgs(os.Args),
+		BinarySHA256:  binarySHA256Prefix(),
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
@@ -339,9 +416,22 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// memory-only recording; the daemon never fails to start over it.
 	obs, closeObs := newObserver(dir)
 	defer closeObs()
+	// R148: this machine's stable id, advertised in the handshake
+	// and in the roster entry. Best-effort: a platform that cannot
+	// provide one reports an empty id ("unknown machine"), never a
+	// daemon that refuses to start. (No log line here: the shared
+	// redacting logger is created below; the empty id is visible
+	// in `nexus devices`.)
+	machineID, _ := platform.MachineID()
+	selfDesc := relay.SelfDesc{
+		Version:   version,
+		Caps:      relay.DefaultCaps(),
+		MachineID: machineID,
+	}
 	tr, err := transport.New(transport.Options{
 		Credentials: store.Credentials(),
 		DeviceName:  deviceName,
+		MachineID:   machineID,
 		Observe:     obs,
 		// Handshake-layer revocation (I4, legacy 5): a revoked
 		// peer's QUIC handshake is refused outright, so no TLS
@@ -425,12 +515,13 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// otherwise leave the roster lying forever — every cross-device
 	// dial goes to the recorded port, not the listening one. The
 	// manager rewrites its own entry (re-signed, version bumped);
-	// a member announces to the manager (op 0x09), which re-signs
-	// it. A failed announce is logged, not fatal: the syncer
+	// a member announces to the manager (op 0x0A self-description,
+	// falling back to op 0x09 addresses-only on an older manager),
+	// which re-signs it. A failed announce is logged, not fatal: the syncer
 	// retries it after each successful pull while the roster still
 	// shows stale addresses for this device.
 	advertised := parseAddrStrings(localAddrs(int(addr.Port())))
-	if changed, version, err := relay.RefreshOwnEntry(store, self, advertised); err != nil {
+	if changed, version, err := relay.RefreshOwnEntry(store, self, advertised, selfDesc); err != nil {
 		logger.Printf("roster: re-advertise own listen addresses failed: %v (roster keeps the recorded addresses)", err)
 	} else if changed {
 		logger.Printf("roster: re-advertised listen addresses %v (roster version %d)", advertised, version)
@@ -438,10 +529,12 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		// Member (no root key): announce to the manager.
 		if rec, merr := store.Manager(); merr == nil && rec.Peer != self {
 			actx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			version, aerr := relay.AnnounceAddrs(actx, adapted, pool, rec.Peer, relay.ResolveManagerAddrs(store, rec), advertised, self, selfPriv)
+			version, selfApplied, aerr := relay.AnnounceSelfOrAddrs(actx, adapted, pool, rec.Peer, relay.ResolveManagerAddrs(store, rec), advertised, selfDesc, self, selfPriv)
 			cancel()
 			if aerr != nil {
 				logger.Printf("roster: announce listen addresses to manager failed: %v (will retry after the next roster pull)", aerr)
+			} else if selfApplied {
+				logger.Printf("roster: manager updated our self-description (roster version %d)", version)
 			} else {
 				logger.Printf("roster: manager updated our listen addresses (roster version %d)", version)
 			}
@@ -498,6 +591,7 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		// pull the syncer announces the listen addresses again
 		// while the roster still shows stale ones for this device.
 		AdvertiseAddrs: advertised,
+		SelfDesc:       selfDesc,
 		SelfKey:        selfPriv,
 		Logger:         logger,
 		OnRevoked:      terminateRevoked,
@@ -660,9 +754,19 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		return err
 	}
 	defer control.RemoveLoopbackToken(dir)
+	// R67: the upgrade shutdown trigger. The UpgradeService calls
+	// requestUpgradeShutdown after staging and spawning the
+	// watcher; the goroutine by the signal handling below turns it
+	// into the same graceful shutdown a SIGTERM performs, so the
+	// watcher can swap the binary once this process has exited.
+	upgradeShutdown := make(chan struct{})
+	var upgradeShutdownOnce sync.Once
+	requestUpgradeShutdown := func() {
+		upgradeShutdownOnce.Do(func() { close(upgradeShutdown) })
+	}
 	ctrlSrv := control.New()
 	ctrlSrv.SetLoopbackToken(token)
-	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
+	ctrlSrv.RegisterNode(control.NewNodeService(store).WithMachineID(machineID).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
 	ctrlSrv.RegisterTerminal(control.NewTerminalService(termMgr))
 	ctrlSrv.RegisterDirectory(control.NewDirectoryService(engine))
 	ctrlSrv.RegisterRouting(control.NewRoutingService(engine).WithPaths(adapted, pool, store))
@@ -714,6 +818,21 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	}
 	agentRunner.Logger = logger
 	ctrlSrv.RegisterAgent(control.NewAgentService(agentRunner, agentQuestions))
+	// R67/R68 (I5 wave C3): the upgrade service. The manager owns
+	// the state dir, the live binary path and the running version;
+	// the fleet path reuses the daemon's transport, pool and roster.
+	upgExe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate nexus binary for upgrades: %w", err)
+	}
+	upgMgr := &upgrade.Manager{Dir: dir, ExePath: upgExe, Version: version}
+	upgMgr.Logger = logger
+	ctrlSrv.RegisterUpgrade(control.NewUpgradeService(upgMgr).
+		WithFleet(adapted, pool, store, self).
+		WithShutdown(requestUpgradeShutdown).
+		WithWatcher(func(target string, rollback bool) error {
+			return spawnUpgradeWatcher(upgExe, dir, target, rollback)
+		}))
 	// Web console (M10, I3 integration): the daemon serves the built
 	// console at "/" on the loopback listener. Static files are not
 	// token-gated (see control.Server.SetConsoleHandler); every API
@@ -832,6 +951,14 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	if err != nil {
 		return fmt.Errorf("write daemon status: %w", err)
 	}
+	// R67/R154: the exact argv for the upgrade watcher's re-exec
+	// path (0600 — the raw argv may carry credentials). A failure
+	// to record it is not fatal: the watcher falls back to the
+	// argv Stage recorded in upgrade.json, then to `daemon` with
+	// default flags.
+	if _, err := writeDaemonArgv(dir); err != nil {
+		logger.Printf("write daemon argv: %v (upgrade re-exec will use default flags)", err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -853,6 +980,13 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 			cancel()
 		}()
 	}
+	// R67: an accepted upgrade shuts the daemon down the same way
+	// (the watcher restarts it on the new binary).
+	go func() {
+		<-upgradeShutdown
+		logger.Println("shutting down for upgrade")
+		cancel()
+	}()
 
 	// The syncer pulls on start and every 5 minutes (and on trigger);
 	// the watcher only acts on the managing device (it logs once and
@@ -894,6 +1028,13 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)
 	_ = os.Remove(statusPath)
+	// daemon-argv.json is intentionally NOT removed here: it is
+	// the upgrade watcher's restart record, and the watcher reads
+	// it after this process has exited. It is rewritten on every
+	// daemon start, so it cannot go stale. (Removing it used to
+	// leave the watcher with no argv at all, and the fallback
+	// exec'd the binary with no subcommand — the daemon never
+	// came back after an upgrade or rollback.)
 	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err

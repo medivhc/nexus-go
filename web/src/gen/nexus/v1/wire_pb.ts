@@ -35,6 +35,14 @@ export class Handshake extends Message<Handshake> {
    */
   deviceName = "";
 
+  /**
+   * machine_id is the stable per-machine identifier (R148): the
+   * same value the roster entry carries. Empty from older binaries.
+   *
+   * @generated from field: string machine_id = 4;
+   */
+  machineId = "";
+
   constructor(data?: PartialMessage<Handshake>) {
     super();
     proto3.util.initPartial(data, this);
@@ -46,6 +54,7 @@ export class Handshake extends Message<Handshake> {
     { no: 1, name: "caps", kind: "map", K: 9 /* ScalarType.STRING */, V: {kind: "scalar", T: 9 /* ScalarType.STRING */} },
     { no: 2, name: "version", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 3, name: "device_name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "machine_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Handshake {

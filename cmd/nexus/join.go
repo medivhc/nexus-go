@@ -13,6 +13,7 @@ import (
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/platform"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
@@ -220,9 +221,14 @@ func cmdJoin(args []string) error {
 	}
 	self, _ := store.Self()
 
+	// R148: the join handshake carries this machine's id, so the
+	// manager records it in the new roster entry. Best-effort: an
+	// unknown machine joins with an empty id.
+	machineID, _ := platform.MachineID()
 	tr, err := transport.New(transport.Options{
 		Credentials: store.Credentials(),
 		DeviceName:  deviceName,
+		MachineID:   machineID,
 	})
 	if err != nil {
 		return fmt.Errorf("build transport: %w", err)

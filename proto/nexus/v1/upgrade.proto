@@ -1,0 +1,119 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// UpgradeService: verified upgrade with automatic rollback (R67) and
+// fleet upgrade from one device (R68). The daemon is the upgrade
+// supervisor: it downloads the new binary, verifies it, swaps it in
+// atomically, restarts, and rolls back to the previous binary when
+// the new one does not come up healthy.
+//
+// Verification is SHA-256 of the downloaded binary (UpgradeSource.sha256,
+// hex): the operator pins the hash when they issue the upgrade, so a
+// corrupted or substituted download is refused before anything is
+// swapped. There is no signature infrastructure in the tree yet;
+// signature verification is a follow-up, not silently claimed here.
+//
+// State machine (UpgradeState): idle -> downloading -> verifying ->
+// installing -> awaiting_restart -> succeeded | failed; a failed
+// install that already swapped restores the previous binary and
+// reports rolled_back. The state survives daemon restarts in
+// upgrade.json next to the state dir, so `nexus upgrade status`
+// reports the truth after a restart, not a fresh "idle".
+service UpgradeService {
+  // GetUpgradeStatus returns the current upgrade state (R67: current
+  // version, target version, progress, result).
+  rpc GetUpgradeStatus(GetUpgradeStatusRequest) returns (GetUpgradeStatusResponse);
+  // StartUpgrade begins an upgrade from source. When restart is
+  // true the daemon restarts itself after the swap (under a service
+  // manager it is restarted by the manager; a detached watcher
+  // process verifies the new version comes up and rolls back when
+  // it does not). The RPC returns as soon as the upgrade is
+  // accepted; poll GetUpgradeStatus for progress.
+  rpc StartUpgrade(StartUpgradeRequest) returns (StartUpgradeResponse);
+  // RollbackUpgrade restores the previous binary (the .prev backup
+  // kept by the last upgrade) and restarts the daemon.
+  rpc RollbackUpgrade(RollbackUpgradeRequest) returns (RollbackUpgradeResponse);
+  // UpgradeFleet (R68) fans the same source out to the named roster
+  // devices (or all of them except this one when all is true) by
+  // calling each device's UpgradeService over the QUIC control
+  // plane, then polls each until it reaches a terminal state or the
+  // per-device timeout elapses. The response carries one result per
+  // device; a device that never answers is reported, not hidden.
+  rpc UpgradeFleet(UpgradeFleetRequest) returns (UpgradeFleetResponse);
+}
+
+enum UpgradeState {
+  UPGRADE_STATE_UNSPECIFIED = 0;
+  UPGRADE_STATE_IDLE = 1;
+  UPGRADE_STATE_DOWNLOADING = 2;
+  UPGRADE_STATE_VERIFYING = 3;
+  UPGRADE_STATE_INSTALLING = 4;
+  UPGRADE_STATE_AWAITING_RESTART = 5;
+  UPGRADE_STATE_SUCCEEDED = 6;
+  UPGRADE_STATE_FAILED = 7;
+  UPGRADE_STATE_ROLLED_BACK = 8;
+  UPGRADE_STATE_ROLLING_BACK = 9;
+}
+
+// UpgradeSource names the new binary. url is an https (or file, for
+// tests) URL; sha256 is the lowercase hex SHA-256 of the exact bytes
+// at url. A download whose hash does not match is discarded and the
+// upgrade fails before any swap.
+message UpgradeSource {
+  string version = 1;
+  string url = 2;
+  string sha256 = 3;
+}
+
+message GetUpgradeStatusRequest {}
+
+message GetUpgradeStatusResponse {
+  UpgradeState state = 1;
+  string current_version = 2;
+  string target_version = 3;
+  int32 progress_percent = 4;
+  // error is the failure reason when state is failed or rolled_back.
+  string error = 5;
+  // restart_pending is true once the new binary is installed but
+  // this daemon is still the old one (R154: "待重启生效" marker).
+  bool restart_pending = 6;
+  int64 updated_unix = 7;
+}
+
+message StartUpgradeRequest {
+  UpgradeSource source = 1;
+  bool restart = 2;
+}
+
+message StartUpgradeResponse {
+  UpgradeState state = 1;
+}
+
+message RollbackUpgradeRequest {}
+
+message RollbackUpgradeResponse {
+  UpgradeState state = 1;
+  string version = 2;
+}
+
+message UpgradeFleetRequest {
+  UpgradeSource source = 1;
+  // devices are roster names (or peer-id hex); empty with all=false
+  // is an error.
+  repeated string devices = 2;
+  bool all = 3;
+}
+
+message DeviceUpgradeResult {
+  string device = 1;
+  UpgradeState state = 2;
+  string version = 3;
+  string error = 4;
+}
+
+message UpgradeFleetResponse {
+  repeated DeviceUpgradeResult results = 1;
+}

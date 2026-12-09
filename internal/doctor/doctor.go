@@ -44,9 +44,12 @@ package doctor
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -123,6 +126,10 @@ type IdentityReader interface {
 	// non-managing device; RootPublic is the fallback for that case.
 	RootPublic() (ed25519.PublicKey, error)
 	Roster() ([]core.Device, error)
+	// RecoveryCheck reports the transcription-verification state
+	// (R144) for the current root generation: whether the operator
+	// has copied the recovery code and proved the copy by re-entry.
+	RecoveryCheck() (identity.RecoveryCheck, error)
 }
 
 // Options configures a Runner. Zero values are replaced with defaults by
@@ -290,7 +297,9 @@ func (r *Runner) Run(ctx context.Context, emit func(Check)) Report {
 	roster, rosterCheck := r.checkRoster()
 	run(rosterCheck)
 	run(r.checkRootKey())
+	run(r.checkRecovery())
 	run(r.checkListener())
+	run(r.checkStartup())
 	run(r.checkTUN())
 	if !r.skipRemote {
 		for _, c := range r.checkPeerDial(ctx, roster) {
@@ -437,6 +446,127 @@ type daemonStatus struct {
 	TunAddr  string `json:"tun_addr,omitempty"`
 	TunOK    *bool  `json:"tun_ok,omitempty"`
 	TunError string `json:"tun_error,omitempty"`
+	// Startup summary (R154, I5-C3): the redacted start command and
+	// the first 16 hex chars of the live binary's SHA-256 at start.
+	// A reader that hashes the binary on disk and finds a different
+	// value knows the binary was replaced under this running daemon.
+	ArgsSummary  string `json:"args_summary,omitempty"`
+	BinarySHA256 string `json:"binary_sha256,omitempty"`
+}
+
+// checkRecovery verifies the recovery code was copied and its copy
+// proved by re-entry (R144, I5-C3). Only the managing device can
+// answer: members pass with "the code lives on the managing device",
+// and a device with no network yet passes with "no code exists yet".
+// An unverified manager warns — the network still works, but the
+// root is one disk failure away from unrecoverable.
+func (r *Runner) checkRecovery() Check {
+	const name = "recovery"
+	root, err := r.store.Root()
+	if err != nil {
+		if errors.Is(err, identity.ErrNoRoot) {
+			return Check{Name: name, Status: StatusPass,
+				Detail: "no network yet — no recovery code exists"}
+		}
+		if errors.Is(err, identity.ErrNotManagingDevice) {
+			return Check{Name: name, Status: StatusPass,
+				Detail: "not the managing device — the recovery code lives on the managing device"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot read recovery state: %v", err),
+			Hint:   "check the state directory permissions"}
+	}
+	if len(root.Private) == 0 {
+		return Check{Name: name, Status: StatusPass,
+			Detail: "not the managing device — the recovery code lives on the managing device"}
+	}
+	check, err := r.store.RecoveryCheck()
+	if err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot read recovery state: %v", err),
+			Hint:   "check the state directory permissions"}
+	}
+	if check.Verified {
+		return Check{Name: name, Status: StatusPass,
+			Detail: fmt.Sprintf("recovery code for generation %d verified by re-entry %s",
+				check.Generation, check.VerifiedAt.Format(time.RFC3339))}
+	}
+	return Check{Name: name, Status: StatusWarn,
+		Detail: fmt.Sprintf("recovery code for generation %d has not been transcription-verified — a mistyped copy would only be discovered when the root is needed", check.Generation),
+		Hint:   "copy the code (`nexus recover show`) and prove the copy with `nexus recover --verify`"}
+}
+
+// checkStartup reports the daemon's start arguments (redacted, R154)
+// and whether a restart is pending: an upgrade staged and awaiting
+// restart (upgrade.json state), or the binary on disk no longer
+// matching the hash the running daemon recorded at start. Either
+// leg alone is enough — a staged upgrade with the old binary still
+// on disk is pending, and a replaced binary with no upgrade record
+// is pending too.
+func (r *Runner) checkStartup() Check {
+	const name = "startup"
+	raw, err := os.ReadFile(filepath.Join(r.homeDir, "daemon.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: "daemon not running — no startup args to report",
+				Hint:   "start the daemon; its start command and binary hash are then recorded in daemon.json"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon status file unreadable: %v", err),
+			Hint:   "check the permissions on daemon.json, or restart the daemon to rewrite it"}
+	}
+	var st daemonStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon.json is malformed: %v", err),
+			Hint:   "delete the stale daemon.json and restart the daemon to rewrite it"}
+	}
+	if up, uerr := os.ReadFile(filepath.Join(r.homeDir, "upgrade.json")); uerr == nil {
+		var us struct {
+			State         string `json:"state"`
+			TargetVersion string `json:"target_version"`
+		}
+		if json.Unmarshal(up, &us) == nil && us.State == "awaiting-restart" {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: fmt.Sprintf("restart pending: upgrade to %s is staged — restart the daemon to take it (started %s with: %s)",
+					us.TargetVersion, time.Unix(st.StartedAtUnix, 0).Format(time.RFC3339), st.ArgsSummary),
+				Hint: "restart the daemon (`nexus upgrade apply` or the service manager)"}
+		}
+	}
+	if st.BinarySHA256 != "" {
+		if current := executableSHA256Prefix(); current != "" && current != st.BinarySHA256 {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: fmt.Sprintf("restart pending: the binary on disk changed since this daemon started (was %s, now %s) — the running daemon is still the old binary",
+					st.BinarySHA256, current),
+				Hint: "restart the daemon to run the new binary"}
+		}
+	}
+	detail := fmt.Sprintf("daemon %s started %s", st.Version, time.Unix(st.StartedAtUnix, 0).Format(time.RFC3339))
+	if st.ArgsSummary != "" {
+		detail += fmt.Sprintf(" with: %s", st.ArgsSummary)
+	}
+	return Check{Name: name, Status: StatusPass, Detail: detail}
+}
+
+// executableSHA256Prefix returns the first 16 hex characters of the
+// running binary's SHA-256 (R154), or "" when it cannot be read.
+// Mirrors the daemon's own recording in cmd/nexus/daemon.go.
+func executableSHA256Prefix() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(sum.Sum(nil))[:16]
 }
 
 // checkListener verifies the daemon is listening, using the address named

@@ -98,14 +98,21 @@ func ruleFromProto(p *nexusv1.Rule) routing.Rule {
 }
 
 // ListRules returns the routing rules in R150 match order, with the
-// built-in default rule (.internal -> direct) last.
+// built-in default rule (.internal -> direct) last. The response
+// carries the current policy version (R152): a `manage rule submit`
+// pins that version, so a policy that changed between preview and
+// submit is refused instead of applied blind.
 func (s *RoutingService) ListRules(ctx context.Context, req *connect.Request[nexusv1.ListRulesRequest]) (*connect.Response[nexusv1.ListRulesResponse], error) {
 	rules := s.engine.ListRules()
 	out := make([]*nexusv1.Rule, 0, len(rules))
 	for _, r := range rules {
 		out = append(out, ruleToProto(r))
 	}
-	return connect.NewResponse(&nexusv1.ListRulesResponse{Rules: out}), nil
+	version, err := s.engine.RulesVersion()
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("routing: ListRules: policy version: %w", err))
+	}
+	return connect.NewResponse(&nexusv1.ListRulesResponse{Rules: out, PolicyVersion: version}), nil
 }
 
 // SetRule adds or replaces one rule (R150) and activates it
@@ -114,7 +121,26 @@ func (s *RoutingService) ListRules(ctx context.Context, req *connect.Request[nex
 // successful application records an M12 rule-change event from
 // inside the engine (see Engine.SetRule in rules.go) — the handler
 // needs no further change.
+//
+// R152: when the request carries a non-zero expected_version, the
+// write is conditional — it applies only if the policy version is
+// still the one the caller previewed against. A mismatch is
+// FailedPrecondition and changes nothing: the caller re-previews
+// against the new version and submits again. This is the only
+// guard against two operators (or a CLI and the console) editing
+// the policy concurrently; zero means "no expectation" (the old
+// unconditional behaviour, kept for existing callers).
 func (s *RoutingService) SetRule(ctx context.Context, req *connect.Request[nexusv1.SetRuleRequest]) (*connect.Response[nexusv1.SetRuleResponse], error) {
+	if expected := req.Msg.GetExpectedVersion(); expected != 0 {
+		current, err := s.engine.RulesVersion()
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("routing: SetRule: policy version: %w", err))
+		}
+		if current != expected {
+			return nil, connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("routing: policy changed since preview: current version %d, expected %d — re-preview and submit again", current, expected))
+		}
+	}
 	version, err := s.engine.SetRule(ruleFromProto(req.Msg.GetRule()))
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)

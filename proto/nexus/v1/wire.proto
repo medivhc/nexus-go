@@ -13,6 +13,9 @@ message Handshake {
   map<string, string> caps = 1; // G02 capability set
   string version = 2; // software version, e.g. "0.1.0"
   string device_name = 3;
+  // machine_id is the stable per-machine identifier (R148): the
+  // same value the roster entry carries. Empty from older binaries.
+  string machine_id = 4;
 }
 
 // RelayFrame carries one forwarded chunk inside a 0x05 relay stream.

@@ -25,6 +25,9 @@
       "name": "TerminalService"
     },
     {
+      "name": "UpgradeService"
+    },
+    {
       "name": "VaultService"
     }
   ],
@@ -1204,6 +1207,138 @@
         ]
       }
     },
+    "/nexus.v1.UpgradeService/GetUpgradeStatus": {
+      "post": {
+        "summary": "GetUpgradeStatus returns the current upgrade state (R67: current\nversion, target version, progress, result).",
+        "operationId": "UpgradeService_GetUpgradeStatus",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GetUpgradeStatusResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GetUpgradeStatusRequest"
+            }
+          }
+        ],
+        "tags": [
+          "UpgradeService"
+        ]
+      }
+    },
+    "/nexus.v1.UpgradeService/RollbackUpgrade": {
+      "post": {
+        "summary": "RollbackUpgrade restores the previous binary (the .prev backup\nkept by the last upgrade) and restarts the daemon.",
+        "operationId": "UpgradeService_RollbackUpgrade",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RollbackUpgradeResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RollbackUpgradeRequest"
+            }
+          }
+        ],
+        "tags": [
+          "UpgradeService"
+        ]
+      }
+    },
+    "/nexus.v1.UpgradeService/StartUpgrade": {
+      "post": {
+        "summary": "StartUpgrade begins an upgrade from source. When restart is\ntrue the daemon restarts itself after the swap (under a service\nmanager it is restarted by the manager; a detached watcher\nprocess verifies the new version comes up and rolls back when\nit does not). The RPC returns as soon as the upgrade is\naccepted; poll GetUpgradeStatus for progress.",
+        "operationId": "UpgradeService_StartUpgrade",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1StartUpgradeResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1StartUpgradeRequest"
+            }
+          }
+        ],
+        "tags": [
+          "UpgradeService"
+        ]
+      }
+    },
+    "/nexus.v1.UpgradeService/UpgradeFleet": {
+      "post": {
+        "summary": "UpgradeFleet (R68) fans the same source out to the named roster\ndevices (or all of them except this one when all is true) by\ncalling each device's UpgradeService over the QUIC control\nplane, then polls each until it reaches a terminal state or the\nper-device timeout elapses. The response carries one result per\ndevice; a device that never answers is reported, not hidden.",
+        "operationId": "UpgradeService_UpgradeFleet",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1UpgradeFleetResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1UpgradeFleetRequest"
+            }
+          }
+        ],
+        "tags": [
+          "UpgradeService"
+        ]
+      }
+    },
     "/nexus.v1.VaultService/GetSecret": {
       "post": {
         "summary": "GetSecret retrieves a secret by name.",
@@ -1495,9 +1630,30 @@
         },
         "online": {
           "type": "boolean"
+        },
+        "machineId": {
+          "type": "string",
+          "description": "machine_id is the stable per-machine identifier (R148, I5 wave\nC3): /etc/machine-id on Linux, the MachineGuid on Windows, the\nplatform UUID on macOS. Two roster entries with the same\nmachine_id are nodes on the same physical/virtual machine.\nEmpty on entries admitted by an older binary (unknown machine).\nIt is a display grouping hint, not a security claim: like\nlast_seen_unix it is NOT covered by the root roster signature\n(DeviceSigningBytes), but the manager only ever writes the value\nthe device itself signed in its self-announce (op 0x0A)."
         }
       },
       "description": "Device is one node in the network (a machine, a phone, a relay).\npeer_id is the raw 32-byte ed25519 public key; identity == key."
+    },
+    "v1DeviceUpgradeResult": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/v1UpgradeState"
+        },
+        "version": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      }
     },
     "v1ExecRequest": {
       "type": "object",
@@ -1693,6 +1849,39 @@
         "secret": {
           "type": "string",
           "format": "byte"
+        }
+      }
+    },
+    "v1GetUpgradeStatusRequest": {
+      "type": "object"
+    },
+    "v1GetUpgradeStatusResponse": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/definitions/v1UpgradeState"
+        },
+        "currentVersion": {
+          "type": "string"
+        },
+        "targetVersion": {
+          "type": "string"
+        },
+        "progressPercent": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "error": {
+          "type": "string",
+          "description": "error is the failure reason when state is failed or rolled_back."
+        },
+        "restartPending": {
+          "type": "boolean",
+          "description": "restart_pending is true once the new binary is installed but\nthis daemon is still the old one (R154: \"待重启生效\" marker)."
+        },
+        "updatedUnix": {
+          "type": "string",
+          "format": "int64"
         }
       }
     },
@@ -1919,6 +2108,11 @@
             "type": "object",
             "$ref": "#/definitions/v1Rule"
           }
+        },
+        "policyVersion": {
+          "type": "string",
+          "format": "uint64",
+          "description": "policy_version is the version a SetRule with expected_version\nmust name to be accepted (R152)."
         }
       }
     },
@@ -2163,6 +2357,20 @@
         }
       }
     },
+    "v1RollbackUpgradeRequest": {
+      "type": "object"
+    },
+    "v1RollbackUpgradeResponse": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/definitions/v1UpgradeState"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
     "v1RotateRootRequest": {
       "type": "object"
     },
@@ -2296,6 +2504,11 @@
       "properties": {
         "rule": {
           "$ref": "#/definitions/v1Rule"
+        },
+        "expectedVersion": {
+          "type": "string",
+          "format": "uint64",
+          "description": "expected_version is the optimistic-concurrency guard (R152):\nwhen non-zero the rule is only applied when the daemon's policy\nversion equals it, otherwise the RPC fails with\nFailedPrecondition and nothing changes. Zero means \"no check\"\n(the `route set` behaviour)."
         }
       }
     },
@@ -2327,6 +2540,25 @@
         },
         "summary": {
           "type": "string"
+        }
+      }
+    },
+    "v1StartUpgradeRequest": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/definitions/v1UpgradeSource"
+        },
+        "restart": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1StartUpgradeResponse": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "$ref": "#/definitions/v1UpgradeState"
         }
       }
     },
@@ -2444,6 +2676,67 @@
         }
       },
       "description": "TerminalSession is one row of ListSessions: the daemon-side\nrecord, without scrollback (Attach replays that). state is one\nof attached | detached | dead; created_at_unix is seconds since\nthe Unix epoch; owner_peer is the hex PeerID of the device that\nopened the session (empty when unknown)."
+    },
+    "v1UpgradeFleetRequest": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/definitions/v1UpgradeSource"
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "devices are roster names (or peer-id hex); empty with all=false\nis an error."
+        },
+        "all": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1UpgradeFleetResponse": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1DeviceUpgradeResult"
+          }
+        }
+      }
+    },
+    "v1UpgradeSource": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "description": "UpgradeSource names the new binary. url is an https (or file, for\ntests) URL; sha256 is the lowercase hex SHA-256 of the exact bytes\nat url. A download whose hash does not match is discarded and the\nupgrade fails before any swap."
+    },
+    "v1UpgradeState": {
+      "type": "string",
+      "enum": [
+        "UPGRADE_STATE_UNSPECIFIED",
+        "UPGRADE_STATE_IDLE",
+        "UPGRADE_STATE_DOWNLOADING",
+        "UPGRADE_STATE_VERIFYING",
+        "UPGRADE_STATE_INSTALLING",
+        "UPGRADE_STATE_AWAITING_RESTART",
+        "UPGRADE_STATE_SUCCEEDED",
+        "UPGRADE_STATE_FAILED",
+        "UPGRADE_STATE_ROLLED_BACK",
+        "UPGRADE_STATE_ROLLING_BACK"
+      ],
+      "default": "UPGRADE_STATE_UNSPECIFIED"
     }
   }
 }

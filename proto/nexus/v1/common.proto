@@ -24,6 +24,16 @@ message Device {
   string version = 5; // software version, e.g. "0.1.0"
   int64 last_seen_unix = 6;
   bool online = 7;
+  // machine_id is the stable per-machine identifier (R148, I5 wave
+  // C3): /etc/machine-id on Linux, the MachineGuid on Windows, the
+  // platform UUID on macOS. Two roster entries with the same
+  // machine_id are nodes on the same physical/virtual machine.
+  // Empty on entries admitted by an older binary (unknown machine).
+  // It is a display grouping hint, not a security claim: like
+  // last_seen_unix it is NOT covered by the root roster signature
+  // (DeviceSigningBytes), but the manager only ever writes the value
+  // the device itself signed in its self-announce (op 0x0A).
+  string machine_id = 8;
 }
 
 // Service is a published service, addressed as <service>.<device>.internal.

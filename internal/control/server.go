@@ -95,6 +95,12 @@ func (s *Server) RegisterAgent(h nexusv1connect.AgentServiceHandler) {
 	s.mux.Handle(pattern, handler)
 }
 
+// RegisterUpgrade mounts an UpgradeService handler (R67/R68).
+func (s *Server) RegisterUpgrade(h nexusv1connect.UpgradeServiceHandler) {
+	pattern, handler := nexusv1connect.NewUpgradeServiceHandler(h)
+	s.mux.Handle(pattern, handler)
+}
+
 // SetLoopbackToken sets the R158 token the loopback listener requires.
 // Call it before ListenLoopback; the daemon generates a fresh token on
 // every start and writes it to ~/.nexus/control-token. An empty token

@@ -229,8 +229,11 @@ func (*ListRulesRequest) Descriptor() ([]byte, []int) {
 }
 
 type ListRulesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Rules         []*Rule                `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Rules []*Rule                `protobuf:"bytes,1,rep,name=rules,proto3" json:"rules,omitempty"`
+	// policy_version is the version a SetRule with expected_version
+	// must name to be accepted (R152).
+	PolicyVersion uint64 `protobuf:"varint,2,opt,name=policy_version,json=policyVersion,proto3" json:"policy_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -272,11 +275,24 @@ func (x *ListRulesResponse) GetRules() []*Rule {
 	return nil
 }
 
+func (x *ListRulesResponse) GetPolicyVersion() uint64 {
+	if x != nil {
+		return x.PolicyVersion
+	}
+	return 0
+}
+
 type SetRuleRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Rule          *Rule                  `protobuf:"bytes,1,opt,name=rule,proto3" json:"rule,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Rule  *Rule                  `protobuf:"bytes,1,opt,name=rule,proto3" json:"rule,omitempty"`
+	// expected_version is the optimistic-concurrency guard (R152):
+	// when non-zero the rule is only applied when the daemon's policy
+	// version equals it, otherwise the RPC fails with
+	// FailedPrecondition and nothing changes. Zero means "no check"
+	// (the `route set` behaviour).
+	ExpectedVersion uint64 `protobuf:"varint,2,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SetRuleRequest) Reset() {
@@ -314,6 +330,13 @@ func (x *SetRuleRequest) GetRule() *Rule {
 		return x.Rule
 	}
 	return nil
+}
+
+func (x *SetRuleRequest) GetExpectedVersion() uint64 {
+	if x != nil {
+		return x.ExpectedVersion
+	}
+	return 0
 }
 
 type SetRuleResponse struct {
@@ -939,11 +962,13 @@ const file_nexus_v1_routing_proto_rawDesc = "" +
 	"via_target\x18\a \x01(\tR\tviaTarget\x12\x16\n" +
 	"\x06region\x18\b \x01(\tR\x06region\x12\x14\n" +
 	"\x05fixed\x18\t \x01(\bR\x05fixed\"\x12\n" +
-	"\x10ListRulesRequest\"9\n" +
+	"\x10ListRulesRequest\"`\n" +
 	"\x11ListRulesResponse\x12$\n" +
-	"\x05rules\x18\x01 \x03(\v2\x0e.nexus.v1.RuleR\x05rules\"4\n" +
+	"\x05rules\x18\x01 \x03(\v2\x0e.nexus.v1.RuleR\x05rules\x12%\n" +
+	"\x0epolicy_version\x18\x02 \x01(\x04R\rpolicyVersion\"_\n" +
 	"\x0eSetRuleRequest\x12\"\n" +
-	"\x04rule\x18\x01 \x01(\v2\x0e.nexus.v1.RuleR\x04rule\"+\n" +
+	"\x04rule\x18\x01 \x01(\v2\x0e.nexus.v1.RuleR\x04rule\x12)\n" +
+	"\x10expected_version\x18\x02 \x01(\x04R\x0fexpectedVersion\"+\n" +
 	"\x0fSetRuleResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversion\"9\n" +
 	"\x13ExplainRouteRequest\x12\x10\n" +

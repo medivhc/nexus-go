@@ -20,11 +20,21 @@ const Version = "0.1.0"
 // "multipath" is "app-agg-1": application-layer multi-connection
 // aggregation (SPK-1). Never bare "1": that would imply RFC 9425 native
 // multipath, which quic-go v0.54.0 does not have.
+//
+// Runtime capability labels (R148) must match what this node actually
+// does: terminal/service/vault are served by every daemon, so they
+// are "1"; exit is "0" until the exit-forward protocol lands (I5 —
+// a via rule naming a device exit still blocks instead of drifting,
+// see routing.Engine). "files" stays "0" (file sync is V1.1, M7).
 func DefaultCaps() map[string]string {
 	return map[string]string{
 		"multipath": "app-agg-1",
 		"relay":     "1",
 		"files":     "0",
+		"terminal":  "1",
+		"service":   "1",
+		"vault":     "1",
+		"exit":      "0",
 	}
 }
 

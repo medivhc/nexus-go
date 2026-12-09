@@ -68,11 +68,19 @@ const (
 //     RFC 9425 native multipath, which quic-go v0.54.0 does not have.
 //   - "datagram": "1" — QUIC datagrams (RFC 9221) are always on.
 //   - "files": "0" — file sync is V1.1 (M7); explicitly unavailable.
+//   - "terminal"/"service"/"vault": "1" — every daemon serves them
+//     (R148 runtime capability labels, matching relay.DefaultCaps).
+//   - "exit": "0" — device exits need the exit-forward protocol
+//     (I5, not in tree); a peer advertising exit "1" is lying.
 func defaultCaps() core.CapabilitySet {
 	return core.CapabilitySet{
 		"multipath": "app-agg-1",
 		"datagram":  "1",
 		"files":     "0",
+		"terminal":  "1",
+		"service":   "1",
+		"vault":     "1",
+		"exit":      "0",
 	}
 }
 
@@ -85,6 +93,8 @@ type Options struct {
 	Version string
 	// DeviceName advertised in the handshake; defaults to "".
 	DeviceName string
+	// MachineID advertised in the handshake (R148); defaults to "".
+	MachineID string
 	// LocalCaps overrides defaultCaps; nil means defaultCaps().
 	LocalCaps core.CapabilitySet
 	// QUICConfig overrides the default *quic.Config. It is cloned;
@@ -780,6 +790,7 @@ func (t *quicTransport) localHandshake() *nexusv1.Handshake {
 		Caps:       t.localCaps(),
 		Version:    t.version(),
 		DeviceName: t.opts.DeviceName,
+		MachineId:  t.opts.MachineID,
 	}
 }
 
@@ -927,6 +938,7 @@ type quicConn struct {
 	peerCaps       core.CapabilitySet
 	peerVersion    string
 	peerDeviceName string
+	peerMachineID  string
 
 	// mu guards extraTransports: egresses acquired through Migrate.
 	mu              sync.Mutex
@@ -961,6 +973,7 @@ func (c *quicConn) setPeerHandshake(hs *nexusv1.Handshake) {
 	c.peerCaps = caps
 	c.peerVersion = hs.GetVersion()
 	c.peerDeviceName = hs.GetDeviceName()
+	c.peerMachineID = hs.GetMachineId()
 }
 
 func (c *quicConn) setRTT(rtt time.Duration) {
@@ -1124,6 +1137,14 @@ func (c *quicConn) PeerDeviceName() string {
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
 	return c.peerDeviceName
+}
+
+// PeerMachineID is the machine ID the peer advertised in its
+// handshake (R148); "" when the peer predates machine IDs.
+func (c *quicConn) PeerMachineID() string {
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	return c.peerMachineID
 }
 
 // PeerSupports reports whether the peer advertised capability name with a
