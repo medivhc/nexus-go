@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
+	"net"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseMixedArgs(t *testing.T) {
@@ -76,41 +79,76 @@ func TestParseManagerAddrHostname(t *testing.T) {
 }
 
 // TestParseManagerAddrsAllIPs (N12): a hostname resolves to EVERY
-// address, not just the first — localhost carries both families here,
-// and --via must try each in turn.
+// address, not just the first — --via must try each in turn.
+//
+// The expected set is resolved independently with the same resolver
+// call the product code uses (net.DefaultResolver.LookupNetIP, "ip"),
+// instead of hardcoding 127.0.0.1 + ::1: whether localhost carries
+// both families depends on the machine's resolver — on some hosts
+// (e.g. xc-pc-linux) Go's resolver returns only 127.0.0.1 even though
+// ::1 exists in /etc/hosts, so a hardcoded dual-stack expectation
+// fails there for an environment reason, not a product bug. Comparing
+// against the live resolver set keeps the test environment-independent
+// while still catching the regression it exists for: if
+// parseManagerAddrs returned only the first address, the set would
+// differ whenever the resolver returns more than one (as it does on
+// dual-stack hosts). The port is asserted on every address.
 func TestParseManagerAddrsAllIPs(t *testing.T) {
+	// resolveHostAddrs returns the set of addresses the system
+	// resolver currently reports for host, with port applied.
+	// It mirrors the product code's lookup (same resolver, same
+	// "ip" network, same Unmap + dedup) so the comparison is
+	// apples-to-apples; the test's value is in the set comparison,
+	// not in re-implementing resolution.
+	resolveHostAddrs := func(host string, port int) map[netip.AddrPort]bool {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			t.Fatalf("resolving %q: %v", host, err)
+		}
+		want := map[netip.AddrPort]bool{}
+		for _, ip := range ips {
+			want[netip.AddrPortFrom(ip.Unmap(), uint16(port))] = true
+		}
+		if len(want) == 0 {
+			t.Fatalf("resolving %q: no addresses", host)
+		}
+		return want
+	}
+	// assertExactSet fails unless got contains exactly the addresses
+	// in want (same members, no extras, no omissions), each on port.
+	assertExactSet := func(got []netip.AddrPort, want map[netip.AddrPort]bool, port int, input string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s = %v, want %v", input, got, want)
+		}
+		for _, a := range got {
+			if !want[a] {
+				t.Fatalf("%s = %v, want %v", input, got, want)
+			}
+			if int(a.Port()) != port {
+				t.Fatalf("%s addr %v has port %d, want %d", input, a, a.Port(), port)
+			}
+		}
+	}
+
+	want := resolveHostAddrs("localhost", 4433)
+	t.Logf("localhost resolves to %d address(es): %v", len(want), want)
 	addrs, err := parseManagerAddrs("localhost")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[netip.AddrPort]bool{
-		netip.MustParseAddrPort("127.0.0.1:4433"): true,
-		netip.MustParseAddrPort("[::1]:4433"):     true,
-	}
-	if len(addrs) != len(want) {
-		t.Fatalf("localhost = %v, want %v", addrs, want)
-	}
-	for _, a := range addrs {
-		if !want[a] {
-			t.Fatalf("localhost = %v, want %v", addrs, want)
-		}
-		if a.Port() != 4433 {
-			t.Fatalf("localhost addr %v has port %d, want 4433", a, a.Port())
-		}
-	}
+	assertExactSet(addrs, want, 4433, "localhost")
+
 	// An explicit port is preserved on every resolved address.
+	want9999 := resolveHostAddrs("localhost", 9999)
 	addrs, err = parseManagerAddrs("localhost:9999")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(addrs) != len(want) {
-		t.Fatalf("localhost:9999 = %v, want %d addresses", addrs, len(want))
-	}
-	for _, a := range addrs {
-		if a.Port() != 9999 {
-			t.Fatalf("localhost:9999 addr %v has port %d, want 9999", a, a.Port())
-		}
-	}
+	assertExactSet(addrs, want9999, 9999, "localhost:9999")
 	// An IP literal yields exactly itself; a bare host defaults to
 	// :4433.
 	addrs, err = parseManagerAddrs("10.0.0.4:1234")
