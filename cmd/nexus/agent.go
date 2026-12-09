@@ -80,6 +80,11 @@ Flags for submit:
   --timeout <dur>   whole-task budget (Go duration, e.g. 5m; a bare
                     number means seconds; default 30m, max 24h)
   --max-steps <n>   step budget (default 10, max 1000)
+  --max-cost-cents <n>
+                    cost budget in cents (default 0 = no limit; no V1
+                    tool reports a cost, so it trips only when a
+                    metered tool lands — see nexus agent replay,
+                    which prints the cost actually incurred)
   --goal-file <f>   read the goal from a file instead of the arguments
   --follow          stream events after submitting (like events)
 
@@ -149,6 +154,7 @@ func cmdAgentSubmit(args []string) error {
 	tools := "terminal_exec"
 	timeout := 30 * time.Minute
 	maxSteps := 0
+	maxCostCents := int64(0)
 	goalFile := ""
 	follow := false
 	var goalArgs []string
@@ -188,6 +194,16 @@ func cmdAgentSubmit(args []string) error {
 				return fmt.Errorf("--max-steps %q: needs a non-negative number", v)
 			}
 			maxSteps, i = n2, n
+		case a == "--max-cost-cents" || strings.HasPrefix(a, "--max-cost-cents="):
+			v, n, err := flagValue(args, i, "max-cost-cents")
+			if err != nil {
+				return err
+			}
+			var n2 int64
+			if _, err := fmt.Sscanf(v, "%d", &n2); err != nil || n2 < 0 {
+				return fmt.Errorf("--max-cost-cents %q: needs a non-negative number of cents", v)
+			}
+			maxCostCents, i = n2, n
 		case a == "--goal-file" || strings.HasPrefix(a, "--goal-file="):
 			v, n, err := flagValue(args, i, "goal-file")
 			if err != nil {
@@ -233,10 +249,11 @@ func cmdAgentSubmit(args []string) error {
 	}
 	resp, err := c.Agent.SubmitTask(context.Background(), connect.NewRequest(&nexusv1.SubmitTaskRequest{
 		Task: &nexusv1.Task{
-			Goal:      goal,
-			Tools:     toolList,
-			MaxSteps:  int32(maxSteps),
-			TimeoutMs: timeout.Milliseconds(),
+			Goal:         goal,
+			Tools:        toolList,
+			MaxSteps:     int32(maxSteps),
+			TimeoutMs:    timeout.Milliseconds(),
+			MaxCostCents: maxCostCents,
 		},
 	}))
 	if err != nil {
@@ -379,7 +396,7 @@ func cmdAgentReplay(args []string) error {
 	rec := sum.Record
 	fmt.Printf("task %s  status %s\n", rec.ID, rec.Status)
 	fmt.Printf("goal:\n%s\n", rec.Goal)
-	fmt.Printf("tools: %s  max_steps %d  timeout %dms\n", strings.Join(toolStrings(rec.Tools), ","), rec.MaxSteps, rec.TimeoutMs)
+	fmt.Printf("tools: %s  max_steps %d  timeout %dms  max_cost_cents %d  cost_cents %d\n", strings.Join(toolStrings(rec.Tools), ","), rec.MaxSteps, rec.TimeoutMs, rec.MaxCostCents, rec.CostCents)
 	fmt.Printf("created %s", rec.CreatedAt.Format(time.RFC3339))
 	if !rec.FinishedAt.IsZero() {
 		fmt.Printf("  finished %s", rec.FinishedAt.Format(time.RFC3339))
@@ -495,15 +512,37 @@ func cmdAgentAnswer(args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: nexus agent answer <question-id> <answer...>")
 	}
+	answer := strings.Join(args[1:], " ")
+	// Answer over the RPC first (I5 A3, proto proposal P2): the
+	// daemon validates with the same rules as the file path and
+	// wakes the waiter at once, instead of waiting for the 1s
+	// Watch poll. An RPC error is the daemon's verdict (unknown
+	// question, invalid answer, already answered) — report it,
+	// do not fall back to the file and disagree with the store.
+	// Only a dial failure (no daemon to talk to) falls back to
+	// writing the answer file, which the daemon picks up on
+	// restart via QuestionStore.Watch.
+	c, err := control.DialLocal()
+	if err == nil {
+		resp, err := c.Agent.AnswerQuestion(context.Background(), connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+			QuestionId: args[0],
+			Answer:     answer,
+		}))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("answered %s: %s\n", args[0], resp.Msg.NormalizedAnswer)
+		return nil
+	}
 	dir, err := agentDir()
 	if err != nil {
 		return err
 	}
-	norm, err := agent.AnswerFile(dir+"/questions", args[0], strings.Join(args[1:], " "))
+	norm, err := agent.AnswerFile(dir+"/questions", args[0], answer)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("answered %s: %s\n", args[0], norm)
+	fmt.Printf("answered %s: %s (daemon unreachable; wrote the answer file, it will be picked up on restart)\n", args[0], norm)
 	return nil
 }
 

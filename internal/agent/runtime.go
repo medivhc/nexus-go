@@ -49,6 +49,9 @@ type taskState struct {
 	steps  []Step
 	cancel context.CancelFunc
 	done   chan struct{}
+	// meter is the task's cost ledger (M2): every step's reported
+	// cost lands here, and finish() records its total.
+	meter *Meter
 
 	mu     sync.Mutex
 	status string // running | done | failed | cancelled
@@ -107,7 +110,7 @@ func NewRunner(dir string, exec ExecRunner, lister ServiceLister, qs *QuestionSt
 			Detail: "daemon restarted: the task's runner is gone and its process (if any) is no longer owned by this daemon; check the process table",
 			At:     time.Now(),
 		})
-		r.writeTaskRecord(rec.ID, "failed", "daemon restarted: the task's runner is gone and its process (if any) is no longer owned by this daemon; check the process table", true)
+		r.writeTaskRecord(rec.ID, "failed", "daemon restarted: the task's runner is gone and its process (if any) is no longer owned by this daemon; check the process table", true, -1)
 	}
 	return r, nil
 }
@@ -171,7 +174,8 @@ func (r *Runner) Submit(ctx context.Context, task Task) (TaskID, error) {
 	st := &taskState{
 		id: id, task: task, steps: steps, cancel: cancel,
 		done: make(chan struct{}), status: "running",
-		subs: map[chan TaskEvent]struct{}{},
+		meter: &Meter{},
+		subs:  map[chan TaskEvent]struct{}{},
 	}
 	r.mu.Lock()
 	r.tasks[id] = st
@@ -258,6 +262,19 @@ func (r *Runner) run(ctx context.Context, st *taskState) {
 		}
 		r.emit(st, EventToolResult, fmt.Sprintf("step %d: %s", i+1, result))
 		r.appendTranscript(st.id, fmt.Sprintf("--- step %d: %s ---\n", i+1, result))
+		// Meter the step (M2): a tool that reports a cost adds it
+		// to the task's ledger, and a cost budget over its limit
+		// ends the task now — before the next step starts. Zero
+		// MaxCostCents means no cost limit; a cost over the limit
+		// (strictly greater — at the limit is still allowed) ends
+		// the task as budget_exceeded, like the step/time budgets.
+		if cr, ok := tool.(CostReporter); ok {
+			st.meter.Add(cr.CostCents())
+		}
+		if st.task.Budget.MaxCostCents > 0 && st.meter.Total() > st.task.Budget.MaxCostCents {
+			r.finish(st, EventBudgetExceeded, fmt.Sprintf("budget exceeded: cost %d cents over max %d", st.meter.Total(), st.task.Budget.MaxCostCents))
+			return
+		}
 	}
 	r.finish(st, EventDone, fmt.Sprintf("task %s done: %d step(s)", st.id, len(st.steps)))
 }
@@ -296,7 +313,7 @@ func (r *Runner) finish(st *taskState, typ, detail string) {
 	st.mu.Lock()
 	st.status = status
 	st.mu.Unlock()
-	r.writeTaskRecord(st.id, status, errMsg, true)
+	r.writeTaskRecord(st.id, status, errMsg, true, st.meter.Total())
 	r.emit(st, typ, detail)
 	st.mu.Lock()
 	subs := make([]chan TaskEvent, 0, len(st.subs))
@@ -497,7 +514,10 @@ func (r *Runner) appendTranscriptBytes(id TaskID, data []byte) {
 
 // writeTaskRecord rewrites task.json with the given status. finished
 // records the terminal timestamp; running records leave it zero.
-func (r *Runner) writeTaskRecord(id TaskID, status, errMsg string, finished bool) {
+// costCents is the task's metered total (M2): a negative value keeps
+// the stored cost (the orphan-reconciliation path has no meter to
+// read), any other value replaces it.
+func (r *Runner) writeTaskRecord(id TaskID, status, errMsg string, finished bool, costCents int64) {
 	sum, err := LoadTask(r.Dir, id)
 	if err != nil {
 		r.logf("agent: read task record for %s: %v", id, err)
@@ -506,6 +526,9 @@ func (r *Runner) writeTaskRecord(id TaskID, status, errMsg string, finished bool
 	rec := sum.Record
 	rec.Status = status
 	rec.Error = errMsg
+	if costCents >= 0 {
+		rec.CostCents = costCents
+	}
 	if finished {
 		rec.FinishedAt = time.Now()
 	}

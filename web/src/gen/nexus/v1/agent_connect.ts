@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { AskHumanRequest, AskHumanResponse, CancelTaskRequest, CancelTaskResponse, SubmitTaskRequest, SubmitTaskResponse, TaskEventsRequest, TaskEventsResponse } from "./agent_pb.js";
+import { AnswerQuestionRequest, AnswerQuestionResponse, AskHumanRequest, AskHumanResponse, CancelTaskRequest, CancelTaskResponse, SubmitTaskRequest, SubmitTaskResponse, TaskEventsRequest, TaskEventsResponse } from "./agent_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -59,6 +59,22 @@ export const AgentService = {
       name: "AskHuman",
       I: AskHumanRequest,
       O: AskHumanResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * AnswerQuestion answers a pending question (R139, I5 A3): the RPC
+     * form of `nexus agent answer`, so an answer no longer depends on
+     * the CLI and the daemon sharing a machine (the file path stays as
+     * the fallback when the daemon is down). Remote (cross-device)
+     * answering dials this RPC over the QUIC control plane; the
+     * dial-out is a follow-up, not part of this method.
+     *
+     * @generated from rpc nexus.v1.AgentService.AnswerQuestion
+     */
+    answerQuestion: {
+      name: "AnswerQuestion",
+      I: AnswerQuestionRequest,
+      O: AnswerQuestionResponse,
       kind: MethodKind.Unary,
     },
   }

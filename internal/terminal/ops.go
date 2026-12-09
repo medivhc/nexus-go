@@ -247,9 +247,12 @@ func (m *Manager) ExecStream(ctx context.Context, req ExecRequest, onChunk func(
 // the pump marks it dead. A process that ignores SIGHUP keeps
 // running; the caller retries with kill=true. A remote session is
 // closed on its owning daemon over a 0x02 close frame with the same
-// kill flag; the local ref is marked dead only for kill=true.
-// A session that is already dead (or already closed) is a no-op:
-// the record stays for its scrollback.
+// kill flag; the local ref is marked dead for kill=true, and for
+// kill=false once the process is known to have exited (the close
+// probe asks the owner right after the close; an attached pump
+// learns it from the owner's "end" frame). A session that is
+// already dead (or already closed) is a no-op: the record stays
+// for its scrollback.
 func (m *Manager) CloseSession(ctx context.Context, id string, kill bool) error {
 	m.mu.Lock()
 	s, ok := m.sessions[id]

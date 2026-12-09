@@ -41,6 +41,9 @@ const (
 	AgentServiceCancelTaskProcedure = "/nexus.v1.AgentService/CancelTask"
 	// AgentServiceAskHumanProcedure is the fully-qualified name of the AgentService's AskHuman RPC.
 	AgentServiceAskHumanProcedure = "/nexus.v1.AgentService/AskHuman"
+	// AgentServiceAnswerQuestionProcedure is the fully-qualified name of the AgentService's
+	// AnswerQuestion RPC.
+	AgentServiceAnswerQuestionProcedure = "/nexus.v1.AgentService/AnswerQuestion"
 )
 
 // AgentServiceClient is a client for the nexus.v1.AgentService service.
@@ -54,6 +57,13 @@ type AgentServiceClient interface {
 	// AskHuman asks the owner a structured question (R139); the answer is
 	// data, and the question may wake the owner with a push.
 	AskHuman(context.Context, *connect.Request[v1.AskHumanRequest]) (*connect.Response[v1.AskHumanResponse], error)
+	// AnswerQuestion answers a pending question (R139, I5 A3): the RPC
+	// form of `nexus agent answer`, so an answer no longer depends on
+	// the CLI and the daemon sharing a machine (the file path stays as
+	// the fallback when the daemon is down). Remote (cross-device)
+	// answering dials this RPC over the QUIC control plane; the
+	// dial-out is a follow-up, not part of this method.
+	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
 }
 
 // NewAgentServiceClient constructs a client for the nexus.v1.AgentService service. By default, it
@@ -91,15 +101,22 @@ func NewAgentServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(agentServiceMethods.ByName("AskHuman")),
 			connect.WithClientOptions(opts...),
 		),
+		answerQuestion: connect.NewClient[v1.AnswerQuestionRequest, v1.AnswerQuestionResponse](
+			httpClient,
+			baseURL+AgentServiceAnswerQuestionProcedure,
+			connect.WithSchema(agentServiceMethods.ByName("AnswerQuestion")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // agentServiceClient implements AgentServiceClient.
 type agentServiceClient struct {
-	submitTask *connect.Client[v1.SubmitTaskRequest, v1.SubmitTaskResponse]
-	taskEvents *connect.Client[v1.TaskEventsRequest, v1.TaskEventsResponse]
-	cancelTask *connect.Client[v1.CancelTaskRequest, v1.CancelTaskResponse]
-	askHuman   *connect.Client[v1.AskHumanRequest, v1.AskHumanResponse]
+	submitTask     *connect.Client[v1.SubmitTaskRequest, v1.SubmitTaskResponse]
+	taskEvents     *connect.Client[v1.TaskEventsRequest, v1.TaskEventsResponse]
+	cancelTask     *connect.Client[v1.CancelTaskRequest, v1.CancelTaskResponse]
+	askHuman       *connect.Client[v1.AskHumanRequest, v1.AskHumanResponse]
+	answerQuestion *connect.Client[v1.AnswerQuestionRequest, v1.AnswerQuestionResponse]
 }
 
 // SubmitTask calls nexus.v1.AgentService.SubmitTask.
@@ -122,6 +139,11 @@ func (c *agentServiceClient) AskHuman(ctx context.Context, req *connect.Request[
 	return c.askHuman.CallUnary(ctx, req)
 }
 
+// AnswerQuestion calls nexus.v1.AgentService.AnswerQuestion.
+func (c *agentServiceClient) AnswerQuestion(ctx context.Context, req *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
+	return c.answerQuestion.CallUnary(ctx, req)
+}
+
 // AgentServiceHandler is an implementation of the nexus.v1.AgentService service.
 type AgentServiceHandler interface {
 	// SubmitTask starts a long task.
@@ -133,6 +155,13 @@ type AgentServiceHandler interface {
 	// AskHuman asks the owner a structured question (R139); the answer is
 	// data, and the question may wake the owner with a push.
 	AskHuman(context.Context, *connect.Request[v1.AskHumanRequest]) (*connect.Response[v1.AskHumanResponse], error)
+	// AnswerQuestion answers a pending question (R139, I5 A3): the RPC
+	// form of `nexus agent answer`, so an answer no longer depends on
+	// the CLI and the daemon sharing a machine (the file path stays as
+	// the fallback when the daemon is down). Remote (cross-device)
+	// answering dials this RPC over the QUIC control plane; the
+	// dial-out is a follow-up, not part of this method.
+	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
 }
 
 // NewAgentServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -166,6 +195,12 @@ func NewAgentServiceHandler(svc AgentServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(agentServiceMethods.ByName("AskHuman")),
 		connect.WithHandlerOptions(opts...),
 	)
+	agentServiceAnswerQuestionHandler := connect.NewUnaryHandler(
+		AgentServiceAnswerQuestionProcedure,
+		svc.AnswerQuestion,
+		connect.WithSchema(agentServiceMethods.ByName("AnswerQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/nexus.v1.AgentService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AgentServiceSubmitTaskProcedure:
@@ -176,6 +211,8 @@ func NewAgentServiceHandler(svc AgentServiceHandler, opts ...connect.HandlerOpti
 			agentServiceCancelTaskHandler.ServeHTTP(w, r)
 		case AgentServiceAskHumanProcedure:
 			agentServiceAskHumanHandler.ServeHTTP(w, r)
+		case AgentServiceAnswerQuestionProcedure:
+			agentServiceAnswerQuestionHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -199,4 +236,8 @@ func (UnimplementedAgentServiceHandler) CancelTask(context.Context, *connect.Req
 
 func (UnimplementedAgentServiceHandler) AskHuman(context.Context, *connect.Request[v1.AskHumanRequest]) (*connect.Response[v1.AskHumanResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.AgentService.AskHuman is not implemented"))
+}
+
+func (UnimplementedAgentServiceHandler) AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.AgentService.AnswerQuestion is not implemented"))
 }

@@ -106,7 +106,11 @@
 //     sent explicitly — a bare pty master close never delivers it
 //     while the pump reads, see ptySession.Hangup). A remote
 //     session is closed on its owning daemon over a 0x02 close
-//     frame. The record stays for its scrollback either way.
+//     frame; its local ref is marked dead for kill=true, and for
+//     kill=false once the process is known to have exited (the
+//     close probe asks the owner right after the close, and an
+//     attached pump learns it from the owner's "end" frame —
+//     I5 A3). The record stays for its scrollback either way.
 //
 // # Opening always opens new (I4)
 //
