@@ -574,7 +574,7 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 			t.Fatalf("emitted[%d] != report.Checks[%d]", i, i)
 		}
 	}
-	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "listener", "peer-dial/xc", "clock"}
+	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "listener", "tun", "peer-dial/xc", "clock"}
 	if len(report.Checks) != len(wantOrder) {
 		t.Fatalf("got %d checks, want %d: %v", len(report.Checks), len(wantOrder), report.Checks)
 	}
@@ -584,14 +584,15 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 		}
 	}
 	// state-dir passes (TempDir), identity/roster/root-key pass,
-	// listener warns (no daemon.json), peer-dial passes, clock passes.
-	if report.Passed != 6 || report.Warned != 1 || report.Failed != 0 {
-		t.Fatalf("counts = %d/%d/%d, want 6/1/0", report.Passed, report.Warned, report.Failed)
+	// listener warns (no daemon.json), tun warns (no daemon.json),
+	// peer-dial passes, clock passes.
+	if report.Passed != 6 || report.Warned != 2 || report.Failed != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 6/2/0", report.Passed, report.Warned, report.Failed)
 	}
 	if report.HasFailure() {
 		t.Fatal("HasFailure true, want false")
 	}
-	if report.Summary != "6 passed, 1 warning, 0 failed" {
+	if report.Summary != "6 passed, 2 warning, 0 failed" {
 		t.Fatalf("summary = %q", report.Summary)
 	}
 }
@@ -713,4 +714,149 @@ func TestRunnerSkipRemote(t *testing.T) {
 	if c := findCheck(t, report.Checks, "peer-dial/xc"); c.Status != StatusPass {
 		t.Fatalf("original runner after WithSkipRemote: peer-dial/xc = %+v, want pass", c)
 	}
+}
+
+func TestTUNCheck(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	store := &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{}}
+
+	// fakeIfaces is the injected interface list: nexus0 holding
+	// 100.64.1.2, plus loopback.
+	fakeIfaces := func() ([]InterfaceInfo, error) {
+		return []InterfaceInfo{
+			{Name: "lo", Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
+			{Name: "nexus0", Addrs: []netip.Addr{netip.MustParseAddr("100.64.1.2")}},
+		}, nil
+	}
+	newRunner := func(t *testing.T, home string, ifaces func() ([]InterfaceInfo, error)) *Runner {
+		t.Helper()
+		r, err := NewRunner(Options{
+			HomeDir: home, Store: store, Transport: nil,
+			ListInterfaces: ifaces,
+			Now:            func() time.Time { return time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	writeDaemonJSON := func(t *testing.T, home, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "daemon.json"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("no daemon.json warns", func(t *testing.T) {
+		r := newRunner(t, t.TempDir(), fakeIfaces)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "does not appear to be running") {
+			t.Fatalf("tun = %+v, want warn daemon-not-running", c)
+		}
+	})
+
+	t.Run("daemon.json without TUN status warns", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433"}`)
+		r := newRunner(t, home, fakeIfaces)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "predates TUN") {
+			t.Fatalf("tun = %+v, want warn predates-TUN", c)
+		}
+	})
+
+	t.Run("tun_ok false warns with the recorded reason", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","tun_name":"nexus0","tun_addr":"100.64.1.2","tun_ok":false,"tun_error":"permission denied creating the TUN device"}`)
+		r := newRunner(t, home, fakeIfaces)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "permission denied") {
+			t.Fatalf("tun = %+v, want warn with the recorded reason", c)
+		}
+	})
+
+	t.Run("tun_ok true with the live interface passes", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","tun_name":"nexus0","tun_addr":"100.64.1.2","tun_ok":true}`)
+		r := newRunner(t, home, fakeIfaces)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "100.64.0.0/10") {
+			t.Fatalf("tun = %+v, want pass naming the TUN network", c)
+		}
+	})
+
+	// Live regression (xc 2026-12-09): net.ParseCIDR hands back a
+	// 16-byte IPv4-mapped IPv6 slice, so a lister that does not
+	// Unmap reports the interface address as ::ffff:100.64.1.2
+	// and the check failed on a healthy interface. The comparison
+	// must match the 4-in-6 form too.
+	t.Run("tun_ok true with a 4-in-6 interface address passes", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","tun_name":"nexus0","tun_addr":"100.64.1.2","tun_ok":true}`)
+		r := newRunner(t, home, func() ([]InterfaceInfo, error) {
+			return []InterfaceInfo{
+				{Name: "lo", Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
+				{Name: "nexus0", Addrs: []netip.Addr{netip.MustParseAddr("::ffff:100.64.1.2")}},
+			}, nil
+		})
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusPass {
+			t.Fatalf("tun = %+v, want pass for the 4-in-6 form of the recorded address", c)
+		}
+	})
+
+	t.Run("tun_ok true but the interface lost its address fails", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","tun_name":"nexus0","tun_addr":"100.64.9.9","tun_ok":true}`)
+		r := newRunner(t, home, fakeIfaces)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusFail || c.Hint == "" {
+			t.Fatalf("tun = %+v, want fail with hint", c)
+		}
+	})
+
+	t.Run("tun_ok true but the interface is gone fails", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","tun_name":"nexus0","tun_addr":"100.64.1.2","tun_ok":true}`)
+		r := newRunner(t, home, func() ([]InterfaceInfo, error) {
+			return []InterfaceInfo{{Name: "lo", Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}, nil
+		})
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusFail || !strings.Contains(c.Detail, "no such interface") {
+			t.Fatalf("tun = %+v, want fail missing-interface", c)
+		}
+	})
+
+	t.Run("tun_ok true with an unusable address fails", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","tun_name":"nexus0","tun_addr":"not-an-address","tun_ok":true}`)
+		r := newRunner(t, home, fakeIfaces)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusFail {
+			t.Fatalf("tun = %+v, want fail bad-address", c)
+		}
+	})
+
+	t.Run("interface listing error warns", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","tun_name":"nexus0","tun_addr":"100.64.1.2","tun_ok":true}`)
+		r := newRunner(t, home, func() ([]InterfaceInfo, error) {
+			return nil, errors.New("cannot list interfaces")
+		})
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "tun")
+		if c.Status != StatusWarn {
+			t.Fatalf("tun = %+v, want warn list-error", c)
+		}
+	})
 }

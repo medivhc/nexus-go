@@ -71,7 +71,7 @@ func TestDoctorServiceRunChecksStreamsInOrder(t *testing.T) {
 	if err := stream.Err(); err != nil {
 		t.Fatalf("stream.Err: %v", err)
 	}
-	wantNames := []string{"state-dir", "identity", "roster", "root-key", "listener", "peer-dial", "clock"}
+	wantNames := []string{"state-dir", "identity", "roster", "root-key", "listener", "tun", "peer-dial", "clock"}
 	if len(names) != len(wantNames) {
 		t.Fatalf("streamed %d checks %v, want %d %v", len(names), names, len(wantNames), wantNames)
 	}
@@ -80,9 +80,9 @@ func TestDoctorServiceRunChecksStreamsInOrder(t *testing.T) {
 			t.Fatalf("check #%d = %q, want %q (full order %v)", i, names[i], w, names)
 		}
 	}
-	// No daemon.json in the temp dir (listener warns) and no transport
-	// (peer-dial warns); everything else passes.
-	wantStatuses := []string{"pass", "pass", "pass", "pass", "warn", "warn", "pass"}
+	// No daemon.json in the temp dir (listener warns, tun warns)
+	// and no transport (peer-dial warns); everything else passes.
+	wantStatuses := []string{"pass", "pass", "pass", "pass", "warn", "warn", "warn", "pass"}
 	for i, w := range wantStatuses {
 		if statuses[i] != w {
 			t.Fatalf("check %q status = %q, want %q", names[i], statuses[i], w)
@@ -103,8 +103,8 @@ func TestDoctorServiceGetReportMatchesCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Msg.GetSummary() != "5 passed, 2 warning, 0 failed" {
-		t.Fatalf("GetReport summary = %q, want %q", resp.Msg.GetSummary(), "5 passed, 2 warning, 0 failed")
+	if resp.Msg.GetSummary() != "5 passed, 3 warning, 0 failed" {
+		t.Fatalf("GetReport summary = %q, want %q", resp.Msg.GetSummary(), "5 passed, 3 warning, 0 failed")
 	}
 	if resp.Msg.GetCheckedAtUnix() <= 0 {
 		t.Fatalf("GetReport checked_at_unix = %d, want > 0", resp.Msg.GetCheckedAtUnix())

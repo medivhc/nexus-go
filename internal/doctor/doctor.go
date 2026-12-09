@@ -26,6 +26,10 @@
 //	  "started_at_unix": 1730000000,
 //	  "listen_addr": ":4433",      // QUIC UDP listen address (default :4433)
 //	  "control_addr": "127.0.0.1:4434" // optional: M3 Connect control plane (TCP, loopback)
+//	  "tun_name": "nexus0",        // TUN interface name, when TUN is enabled (R43, I5-B3)
+//	  "tun_addr": "100.64.1.2",    // this node's TUN address (100.64.0.0/10)
+//	  "tun_ok": true,              // false when TUN failed to come up; absent on old daemons
+//	  "tun_error": ""              // why TUN is down, when tun_ok is false
 //	}
 //
 // The listener check reads this file: missing file means "daemon not
@@ -44,6 +48,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -140,19 +145,31 @@ type Options struct {
 	ListenAddr string
 	// DialTimeout bounds each peer dial. Default 3s.
 	DialTimeout time.Duration
+	// ListInterfaces lists network interfaces for the TUN check
+	// (R149). Nil means the live system interfaces (net.Interfaces);
+	// tests inject a fake. The check only reads names + addresses.
+	ListInterfaces func() ([]InterfaceInfo, error)
 	// Now is the clock, injected for tests. Default time.Now.
 	Now func() time.Time
 }
 
+// InterfaceInfo is one network interface as the TUN check sees it:
+// a name and its addresses.
+type InterfaceInfo struct {
+	Name  string
+	Addrs []netip.Addr
+}
+
 // Runner runs the I1 doctor checks.
 type Runner struct {
-	homeDir     string
-	store       IdentityReader
-	transport   transport.Transport
-	skipRemote  bool
-	listenAddr  string
-	dialTimeout time.Duration
-	now         func() time.Time
+	homeDir        string
+	store          IdentityReader
+	transport      transport.Transport
+	skipRemote     bool
+	listenAddr     string
+	dialTimeout    time.Duration
+	listInterfaces func() ([]InterfaceInfo, error)
+	now            func() time.Time
 }
 
 // DefaultListenAddr is the daemon QUIC listen address (DESIGN §3 / task).
@@ -199,15 +216,48 @@ func NewRunner(opts Options) (*Runner, error) {
 	if now == nil {
 		now = time.Now
 	}
+	listInterfaces := opts.ListInterfaces
+	if listInterfaces == nil {
+		listInterfaces = listSystemInterfaces
+	}
 	return &Runner{
-		homeDir:     homeDir,
-		store:       opts.Store,
-		transport:   opts.Transport,
-		skipRemote:  opts.SkipRemote,
-		listenAddr:  listenAddr,
-		dialTimeout: dialTimeout,
-		now:         now,
+		homeDir:        homeDir,
+		store:          opts.Store,
+		transport:      opts.Transport,
+		skipRemote:     opts.SkipRemote,
+		listenAddr:     listenAddr,
+		dialTimeout:    dialTimeout,
+		listInterfaces: listInterfaces,
+		now:            now,
 	}, nil
+}
+
+// listSystemInterfaces reads the live network interfaces (names +
+// addresses) for the TUN check.
+func listSystemInterfaces() ([]InterfaceInfo, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]InterfaceInfo, 0, len(ifs))
+	for _, iface := range ifs {
+		addrs, _ := iface.Addrs()
+		var ips []netip.Addr
+		for _, a := range addrs {
+			ip, _, err := net.ParseCIDR(a.String())
+			if err != nil {
+				continue
+			}
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				// net.ParseCIDR hands back a 16-byte IPv4-mapped
+				// IPv6 slice; Unmap it to a plain IPv4 addr, or
+				// it never equals the daemon.json address.
+				ips = append(ips, addr.Unmap())
+			}
+		}
+		out = append(out, InterfaceInfo{Name: iface.Name, Addrs: ips})
+	}
+	return out, nil
 }
 
 // HomeDir returns the state directory this Runner reads.
@@ -244,6 +294,7 @@ func (r *Runner) Run(ctx context.Context, emit func(Check)) Report {
 	run(rosterCheck)
 	run(r.checkRootKey())
 	run(r.checkListener())
+	run(r.checkTUN())
 	if !r.skipRemote {
 		for _, c := range r.checkPeerDial(ctx, roster) {
 			run(c)
@@ -382,6 +433,13 @@ type daemonStatus struct {
 	StartedAtUnix int64  `json:"started_at_unix"`
 	ListenAddr    string `json:"listen_addr"`
 	ControlAddr   string `json:"control_addr"`
+	// TUN status (R43/R149, I5-B3): the daemon reports its TUN
+	// interface here. TunOK is a pointer so "absent" (a daemon
+	// predating TUN status) reads differently from false.
+	TunName  string `json:"tun_name,omitempty"`
+	TunAddr  string `json:"tun_addr,omitempty"`
+	TunOK    *bool  `json:"tun_ok,omitempty"`
+	TunError string `json:"tun_error,omitempty"`
 }
 
 // checkListener verifies the daemon is listening, using the address named
@@ -476,6 +534,89 @@ func loopbackAddr(listenAddr string) string {
 	default:
 		return listenAddr
 	}
+}
+
+// checkTUN verifies the TUN interface (R149: the TUN-network half
+// of the local self-check; the listener half is checkListener).
+// It trusts daemon.json for what the daemon claims (interface name,
+// address, up/down) and verifies the claim against the live
+// interfaces — a daemon that says TUN is up while the interface
+// is gone fails, instead of passing on a stale file.
+//
+//   - No daemon.json: warn (the daemon is not running; the
+//     listener check already says so).
+//   - No TUN status in daemon.json: warn (a daemon predating TUN
+//     status reporting).
+//   - tun_ok=false: warn with the recorded reason. TUN being down
+//     does not fail the run: the daemon still serves QUIC, and a
+//     light node (or an unsupported platform, or a sandbox
+//     without CAP_NET_ADMIN) legitimately has no TUN.
+//   - tun_ok=true: the interface must exist with the recorded
+//     address, or the check fails.
+func (r *Runner) checkTUN() Check {
+	const name = "tun"
+	raw, err := os.ReadFile(filepath.Join(r.homeDir, "daemon.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: "daemon status file daemon.json not found — cannot verify the TUN interface (daemon does not appear to be running)",
+				Hint:   "start the daemon so it writes daemon.json and brings up its TUN interface"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon status file unreadable: %v", err),
+			Hint:   "check the permissions on daemon.json, or restart the daemon to rewrite it"}
+	}
+	var st daemonStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon.json is malformed: %v", err),
+			Hint:   "delete the stale daemon.json and restart the daemon to rewrite it"}
+	}
+	if st.TunOK == nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: "daemon.json has no TUN status (this daemon predates TUN status reporting)",
+			Hint:   "restart the daemon so it reports its TUN interface in daemon.json"}
+	}
+	if !*st.TunOK {
+		reason := st.TunError
+		if reason == "" {
+			reason = "TUN did not come up (no reason recorded)"
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("TUN interface is down: %s", reason),
+			Hint:   "the daemon still serves QUIC without TUN; to become a full node, run it where TUN is supported (Linux, as root or with CAP_NET_ADMIN) and without --tun off"}
+	}
+	addr, err := netip.ParseAddr(st.TunAddr)
+	if err != nil || !addr.Is4() {
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("daemon reports TUN up but names an unusable address %q", st.TunAddr),
+			Hint:   "restart the daemon so it re-derives its TUN address from its PeerID"}
+	}
+	ifaces, err := r.listInterfaces()
+	if err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot list network interfaces to verify TUN: %v", err),
+			Hint:   "re-run `nexus doctor` when the system can list interfaces"}
+	}
+	for _, iface := range ifaces {
+		if iface.Name != st.TunName {
+			continue
+		}
+		for _, a := range iface.Addrs {
+			// Compare unmapped: a lister may hand back a
+			// 4-in-6 form of the same IPv4 address.
+			if a.Unmap() == addr.Unmap() {
+				return Check{Name: name, Status: StatusPass,
+					Detail: fmt.Sprintf("TUN interface %s up with address %s (100.64.0.0/10)", st.TunName, addr)}
+			}
+		}
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("TUN interface %s exists but does not hold address %s", st.TunName, addr),
+			Hint:   "the TUN device lost its address; restart the daemon to recreate it"}
+	}
+	return Check{Name: name, Status: StatusFail,
+		Detail: fmt.Sprintf("daemon reports TUN up on %s (%s) but no such interface exists", st.TunName, addr),
+		Hint:   "the TUN device is gone while the daemon still runs; restart the daemon to recreate it"}
 }
 
 // checkPeerDial dials every online roster peer (except ourselves) through
