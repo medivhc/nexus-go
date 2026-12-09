@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/control"
+	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 )
 
@@ -28,6 +30,10 @@ the code is recorded against it (single-use, valid for 10 minutes).
   After the new device joins, compare the root fingerprint it prints
   with the one shown by nexus init on this machine before trusting
   the new device's membership.
+
+  The invite bundle printed at the end (nexus://join/...) carries the
+  code, the manager's PeerID and address, and a relay when one
+  exists, in a single string: nexus join <bundle> on the new device.
 `
 
 func cmdInvite(args []string) error {
@@ -71,6 +77,23 @@ func cmdInvite(args []string) error {
 	fmt.Println("  when the new device cannot reach the manager directly, it can")
 	fmt.Println("  join through any relay member instead (I2 Phase 1):")
 	fmt.Printf("        nexus join %s --via-relay <relay-address> --expect-peer %s\n", code, hex.EncodeToString(self[:]))
+	// Invite bundle (I4, legacy 7): one copy-pasteable string with
+	// the code, the manager's PeerID and address, and — when a
+	// relay-capable member exists — a relay to join through. The
+	// bundle's relay is the first relay-capable roster member
+	// excluding this device; with no such member the bundle carries
+	// no relay and the join stays direct-only.
+	managerAddr, err := parseManagerAddr(manager)
+	if err == nil {
+		bundle := buildJoinBundle(code, self, []netip.AddrPort{managerAddr}, core.PeerID{}, netip.AddrPort{}, false)
+		if roster, rerr := store.Roster(); rerr == nil {
+			if relayDev, ok := selectRelay(roster, self); ok {
+				bundle = buildJoinBundle(code, self, []netip.AddrPort{managerAddr}, relayDev.PeerID, relayDev.Addrs[0], true)
+			}
+		}
+		fmt.Println("  or paste the whole invite bundle (code, manager and relay in one):")
+		fmt.Printf("        nexus join %s\n", bundle)
+	}
 	return nil
 }
 

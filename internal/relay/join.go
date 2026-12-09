@@ -284,6 +284,15 @@ type JoinOptions struct {
 	// still decides admission on the join code (see roster_sync.go
 	// and Forwarder.Handle).
 	ViaRelay *netip.AddrPort
+	// ExpectRelay, when non-zero, is the relay PeerID the joiner
+	// expects on a forced --via-relay dial (I4, legacy 7 — the
+	// invite bundle names its relay). The relay dial passes it to
+	// the transport, so the relay's TLS certificate must carry it:
+	// without it, anyone answering at the relay address would be
+	// trusted as the relay. Zero means the relay's identity is
+	// learned from its certificate (the previous behaviour).
+	// ExpectRelay is ignored when ViaRelay is unset.
+	ExpectRelay core.PeerID
 	// ExpectPeer, when non-zero, is the manager PeerID the joiner
 	// expects (`nexus join --expect-peer`), and Join fails unless
 	// the manager proves to be that identity. It is the PeerID form
@@ -463,7 +472,9 @@ func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPor
 		// first-time joiner that is not (yet) a roster member; for a
 		// re-join it is redundant (the member check passes anyway).
 		// Admission is still decided by the manager on the code.
-		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer, true, nil)
+		// opts.ExpectRelay, when set (invite bundle), is verified
+		// at dial time: the relay's certificate must carry it.
+		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer, true, nil, opts.ExpectRelay)
 		if err != nil {
 			return nil, false, fmt.Errorf("join: dial manager via relay %s: %w", opts.ViaRelay, err)
 		}

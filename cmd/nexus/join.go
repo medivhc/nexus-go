@@ -20,11 +20,20 @@ import (
 func init() { Register("join", cmdJoin) }
 
 const joinUsage = `usage: nexus join <code> [--via <addr>] [--via-relay <addr>] [--name <device-name>] [--listen :4433]
+       nexus join <bundle> [--via <addr>] [--via-relay <addr>] ...
 
 Join a network with a short join code (R02, R62). The code is the only
 way in; inside the network there are no further gates.
 
   <code>            join code from the managing device (6+6 characters)
+  <bundle>          invite bundle from nexus invite
+                    (nexus://join/<code>?manager=...&addr=...[&relay=...]):
+                    the bundle supplies the code, the manager's PeerID
+                    (as --expect-peer) and address (as --via), and a
+                    relay (as --via-relay, with its PeerID verified at
+                    dial time). An explicit --via / --via-relay /
+                    --expect-peer overrides the bundle; a conflicting
+                    --expect-peer is an error.
   --via <addr>      managing device address, host:port (default :4433
                     port when omitted). Also read from NEXUS_MANAGER.
                     The host may be a hostname or an IP address. I1
@@ -103,24 +112,47 @@ func cmdJoin(args []string) error {
 	if code == "" {
 		return fmt.Errorf("missing join code\n%s", joinUsage)
 	}
+	// Invite bundle (I4, legacy 7): nexus://join/<code>?manager=...
+	// supplies the code, the manager's PeerID and addresses, and
+	// optionally a relay. A bare code keeps the previous behaviour.
+	var bundle *JoinBundle
+	if strings.HasPrefix(code, "nexus://") {
+		b, err := parseJoinBundle(code)
+		if err != nil {
+			return err
+		}
+		bundle = b
+		code = b.Code
+	}
 	manager := flags["via"]
 	if manager == "" {
 		manager = os.Getenv("NEXUS_MANAGER")
 	}
-	if manager == "" {
+	var managerAddrs []netip.AddrPort
+	if manager != "" {
+		a, err := parseManagerAddr(manager)
+		if err != nil {
+			return fmt.Errorf("bad manager address %q: %w", manager, err)
+		}
+		managerAddrs = []netip.AddrPort{a}
+	} else if bundle != nil {
+		managerAddrs = bundle.ManagerAddrs
+	} else {
 		return fmt.Errorf("no manager address: pass --via <addr> or set NEXUS_MANAGER")
 	}
-	managerAddr, err := parseManagerAddr(manager)
-	if err != nil {
-		return fmt.Errorf("bad manager address %q: %w", manager, err)
-	}
+	managerAddr := managerAddrs[0]
 	var viaRelay *netip.AddrPort
+	var expectRelay core.PeerID
 	if flags["via-relay"] != "" {
 		ra, err := parseManagerAddr(flags["via-relay"])
 		if err != nil {
 			return fmt.Errorf("bad --via-relay address %q: %w", flags["via-relay"], err)
 		}
 		viaRelay = &ra
+	} else if bundle != nil && bundle.HasRelay {
+		ra := bundle.RelayAddr
+		viaRelay = &ra
+		expectRelay = bundle.Relay
 	}
 	// --expect-peer: 64 hex characters, the manager's PeerID.
 	// --expect-root-fingerprint: 64 hex characters, the root public
@@ -141,6 +173,13 @@ func cmdJoin(args []string) error {
 	expectRootFingerprint, err := parseExpectFlag(flags, "expect-root-fingerprint")
 	if err != nil {
 		return err
+	}
+	if bundle != nil {
+		if expectPeer == (core.PeerID{}) {
+			expectPeer = bundle.Manager
+		} else if expectPeer != bundle.Manager {
+			return fmt.Errorf("--expect-peer %x conflicts with the bundle's manager %x", expectPeer, bundle.Manager)
+		}
 	}
 
 	deviceName := flags["name"]
@@ -185,15 +224,23 @@ func cmdJoin(args []string) error {
 	// operator supplied the manager's identity with --expect-peer:
 	// that is the manager PeerID asserted out of band, and it names
 	// the relay target for a first join via relay (I2 Phase 1).
-	managerPeer := managerPeerFromRoster(store, managerAddr)
+	// A bundle supplies the same identity (see above).
+	managerPeer := core.PeerID{}
+	for _, a := range managerAddrs {
+		if p := managerPeerFromRoster(store, a); p != (core.PeerID{}) {
+			managerPeer = p
+			break
+		}
+	}
 	if managerPeer == (core.PeerID{}) {
 		managerPeer = expectPeer
 	}
 	adapted := relay.AdaptTransport(tr)
-	entry, err := relay.JoinWithOptions(ctx, adapted, []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(int(listenAddr.Port())), self, relay.JoinOptions{
+	entry, err := relay.JoinWithOptions(ctx, adapted, managerAddrs, code, deviceName, localAddrs(int(listenAddr.Port())), self, relay.JoinOptions{
 		Pool:                  relay.NewPool(adapted, store, self),
 		ManagerPeer:           managerPeer,
 		ViaRelay:              viaRelay,
+		ExpectRelay:           expectRelay,
 		ExpectPeer:            expectPeer,
 		ExpectRootFingerprint: expectRootFingerprint,
 	})

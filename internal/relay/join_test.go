@@ -729,6 +729,60 @@ func TestJoinExpectPeerRelayMatch(t *testing.T) {
 	}
 }
 
+// TestJoinViaRelayExpectRelayMatch: a forced relay join with
+// ExpectRelay set to the relay's actual PeerID (the invite bundle's
+// relay) succeeds: the relay dial verifies the relay's certificate
+// against the expected PeerID.
+func TestJoinViaRelayExpectRelayMatch(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	relayAddr := n.relayAddr
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectRelay: n.relayDev.PeerID, ExpectPeer: n.mgrDev.PeerID})
+	if err != nil {
+		t.Fatalf("relayed join with matching ExpectRelay failed: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+}
+
+// TestJoinViaRelayExpectRelayMismatch: a forced relay join with
+// ExpectRelay set to a PeerID that is not the relay's fails at the
+// relay dial — before the join code is presented, so the code stays
+// usable and the manager admits nobody. Without ExpectRelay (the old
+// zero-PeerID dial) anyone answering at the relay address would be
+// trusted as the relay.
+func TestJoinViaRelayExpectRelayMismatch(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	relayAddr := n.relayAddr
+	wrong, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectRelay: wrong, ExpectPeer: n.mgrDev.PeerID})
+	if err == nil {
+		t.Fatal("expected relayed join with a mismatched ExpectRelay to fail")
+	} else if !strings.Contains(err.Error(), "does not match expected") {
+		t.Fatalf("error should mention the certificate mismatch, got: %v", err)
+	}
+	if entry != nil {
+		t.Fatal("failed relayed join returned a roster entry")
+	}
+	roster, err := n.mgrStore.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roster) != 2 {
+		t.Fatalf("manager roster = %d devices after relay mismatch, want 2 (manager + relay)", len(roster))
+	}
+	if err := n.codes.CheckCode(n.code); err != nil {
+		t.Fatalf("code should still be usable after relay mismatch, CheckCode = %v", err)
+	}
+}
+
 // TestJoinExpectPeerRelayRootMatch: forced relay join with the root
 // fingerprint as the expected identity verifies via the identify
 // pre-flight (op 0x04): the manager's root key arrives under its

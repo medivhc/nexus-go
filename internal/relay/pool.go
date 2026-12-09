@@ -161,7 +161,7 @@ func (p *PoolImpl) originatorStamp(target core.PeerID) ([]byte, error) {
 // the joiner onward).
 func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
 	stamp, _ := p.originatorStamp(target)
-	return dialViaAddr(ctx, p.tr, relayAddr, target, false, stamp)
+	return dialViaAddr(ctx, p.tr, relayAddr, target, false, stamp, core.PeerID{})
 }
 
 // DialViaAddrJoin is DialViaAddr for a first join through a relay: the
@@ -169,18 +169,22 @@ func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, ta
 // not-yet-member joiner. Admission itself is still decided by the
 // manager on the join code.
 func (p *PoolImpl) DialViaAddrJoin(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
-	return dialViaAddr(ctx, p.tr, relayAddr, target, true, nil)
+	return dialViaAddr(ctx, p.tr, relayAddr, target, true, nil, core.PeerID{})
 }
 
 // dialViaAddr is DialViaAddr over an explicit transport. stamp, when
 // non-nil, is the dialer's self-signed originator stamp for the
 // establishment frame (Mj1); nil sends the frame unstamped (the join
-// path, where the join marker takes the payload).
-func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID, joinAttempt bool, stamp []byte) (Conn, error) {
+// path, where the join marker takes the payload). expectRelay, when
+// non-zero, is the relay PeerID the dialer expects: the dial passes
+// it to the transport, so the relay's TLS certificate must carry it
+// (I4, legacy 7 — a bundle names its relay). Zero learns the relay's
+// identity from its certificate, as before.
+func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID, joinAttempt bool, stamp []byte, expectRelay core.PeerID) (Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
-	conn, err := tr.Dial(ctx, core.PeerID{}, []netip.AddrPort{relayAddr})
+	conn, err := tr.Dial(ctx, expectRelay, []netip.AddrPort{relayAddr})
 	if err != nil {
 		return nil, fmt.Errorf("relay: dial relay %s: %w", relayAddr, err)
 	}
