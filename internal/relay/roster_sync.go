@@ -656,7 +656,23 @@ func (s *Syncer) SyncOnce(ctx context.Context) {
 	s.syncOnce(ctx)
 }
 
+// isManager reports whether this device holds the root private key
+// (i.e. is the network manager).
+func (s *Syncer) isManager() bool {
+	root, err := s.Store.Root()
+	return err == nil && len(root.Private) > 0
+}
+
 func (s *Syncer) syncOnce(ctx context.Context) {
+	if s.isManager() {
+		// The managing device holds the root private key and has no
+		// manager to pull from: syncing is not applicable, not a
+		// failure. Skipping keeps the daemon log and sync.json free
+		// of the "no manager recorded" false alarm on every tick
+		// (legacy 21); the manager's roster is authoritative by
+		// definition, so there is no status to record either.
+		return
+	}
 	res, err := RefreshOnce(ctx, s.Transport, s.Store, s.Pool, s.Self)
 	s.mu.Lock()
 	if err != nil {

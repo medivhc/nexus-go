@@ -84,7 +84,7 @@ func cmdDevices(args []string) error {
 		fmt.Printf("warning: %v\n", stErr)
 	}
 	fmt.Printf("roster version %d — %d device(s)\n", version, len(devices))
-	fmt.Println(freshnessLine(st, justRefreshed))
+	fmt.Println(freshnessLine(st, justRefreshed, isManagingDevice(s)))
 	if rec, err := s.Manager(); err == nil {
 		fmt.Printf("manager: %s\n", hex.EncodeToString(rec.Peer[:])[:8])
 	}
@@ -120,6 +120,15 @@ func cmdDevices(args []string) error {
 // failure. The sync status file is updated on success so the freshness
 // line reflects this pull.
 func refreshRoster(s *identity.FileStore) (bool, error) {
+	// The managing device has no manager to pull from: its roster
+	// is authoritative. Refreshing it is a no-op, not a failure —
+	// before this fix it failed with "no manager recorded" and the
+	// daemon's syncer logged the same failure every 5 minutes
+	// (legacy 21).
+	if isManagingDevice(s) {
+		fmt.Println("this device is the manager; the local roster is authoritative (no sync needed)")
+		return false, nil
+	}
 	self, _ := s.Self()
 	deviceName := deviceNameFromRoster(s, self)
 	tr, err := transport.New(transport.Options{

@@ -866,3 +866,45 @@ func TestSyncUnknownOpRefused(t *testing.T) {
 		t.Fatalf("read error = %v, want a close", err)
 	}
 }
+
+// TestSyncerSkipsOnManager (legacy 21): the managing device holds the
+// root private key and has no manager to pull from. Its syncer must
+// not attempt a pull — no "no manager recorded" failure in the log,
+// no failed status written to sync.json — and members must keep
+// syncing normally.
+func TestSyncerSkipsOnManager(t *testing.T) {
+	n := setupSyncNet(t)
+	log := &testLogger{}
+	statusCalls := 0
+	syncer := &Syncer{
+		Transport: n.mgrTr,
+		Store:     n.mgrStore,
+		Self:      n.mgrTr.self,
+		Interval:  time.Hour,
+		Logger:    log,
+		OnStatus: func(st SyncStatus) {
+			statusCalls++
+		},
+	}
+	syncer.SyncOnce(context.Background())
+	if statusCalls != 0 {
+		t.Fatalf("manager syncer wrote %d status update(s), want 0 (nothing to sync)", statusCalls)
+	}
+	if got := log.String(); got != "" {
+		t.Fatalf("manager syncer logged %q, want silence", got)
+	}
+	if got := syncer.Status(); got.LastError != "" || got.LastSyncUnix != 0 {
+		t.Fatalf("manager syncer status = %+v, want the zero status", got)
+	}
+	// And a member syncer on the same net still pulls fine.
+	member := &Syncer{
+		Transport: n.memberATr,
+		Store:     n.memberAStore,
+		Self:      n.memberATr.self,
+		Interval:  time.Hour,
+	}
+	member.SyncOnce(context.Background())
+	if got := member.Status(); got.LastError != "" {
+		t.Fatalf("member syncer status error = %q, want a clean pull", got.LastError)
+	}
+}

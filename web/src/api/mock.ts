@@ -374,6 +374,15 @@ export class MockApi implements Api {
     }
   }
 
+  async runRemoteChecks(
+    _peer: string,
+    onEvent: (event: CheckEvent) => void,
+  ): Promise<void> {
+    // Mock remote diagnosis (P4): the same canned checks, streamed
+    // the same way — the mock has no second daemon to dial.
+    await this.runChecks(true, onEvent);
+  }
+
   async getReport(): Promise<DoctorReport> {
     await this.lag();
     const passed = this.checks.filter((c) => c.status === "pass").length;

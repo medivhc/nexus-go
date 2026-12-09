@@ -38,6 +38,7 @@ import {
 import {
   GetReportRequest,
   RunChecksRequest,
+  RunRemoteChecksRequest,
 } from "../gen/nexus/v1/doctor_pb.js";
 import type { Service } from "../gen/nexus/v1/common_pb.js";
 import type {
@@ -158,6 +159,20 @@ export class ConnectApi implements Api {
     // Server streaming: events arrive as they complete.
     for await (const res of this.doctor.runChecks(
       new RunChecksRequest({ includeRemote }),
+    )) {
+      if (res.check) onEvent(res.check);
+    }
+  }
+
+  async runRemoteChecks(
+    peer: string,
+    onEvent: (event: CheckEvent) => void,
+  ): Promise<void> {
+    // Remote diagnosis (P4): the local daemon dials the peer and
+    // streams the peer's own checks back; a dial failure arrives as
+    // one fail "remote-dial" event, not an RPC error.
+    for await (const res of this.doctor.runRemoteChecks(
+      new RunRemoteChecksRequest({ peer, includeRemote: true }),
     )) {
       if (res.check) onEvent(res.check);
     }

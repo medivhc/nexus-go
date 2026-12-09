@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
 )
 
@@ -37,11 +38,18 @@ func TestSkipDockerBridgeInterface(t *testing.T) {
 }
 
 // TestDevicesRefreshNoManager: `nexus devices --refresh` with no
-// manager recorded (an I1-era store, or a manager's own store) lists
-// the local roster and then fails with a clear "no manager" error —
-// it must not pretend the listing is fresh.
+// manager recorded on a non-managing device (identity only, never
+// joined) lists the local roster and then fails with a clear "no
+// manager" error — it must not pretend the listing is fresh.
+// (On the manager itself refresh is a no-op success instead: see
+// TestDevicesRefreshOnManager — the manager has no manager to pull
+// from, legacy 21.)
 func TestDevicesRefreshNoManager(t *testing.T) {
-	writeDoctorHome(t, true) // manager store, no manager record
+	home := t.TempDir()
+	t.Setenv("NEXUS_HOME", home)
+	if _, err := identity.Open(home); err != nil {
+		t.Fatal(err)
+	}
 	var err error
 	out := captureStdout(t, func() {
 		err = cmdDevices([]string{"--refresh"})
@@ -54,6 +62,27 @@ func TestDevicesRefreshNoManager(t *testing.T) {
 	}
 	if !strings.Contains(out, "roster version") {
 		t.Fatalf("output %q does not list the local roster first", out)
+	}
+}
+
+// TestDevicesRefreshOnManager (legacy 21): on the managing device
+// --refresh is a no-op success — the local roster is authoritative,
+// there is no manager to pull from — and the freshness line says so
+// instead of failing with "no manager recorded".
+func TestDevicesRefreshOnManager(t *testing.T) {
+	writeDoctorHome(t, true) // manager store, no manager record
+	var err error
+	out := captureStdout(t, func() {
+		err = cmdDevices([]string{"--refresh"})
+	})
+	if err != nil {
+		t.Fatalf("cmdDevices --refresh on the manager failed: %v", err)
+	}
+	if !strings.Contains(out, "authoritative") {
+		t.Fatalf("output %q, want the authoritative freshness note", out)
+	}
+	if strings.Contains(out, "no manager") {
+		t.Fatalf("output %q, want no 'no manager' false alarm", out)
 	}
 }
 
@@ -91,26 +120,41 @@ func TestSyncStatusRoundTrip(t *testing.T) {
 
 // TestFreshnessLine: the `nexus devices` freshness line distinguishes
 // a just-pulled roster from the local cache, and says when the last
-// sync ran or failed.
+// sync ran or failed. A zero timestamp never renders as an age
+// (legacy 21: "last sync 499100h ago" / "57 years ago" on the manager).
 func TestFreshnessLine(t *testing.T) {
-	if got := freshnessLine(relay.SyncStatus{}, true); got != "freshness: just pulled from the manager" {
+	if got := freshnessLine(relay.SyncStatus{}, true, false); got != "freshness: just pulled from the manager" {
 		t.Errorf("just-refreshed line = %q", got)
 	}
-	if got := freshnessLine(relay.SyncStatus{}, false); !strings.Contains(got, "never synced") {
+	if got := freshnessLine(relay.SyncStatus{}, false, false); !strings.Contains(got, "never synced") {
 		t.Errorf("never-synced line = %q, want a 'never synced' note", got)
 	}
+	// Zero timestamp + a recorded failure: still "never synced",
+	// never an age computed from the Unix epoch.
+	zeroFailed := relay.SyncStatus{LastError: "roster-sync: no manager recorded"}
+	if got := freshnessLine(zeroFailed, false, false); !strings.Contains(got, "never synced") || !strings.Contains(got, "no manager recorded") {
+		t.Errorf("zero-timestamp failed line = %q, want 'never synced' + the error, no age", got)
+	}
+	if got := freshnessLine(zeroFailed, false, false); strings.Contains(got, "499100h") || strings.Contains(got, " ago") {
+		t.Errorf("zero-timestamp line renders an age: %q", got)
+	}
 	failed := relay.SyncStatus{Version: 3, LastSyncUnix: time.Now().Add(-10 * time.Minute).Unix(), LastError: "dial: refused"}
-	if got := freshnessLine(failed, false); !strings.Contains(got, "failed: dial: refused") {
+	if got := freshnessLine(failed, false, false); !strings.Contains(got, "failed: dial: refused") {
 		t.Errorf("failed-sync line = %q, want the error surfaced", got)
 	}
 	ok := relay.SyncStatus{Version: 4, LastSyncUnix: time.Now().Add(-90 * time.Second).Unix()}
-	if got := freshnessLine(ok, false); !strings.Contains(got, "version 4") || !strings.Contains(got, "local cache") {
+	if got := freshnessLine(ok, false, false); !strings.Contains(got, "version 4") || !strings.Contains(got, "local cache") {
 		t.Errorf("cached line = %q, want version + local-cache note", got)
+	}
+	// The manager's own roster is authoritative: no sync, no age.
+	if got := freshnessLine(zeroFailed, false, true); !strings.Contains(got, "authoritative") || strings.Contains(got, "ago") {
+		t.Errorf("manager line = %q, want the authoritative note, no age", got)
 	}
 }
 
-// TestDevicesListsWithoutRefresh: the plain listing works off the local
-// store and shows the never-synced freshness line.
+// TestDevicesListsWithoutRefresh: the plain listing works off the
+// local store. The fixture store is a manager store, so the freshness
+// line is the authoritative note (legacy 21), not "never synced".
 func TestDevicesListsWithoutRefresh(t *testing.T) {
 	home := writeDoctorHome(t, true)
 	_ = home
@@ -124,8 +168,8 @@ func TestDevicesListsWithoutRefresh(t *testing.T) {
 	if !strings.Contains(out, "roster version 1") {
 		t.Fatalf("output %q, want the roster version line", out)
 	}
-	if !strings.Contains(out, "never synced") {
-		t.Fatalf("output %q, want the never-synced freshness line", out)
+	if !strings.Contains(out, "authoritative") {
+		t.Fatalf("output %q, want the authoritative freshness line on the manager", out)
 	}
 	// No manager record on a manager's own store: no manager line.
 	if strings.Contains(out, "manager:") {

@@ -55,6 +55,12 @@ export interface Api {
     includeRemote: boolean,
     onEvent: (event: CheckEvent) => void,
   ): Promise<void>;
+  /** Remote diagnosis (P4, I4): streams a roster peer's checks, as
+   *  reported by its own daemon; peer is a roster name or peer id. */
+  runRemoteChecks(
+    peer: string,
+    onEvent: (event: CheckEvent) => void,
+  ): Promise<void>;
   getReport(): Promise<DoctorReport>;
 }
 

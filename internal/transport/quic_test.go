@@ -29,6 +29,7 @@ import (
 
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/quic-go/quic-go"
 )
 
@@ -1211,5 +1212,84 @@ func TestDialParallelLoserConnClosed(t *testing.T) {
 	case <-conn.(*quicConn).qc.Context().Done():
 		t.Fatal("winner connection closed")
 	default:
+	}
+}
+
+// TestObserveConnectionEvents (M12): a successful dial/accept pair
+// records exactly one outbound "ok" event on the dialer and one
+// inbound "ok" event on the listener, both carrying the peer hex and
+// a positive handshake RTT; a failed dial records one "failed" event.
+func TestObserveConnectionEvents(t *testing.T) {
+	srvRec := observe.NewRecorder(nil, 0)
+	cliRec := observe.NewRecorder(nil, 0)
+	server, client, srvConn, cliConn := twoNodes(t,
+		Options{Version: "0.1.0", DeviceName: "server-node", Observe: srvRec},
+		Options{Version: "0.1.0", DeviceName: "client-node", Observe: cliRec},
+	)
+	defer server.Close()
+	defer client.Close()
+	defer srvConn.Close()
+	defer cliConn.Close()
+
+	cliEvents := cliRec.EventsOf("connection")
+	if len(cliEvents) != 1 {
+		t.Fatalf("client recorded %d connection events, want 1", len(cliEvents))
+	}
+	cliEv, ok := cliEvents[0].Event.(observe.ConnectionEvent)
+	if !ok {
+		t.Fatalf("client event is %T, want ConnectionEvent", cliEvents[0].Event)
+	}
+	if cliEv.Direction != "out" || cliEv.Status != "ok" || cliEv.Kind != "quic-peer" {
+		t.Fatalf("client event = %+v, want out/ok/quic-peer", cliEv)
+	}
+	if cliEv.Peer == "" || cliEv.RTTMs <= 0 || cliEv.RemoteAddr == "" {
+		t.Fatalf("client event missing peer/rtt/addr: %+v", cliEv)
+	}
+	srvEvents := srvRec.EventsOf("connection")
+	if len(srvEvents) != 1 {
+		t.Fatalf("server recorded %d connection events, want 1", len(srvEvents))
+	}
+	srvEv := srvEvents[0].Event.(observe.ConnectionEvent)
+	if srvEv.Direction != "in" || srvEv.Status != "ok" {
+		t.Fatalf("server event = %+v, want in/ok", srvEv)
+	}
+	cliLocal := cliConn.LocalPeerID()
+	srvLocal := srvConn.LocalPeerID()
+	if srvEv.Peer != hex.EncodeToString(cliLocal[:]) {
+		t.Fatalf("server peer %q != client local %q", srvEv.Peer, cliLocal)
+	}
+	if cliEv.Peer != hex.EncodeToString(srvLocal[:]) {
+		t.Fatalf("client peer %q != server local %q", cliEv.Peer, srvLocal)
+	}
+}
+
+func TestObserveFailedDial(t *testing.T) {
+	cliPC, _ := newMemPair("10.0.0.2:5000", "10.0.0.9:9999")
+	cliCreds := newTestCredentials(t)
+	otherCreds := newTestCredentials(t)
+	rec := observe.NewRecorder(nil, 0)
+	client, err := New(Options{Credentials: cliCreds, PacketConn: cliPC, Observe: rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := testCtx(t, 5*time.Second)
+	defer cancel()
+	_, err = client.Dial(ctx, otherCreds.peer, []netip.AddrPort{
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242),
+	})
+	if err == nil {
+		t.Fatal("dial succeeded with no listener")
+	}
+	events := rec.EventsOf("connection")
+	if len(events) != 1 {
+		t.Fatalf("recorded %d connection events, want 1 failed", len(events))
+	}
+	ev := events[0].Event.(observe.ConnectionEvent)
+	if ev.Status != "failed" || ev.Error == "" {
+		t.Fatalf("event = %+v, want failed with an error", ev)
+	}
+	if ev.Peer == "" {
+		t.Fatalf("failed event has no peer: %+v", ev)
 	}
 }

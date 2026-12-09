@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/medivhc/nexus-go/internal/transport"
 	"google.golang.org/protobuf/proto"
 )
@@ -54,6 +56,43 @@ type PoolImpl struct {
 	tr    Transport
 	store identity.Store
 	self  core.PeerID
+	// Observe, when set, receives one Connection event per relayed
+	// leg established (or failed) via DialVia/DialViaAddr (M12).
+	// Nil means no observation.
+	Observe observe.Observe
+}
+
+// observeRelayed emits one M12 record for a relayed leg: the logical
+// connection to target via relayID. relayAddr names the relay's dial
+// address when known ("" for the roster path, which lists addresses
+// in the dial error instead).
+func (p *PoolImpl) observeRelayed(target, relayID core.PeerID, relayAddr string, rtt time.Duration, status string, err error) {
+	ev := observe.ConnectionEvent{
+		At:         time.Now(),
+		ID:         observe.NewID(),
+		Kind:       "quic-peer",
+		Direction:  "out",
+		Peer:       hex.EncodeToString(target[:]),
+		RemoteAddr: relayAddr,
+		Via:        string(core.PathRelay),
+		RelayPeer:  hex.EncodeToString(relayID[:]),
+		Exit:       string(core.PathRelay),
+		Status:     status,
+		RTTMs:      rtt.Milliseconds(),
+	}
+	if err != nil {
+		ev.Error = err.Error()
+	}
+	observe.OrNop(p.Observe).Connection(ev)
+}
+
+// addrsString renders dial addresses, comma-separated, for records.
+func addrsString(addrs []netip.AddrPort) string {
+	parts := make([]string, 0, len(addrs))
+	for _, ap := range addrs {
+		parts = append(parts, ap.String())
+	}
+	return strings.Join(parts, ",")
 }
 
 // Candidates implements Pool.Candidates.
@@ -115,11 +154,20 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
+	start := time.Now()
 	conn, err := p.tr.Dial(ctx, relayID, relayDev.Addrs)
 	if err != nil {
-		return nil, fmt.Errorf("relay: dial relay %x: %w", relayID, err)
+		err = fmt.Errorf("relay: dial relay %x: %w", relayID, err)
+		p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), 0, "failed", err)
+		return nil, err
 	}
-	return establishRelayConn(ctx, conn, relayID, target, false)
+	rc, err := establishRelayConn(ctx, conn, relayID, target, false)
+	if err != nil {
+		p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), 0, "failed", err)
+		return nil, err
+	}
+	p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), time.Since(start), "ok", nil)
+	return rc, nil
 }
 
 // DialViaAddr dials target via the relay at relayAddr, without any roster

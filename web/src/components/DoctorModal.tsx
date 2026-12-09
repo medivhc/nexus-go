@@ -26,28 +26,41 @@ function checkLabel(status: string): string {
 
 /** One-click health check, streamed live from DoctorService.RunChecks
  *  (server streaming — events appear as they complete, like the CLI
- *  `nexus doctor`). In mock mode the same events arrive from MockApi. */
+ *  `nexus doctor`). In mock mode the same events arrive from MockApi.
+ *
+ *  With peer set, runs remote diagnosis instead (P4, I4):
+ *  DoctorService.RunRemoteChecks streams the peer's own checks back
+ *  through the local daemon; the modal title names the peer. */
 export function DoctorModal({
-  title = "一键体检",
+  title,
+  peer,
+  peerName,
   onClose,
 }: {
   title?: string;
+  peer?: string;
+  peerName?: string;
   onClose: () => void;
 }) {
   const { api } = useApi();
   const [events, setEvents] = useState<CheckEvent[]>([]);
   const [running, setRunning] = useState(true);
   const [error, setError] = useState<string | undefined>(undefined);
+  const modalTitle = title ?? (peer ? `远程诊断 — ${peerName ?? peer}` : "一键体检");
 
   useEffect(() => {
     let alive = true;
     setEvents([]);
     setRunning(true);
     setError(undefined);
-    api
-      .runChecks(true, (event) => {
-        if (alive) setEvents((prev) => [...prev, event]);
-      })
+    const run = peer
+      ? api.runRemoteChecks(peer, (event) => {
+          if (alive) setEvents((prev) => [...prev, event]);
+        })
+      : api.runChecks(true, (event) => {
+          if (alive) setEvents((prev) => [...prev, event]);
+        });
+    run
       .then(() => {
         if (alive) setRunning(false);
       })
@@ -60,14 +73,14 @@ export function DoctorModal({
     return () => {
       alive = false;
     };
-  }, [api]);
+  }, [api, peer]);
 
   const passed = events.filter((e) => e.status === "pass").length;
   const warned = events.filter((e) => e.status === "warn").length;
   const failed = events.filter((e) => e.status === "fail").length;
 
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal title={modalTitle} onClose={onClose}>
       <div className="mb-3 flex items-center gap-2">
         {running ? (
           <>
