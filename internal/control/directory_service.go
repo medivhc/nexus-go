@@ -14,6 +14,7 @@ package control
 
 import (
 	"context"
+	"time"
 
 	"connectrpc.com/connect"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
@@ -110,6 +111,27 @@ func (s *DirectoryService) ListServices(ctx context.Context, req *connect.Reques
 	return connect.NewResponse(&nexusv1.ListServicesResponse{Services: out}), nil
 }
 
+// ListAllServices returns every published service in the network
+// (P3): the local registry plus a best-effort fan-out to roster
+// members over the QUIC control plane. Members that cannot be
+// reached are named in UnreachableDevices instead of failing the
+// call, so a single offline device never hides the rest.
+func (s *DirectoryService) ListAllServices(ctx context.Context, req *connect.Request[nexusv1.ListAllServicesRequest]) (*connect.Response[nexusv1.ListAllServicesResponse], error) {
+	svcs, unreachable, err := s.engine.ListAllServices(ctx)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	out := make([]*nexusv1.Service, 0, len(svcs))
+	for _, svc := range svcs {
+		out = append(out, serviceToProto(svc))
+	}
+	return connect.NewResponse(&nexusv1.ListAllServicesResponse{
+		Services:           out,
+		UnreachableDevices: unreachable,
+		QueriedAtUnix:      time.Now().Unix(),
+	}), nil
+}
+
 // PublishService publishes a local service (R37). The Engine enforces
 // that only this device's own services may be published here.
 func (s *DirectoryService) PublishService(ctx context.Context, req *connect.Request[nexusv1.PublishServiceRequest]) (*connect.Response[nexusv1.PublishServiceResponse], error) {
@@ -131,9 +153,10 @@ func (s *DirectoryService) RevokeService(ctx context.Context, req *connect.Reque
 }
 
 // Resolve finds a service by name and returns usable paths to it
-// (R38/R39). For a remote device the returned Service carries port 0:
-// the port is resolved at the target when the service stream opens
-// (no service gossip in I2 — see routing.Engine.Resolve).
+// (R38/R39). For a remote device the engine asks the target's
+// registry over the QUIC control plane and returns its real port; the
+// port-0 fallback (port resolved at the target when the service stream
+// opens) applies only when the remote registry does not answer.
 func (s *DirectoryService) Resolve(ctx context.Context, req *connect.Request[nexusv1.ResolveRequest]) (*connect.Response[nexusv1.ResolveResponse], error) {
 	res, err := s.engine.Resolve(req.Msg.GetName())
 	if err != nil {

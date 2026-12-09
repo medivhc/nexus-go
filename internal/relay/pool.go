@@ -290,6 +290,22 @@ func (c *relayConn) AcceptStream(ctx context.Context) (Stream, error) {
 
 func (c *relayConn) PeerID() (core.PeerID, error) { return c.target, nil }
 
+// SendDatagram is not available on a relayed connection: a relayConn
+// carries exactly one 0x05 stream, and datagrams have no frame type
+// on the relay protocol in I4 (that would be a relay-protocol
+// extension, M6 territory). Callers that need datagrams must use a
+// direct connection; returning an explicit error here is better
+// than silently dropping the datagram. Direct conns (connAdapter)
+// forward to transport.Conn.
+func (c *relayConn) SendDatagram([]byte) error {
+	return errors.New("relay: datagrams are not available over a relayed connection in I4; use a direct connection")
+}
+
+// ReceiveDatagram mirrors SendDatagram: unavailable over relay.
+func (c *relayConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return nil, errors.New("relay: datagrams are not available over a relayed connection in I4; use a direct connection")
+}
+
 func (c *relayConn) Paths() []core.Path {
 	return []core.Path{{
 		ID:    "relay:" + hex.EncodeToString(c.relay[:4]),

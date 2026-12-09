@@ -69,6 +69,40 @@ export class Rule extends Message<Rule> {
    */
   priority = 0;
 
+  /**
+   * exact matches only this hostname, not its subdomains (R100).
+   *
+   * @generated from field: bool exact = 6;
+   */
+  exact = false;
+
+  /**
+   * via_target is the exit of a VIA rule (R107): socks5://host:port
+   * (upstream SOCKS5) or exit:<device> (a roster device exit; the
+   * exit-forward protocol is I5 — until then the engine selects it
+   * but the SOCKS5 layer refuses it, never drifting). Empty for
+   * non-VIA rules.
+   *
+   * @generated from field: string via_target = 7;
+   */
+  viaTarget = "";
+
+  /**
+   * region is an opaque exit-region constraint name (R107); empty
+   * means no constraint.
+   *
+   * @generated from field: string region = 8;
+   */
+  region = "";
+
+  /**
+   * fixed: when true the constraint must be met or the traffic is
+   * blocked — never drift to another exit (R107).
+   *
+   * @generated from field: bool fixed = 9;
+   */
+  fixed = false;
+
   constructor(data?: PartialMessage<Rule>) {
     super();
     proto3.util.initPartial(data, this);
@@ -82,6 +116,10 @@ export class Rule extends Message<Rule> {
     { no: 3, name: "cidr", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 4, name: "action", kind: "enum", T: proto3.getEnumType(RuleAction) },
     { no: 5, name: "priority", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 6, name: "exact", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 7, name: "via_target", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 8, name: "region", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 9, name: "fixed", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Rule {
@@ -252,6 +290,15 @@ export class ExplainRouteRequest extends Message<ExplainRouteRequest> {
    */
   dst = "";
 
+  /**
+   * app is the calling application, when known (R150 layer 1): an
+   * app-scoped rule only matches when it names this app. Empty means
+   * "any app" (the pre-I4 behaviour).
+   *
+   * @generated from field: string app = 2;
+   */
+  app = "";
+
   constructor(data?: PartialMessage<ExplainRouteRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -261,6 +308,7 @@ export class ExplainRouteRequest extends Message<ExplainRouteRequest> {
   static readonly typeName = "nexus.v1.ExplainRouteRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "dst", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "app", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ExplainRouteRequest {
@@ -414,6 +462,80 @@ export class SimulateResponse extends Message<SimulateResponse> {
 
   static equals(a: SimulateResponse | PlainMessage<SimulateResponse> | undefined, b: SimulateResponse | PlainMessage<SimulateResponse> | undefined): boolean {
     return proto3.util.equals(SimulateResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.RollbackPolicyRequest
+ */
+export class RollbackPolicyRequest extends Message<RollbackPolicyRequest> {
+  /**
+   * @generated from field: uint64 version = 1;
+   */
+  version = protoInt64.zero;
+
+  constructor(data?: PartialMessage<RollbackPolicyRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.RollbackPolicyRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "version", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RollbackPolicyRequest {
+    return new RollbackPolicyRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RollbackPolicyRequest {
+    return new RollbackPolicyRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RollbackPolicyRequest {
+    return new RollbackPolicyRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RollbackPolicyRequest | PlainMessage<RollbackPolicyRequest> | undefined, b: RollbackPolicyRequest | PlainMessage<RollbackPolicyRequest> | undefined): boolean {
+    return proto3.util.equals(RollbackPolicyRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.RollbackPolicyResponse
+ */
+export class RollbackPolicyResponse extends Message<RollbackPolicyResponse> {
+  /**
+   * @generated from field: uint64 version = 1;
+   */
+  version = protoInt64.zero;
+
+  constructor(data?: PartialMessage<RollbackPolicyResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.RollbackPolicyResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "version", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RollbackPolicyResponse {
+    return new RollbackPolicyResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RollbackPolicyResponse {
+    return new RollbackPolicyResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RollbackPolicyResponse {
+    return new RollbackPolicyResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RollbackPolicyResponse | PlainMessage<RollbackPolicyResponse> | undefined, b: RollbackPolicyResponse | PlainMessage<RollbackPolicyResponse> | undefined): boolean {
+    return proto3.util.equals(RollbackPolicyResponse, a, b);
   }
 }
 

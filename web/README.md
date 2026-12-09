@@ -1,7 +1,7 @@
 # Nexus Go 管理控制台（M10）
 
-Vite + TypeScript + React + Tailwind v4 + connect-es 生成客户端，四页 MVP：
-总览、设备、服务、路径（终端 / 规则 / Vault 不在 MVP，导航里置灰）。
+Vite + TypeScript + React + Tailwind v4 + connect-es 生成客户端，五页：
+总览、设备、服务、路径、规则（终端 / Vault 不在 MVP，导航里置灰）。
 设计稿正本：Stitch 四页 v2（`~/workspace/nexus-go-rewrite/stitch-*-v2.png`）
 + `design-review-1.md`（8 项修正已落地 v2 稿）。
 
@@ -19,7 +19,7 @@ npm run typecheck # tsc --noEmit
 npm run build     # typecheck + vite build -> web/dist/（已进仓）
 npm run dev       # vite dev server :5173（默认 mock 数据）
 npm run preview   # 预览构建产物 :4173
-npm run smoke     # jsdom 渲染冒烟：四页 + 空态，无控制台报错
+npm run smoke     # jsdom 渲染冒烟：五页 + 空态，无控制台报错
 npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真 daemon
 ```
 
@@ -86,13 +86,17 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 
 1. 无 ListPaths / ListRelays（路径列表与中继池现为推导值）——延期 I4。
 2. 无每设备 RTT 字段（现逐设备 ExplainRoute）。
-3. `ListServices` 只列本机服务（I2 已知限制）；`Resolve` 远端返回 port 0
-   ——远端服务列表延期 I4。
-4. `Path.score` 的量纲未在 proto 写明（实测 0–100，页面已归一）。
+3. `Path.score` 的量纲未在 proto 写明（实测 0–100，页面已归一）。
 
 已闭合（I3 集成）：`DoctorService` 服务端已注册（`RunChecks`/`GetReport`
 均可用）；`ExplainRoute` RTT 已实测（内拨测，见 `I3-TASK.md` §4）；
 `NodeService.Invite` 已落地（设备页“生成邀请码”）。
+
+已闭合（I4 m5-rules）：`DirectoryService.ListAllServices` 已落地（服务页
+全网列表 + 离线设备提示）；`Resolve` 远端返回真实端口（查不到才回落
+port 0）；`Rule` 加 `exact`/`via_target`/`region`/`fixed`（规则页全部
+可设）；`RoutingService.RollbackPolicy` 已落地（规则页回滚 + CLI
+`route rollback`）；`ExplainRouteRequest.app` 已落地（规则页解释可填应用）。
 
 ## 集成：daemon 接线点（I3 集成已做）
 

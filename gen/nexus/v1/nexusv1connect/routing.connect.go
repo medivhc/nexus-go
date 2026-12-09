@@ -43,6 +43,9 @@ const (
 	RoutingServiceExplainRouteProcedure = "/nexus.v1.RoutingService/ExplainRoute"
 	// RoutingServiceSimulateProcedure is the fully-qualified name of the RoutingService's Simulate RPC.
 	RoutingServiceSimulateProcedure = "/nexus.v1.RoutingService/Simulate"
+	// RoutingServiceRollbackPolicyProcedure is the fully-qualified name of the RoutingService's
+	// RollbackPolicy RPC.
+	RoutingServiceRollbackPolicyProcedure = "/nexus.v1.RoutingService/RollbackPolicy"
 )
 
 // RoutingServiceClient is a client for the nexus.v1.RoutingService service.
@@ -55,6 +58,11 @@ type RoutingServiceClient interface {
 	ExplainRoute(context.Context, *connect.Request[v1.ExplainRouteRequest]) (*connect.Response[v1.ExplainRouteResponse], error)
 	// Simulate computes the impact of a rule before it is applied (R110).
 	Simulate(context.Context, *connect.Request[v1.SimulateRequest]) (*connect.Response[v1.SimulateResponse], error)
+	// RollbackPolicy restores a previous policy version (R125). The
+	// version is a SetRuleResponse version (or a version listed by the
+	// daemon's policy history); the response carries the version the
+	// daemon is on after the rollback.
+	RollbackPolicy(context.Context, *connect.Request[v1.RollbackPolicyRequest]) (*connect.Response[v1.RollbackPolicyResponse], error)
 }
 
 // NewRoutingServiceClient constructs a client for the nexus.v1.RoutingService service. By default,
@@ -92,15 +100,22 @@ func NewRoutingServiceClient(httpClient connect.HTTPClient, baseURL string, opts
 			connect.WithSchema(routingServiceMethods.ByName("Simulate")),
 			connect.WithClientOptions(opts...),
 		),
+		rollbackPolicy: connect.NewClient[v1.RollbackPolicyRequest, v1.RollbackPolicyResponse](
+			httpClient,
+			baseURL+RoutingServiceRollbackPolicyProcedure,
+			connect.WithSchema(routingServiceMethods.ByName("RollbackPolicy")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // routingServiceClient implements RoutingServiceClient.
 type routingServiceClient struct {
-	listRules    *connect.Client[v1.ListRulesRequest, v1.ListRulesResponse]
-	setRule      *connect.Client[v1.SetRuleRequest, v1.SetRuleResponse]
-	explainRoute *connect.Client[v1.ExplainRouteRequest, v1.ExplainRouteResponse]
-	simulate     *connect.Client[v1.SimulateRequest, v1.SimulateResponse]
+	listRules      *connect.Client[v1.ListRulesRequest, v1.ListRulesResponse]
+	setRule        *connect.Client[v1.SetRuleRequest, v1.SetRuleResponse]
+	explainRoute   *connect.Client[v1.ExplainRouteRequest, v1.ExplainRouteResponse]
+	simulate       *connect.Client[v1.SimulateRequest, v1.SimulateResponse]
+	rollbackPolicy *connect.Client[v1.RollbackPolicyRequest, v1.RollbackPolicyResponse]
 }
 
 // ListRules calls nexus.v1.RoutingService.ListRules.
@@ -123,6 +138,11 @@ func (c *routingServiceClient) Simulate(ctx context.Context, req *connect.Reques
 	return c.simulate.CallUnary(ctx, req)
 }
 
+// RollbackPolicy calls nexus.v1.RoutingService.RollbackPolicy.
+func (c *routingServiceClient) RollbackPolicy(ctx context.Context, req *connect.Request[v1.RollbackPolicyRequest]) (*connect.Response[v1.RollbackPolicyResponse], error) {
+	return c.rollbackPolicy.CallUnary(ctx, req)
+}
+
 // RoutingServiceHandler is an implementation of the nexus.v1.RoutingService service.
 type RoutingServiceHandler interface {
 	// ListRules returns the routing rules in priority order.
@@ -133,6 +153,11 @@ type RoutingServiceHandler interface {
 	ExplainRoute(context.Context, *connect.Request[v1.ExplainRouteRequest]) (*connect.Response[v1.ExplainRouteResponse], error)
 	// Simulate computes the impact of a rule before it is applied (R110).
 	Simulate(context.Context, *connect.Request[v1.SimulateRequest]) (*connect.Response[v1.SimulateResponse], error)
+	// RollbackPolicy restores a previous policy version (R125). The
+	// version is a SetRuleResponse version (or a version listed by the
+	// daemon's policy history); the response carries the version the
+	// daemon is on after the rollback.
+	RollbackPolicy(context.Context, *connect.Request[v1.RollbackPolicyRequest]) (*connect.Response[v1.RollbackPolicyResponse], error)
 }
 
 // NewRoutingServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -166,6 +191,12 @@ func NewRoutingServiceHandler(svc RoutingServiceHandler, opts ...connect.Handler
 		connect.WithSchema(routingServiceMethods.ByName("Simulate")),
 		connect.WithHandlerOptions(opts...),
 	)
+	routingServiceRollbackPolicyHandler := connect.NewUnaryHandler(
+		RoutingServiceRollbackPolicyProcedure,
+		svc.RollbackPolicy,
+		connect.WithSchema(routingServiceMethods.ByName("RollbackPolicy")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/nexus.v1.RoutingService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case RoutingServiceListRulesProcedure:
@@ -176,6 +207,8 @@ func NewRoutingServiceHandler(svc RoutingServiceHandler, opts ...connect.Handler
 			routingServiceExplainRouteHandler.ServeHTTP(w, r)
 		case RoutingServiceSimulateProcedure:
 			routingServiceSimulateHandler.ServeHTTP(w, r)
+		case RoutingServiceRollbackPolicyProcedure:
+			routingServiceRollbackPolicyHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -199,4 +232,8 @@ func (UnimplementedRoutingServiceHandler) ExplainRoute(context.Context, *connect
 
 func (UnimplementedRoutingServiceHandler) Simulate(context.Context, *connect.Request[v1.SimulateRequest]) (*connect.Response[v1.SimulateResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.RoutingService.Simulate is not implemented"))
+}
+
+func (UnimplementedRoutingServiceHandler) RollbackPolicy(context.Context, *connect.Request[v1.RollbackPolicyRequest]) (*connect.Response[v1.RollbackPolicyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.RoutingService.RollbackPolicy is not implemented"))
 }

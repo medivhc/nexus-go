@@ -22,7 +22,9 @@ import (
 // not as the relay that delivered the stream: JoinHandler and
 // RosterSyncHandler need the joiner's/requester's PeerID, and the
 // connection's peer here is the relay. HandleAs takes that identity
-// directly.
+// directly. The address-announce handler (op 0x04) routes through the
+// same dispatcher with the originator peer, and enforces it again
+// against the frame's PeerID.
 //
 // Security invariant (I2 Phase 1, first-join-via-relay): a relayed
 // stream from a NON-member is only ever forwarded to this endpoint when

@@ -381,6 +381,17 @@ func (c *memConn) PeerID() (core.PeerID, error) { return c.peer, nil }
 
 func (c *memConn) Paths() []core.Path { return nil }
 
+// Datagrams are not available on the memConn fake: it carries
+// streams only, like a relayed connection (see relayConn). Callers
+// must get an explicit error, never silence.
+func (c *memConn) SendDatagram([]byte) error {
+	return errors.New("memConn: datagrams are not available on this fake connection")
+}
+
+func (c *memConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return nil, errors.New("memConn: datagrams are not available on this fake connection")
+}
+
 func (c *memConn) Close() error {
 	c.once.Do(func() {
 		close(c.done)

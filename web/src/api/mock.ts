@@ -18,7 +18,7 @@ import {
   Service,
 } from "../gen/nexus/v1/common_pb.js";
 import { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
-import { Rule } from "../gen/nexus/v1/routing_pb.js";
+import { Rule, RuleAction } from "../gen/nexus/v1/routing_pb.js";
 import type {
   Api,
   DoctorReport,
@@ -203,6 +203,49 @@ const DEFAULT_CHECKS: CheckEvent[] = [
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** First-match-wins decision for the mock's Simulate, mirroring the
+ *  engine's R150 order (layer, then priority, then specificity).
+ *  Exactness is the Rule.exact field. */
+function mockDecide(rules: Rule[], dst: string, app = ""): string {
+  const layer = (r: Rule): number => {
+    if (r.app && (r.domain || r.cidr)) return 0;
+    if (r.app) return 1;
+    if (r.domain || r.cidr) return 2;
+    return 3;
+  };
+  const matches = (r: Rule): boolean => {
+    if (r.app && app && r.app.toLowerCase() !== app.toLowerCase()) {
+      return false;
+    }
+    if (r.domain) {
+      const d = dst.toLowerCase();
+      const want = r.domain.toLowerCase();
+      if (r.exact ? d !== want : !(d === want || d.endsWith(`.${want}`))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const specificity = (r: Rule): number =>
+    (r.exact ? 1000 : 0) + r.domain.length;
+  const sorted = [...rules]
+    .filter(matches)
+    .sort(
+      (a, b) =>
+        layer(a) - layer(b) ||
+        b.priority - a.priority ||
+        specificity(b) - specificity(a),
+    );
+  if (sorted.length === 0) return "direct (内置默认)";
+  const action =
+    sorted[0].action === RuleAction.BLOCK
+      ? "block"
+      : sorted[0].action === RuleAction.VIA
+        ? "via"
+        : "direct";
+  return `${action} (规则)`;
+}
+
 function hex(bytes: Uint8Array): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -214,6 +257,11 @@ export class MockApi implements Api {
   private checks: CheckEvent[];
   private rosterVersion = 6n;
   private empty: boolean;
+  /** User rules (the built-in default is appended by listRules). */
+  private rules: Rule[] = [];
+  private rulesVersion = 0n;
+  /** Policy snapshots by version (R125 rollback in the mock). */
+  private rulesHistory = new Map<bigint, Rule[]>();
 
   constructor(scenario = "default") {
     this.empty = scenario === "empty";
@@ -284,6 +332,13 @@ export class MockApi implements Api {
     return [...this.services];
   }
 
+  async listAllServices() {
+    await this.lag();
+    // The mock has one registry for all devices, so the fan-out
+    // always answers; unreachable stays empty.
+    return { services: [...this.services], unreachableDevices: [] as string[] };
+  }
+
   async publishService(svc: Service) {
     await this.lag();
     if (this.services.some((s) => s.name === svc.name)) {
@@ -326,7 +381,7 @@ export class MockApi implements Api {
     return { service: svc, paths };
   }
 
-  async explainRoute(dst: string): Promise<RouteExplanation> {
+  async explainRoute(dst: string, app = ""): Promise<RouteExplanation> {
     await this.lag();
     const key = dst.trim();
     const hit = EXPLAINS[key];
@@ -336,12 +391,16 @@ export class MockApi implements Api {
     // No canned `.internal` answer. Mirror the real engine contract
     // (internal/routing/engine.go Explain): a bare name is a public
     // name — default direct exit, never probed, RTT 0. An unknown
-    // `.internal` name is NotFound, as before.
+    // `.internal` name is NotFound, as before. An app-scoped rule
+    // only matches when the app matches (mockDecide takes app).
     if (!key.endsWith(".internal")) {
+      const decided = mockDecide(this.rules, key, app);
       return {
         destination: key,
-        reason: "公网名：默认直连出口",
-        via: "direct",
+        reason: decided.startsWith("direct (内置默认)")
+          ? "公网名：默认直连出口"
+          : `公网名：${decided}`,
+        via: decided.startsWith("block") ? "blocked" : decided.startsWith("via") ? "via" : "direct",
         rttMs: 0n,
       };
     }
@@ -353,10 +412,79 @@ export class MockApi implements Api {
 
   async listRules(): Promise<Rule[]> {
     await this.lag();
-    // I2: the rule engine is not implemented; the built-in default rule only.
+    // I4: the rule engine is live; user rules first (R150 order is
+    // the server's job — the mock keeps insertion order), then the
+    // built-in default (.internal -> direct) last.
+    const sorted = [...this.rules].sort((a, b) => b.priority - a.priority);
     return [
-      new Rule({ app: "", domain: "", cidr: "", priority: 0 }),
+      ...sorted,
+      new Rule({
+        domain: ".internal",
+        action: RuleAction.DIRECT,
+        priority: 0,
+      }),
     ];
+  }
+
+  async setRule(rule: Rule): Promise<bigint> {
+    await this.lag();
+    if (!rule.app && !rule.domain && !rule.cidr) {
+      throw new ConnectError(
+        "规则至少需要 app、域名或地址段中的一个",
+        Code.InvalidArgument,
+      );
+    }
+    const i = this.rules.findIndex(
+      (r) =>
+        r.app === rule.app &&
+        r.domain === rule.domain &&
+        r.cidr === rule.cidr,
+    );
+    if (i >= 0) this.rules[i] = rule;
+    else this.rules.push(rule);
+    this.rulesVersion += 1n;
+    this.rulesHistory.set(this.rulesVersion, [...this.rules]);
+    return this.rulesVersion;
+  }
+
+  async rollbackPolicy(version: bigint): Promise<bigint> {
+    await this.lag();
+    const snap = this.rulesHistory.get(version);
+    if (snap === undefined) {
+      throw new ConnectError(
+        `没有策略版本 ${version}`,
+        Code.NotFound,
+      );
+    }
+    this.rules = [...snap];
+    this.rulesVersion = version;
+    return this.rulesVersion;
+  }
+
+  async simulate(
+    rule: Rule,
+  ): Promise<{ affected: string[]; summary: string }> {
+    await this.lag();
+    // Same first-match-wins reading as the engine (R150, simplified
+    // to the mock's sample set): destinations whose decision changes
+    // when the candidate is added. The mock's samples are the
+    // services, the roster .internal names and one public name.
+    const samples = new Set<string>();
+    for (const s of this.services) samples.add(s.name);
+    for (const d of this.devices) samples.add(`${d.name}.internal`);
+    samples.add("example.com");
+    const before = [...this.rules];
+    const after = [...this.rules, rule];
+    const affected: string[] = [];
+    for (const dst of samples) {
+      const b = mockDecide(before, dst);
+      const a = mockDecide(after, dst);
+      if (b !== a) affected.push(`${dst}: ${b} -> ${a}`);
+    }
+    return {
+      affected,
+      summary: `在 ${samples.size} 个已知目标上模拟；${affected.length} 个改变决策`,
+    };
   }
 
   async runChecks(

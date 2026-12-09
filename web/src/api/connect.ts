@@ -26,6 +26,7 @@ import {
   RevokeRequest,
 } from "../gen/nexus/v1/node_pb.js";
 import {
+  ListAllServicesRequest,
   ListServicesRequest,
   PublishServiceRequest,
   ResolveRequest,
@@ -34,12 +35,16 @@ import {
 import {
   ExplainRouteRequest,
   ListRulesRequest,
+  RollbackPolicyRequest,
+  SetRuleRequest,
+  SimulateRequest,
 } from "../gen/nexus/v1/routing_pb.js";
 import {
   GetReportRequest,
   RunChecksRequest,
 } from "../gen/nexus/v1/doctor_pb.js";
 import type { Service } from "../gen/nexus/v1/common_pb.js";
+import type { Rule } from "../gen/nexus/v1/routing_pb.js";
 import type {
   Api,
   DoctorReport,
@@ -119,6 +124,16 @@ export class ConnectApi implements Api {
     return res.services;
   }
 
+  async listAllServices() {
+    const res = await this.directory.listAllServices(
+      new ListAllServicesRequest({}),
+    );
+    return {
+      services: res.services,
+      unreachableDevices: res.unreachableDevices,
+    };
+  }
+
   async publishService(service: Service) {
     await this.directory.publishService(
       new PublishServiceRequest({ service }),
@@ -134,9 +149,9 @@ export class ConnectApi implements Api {
     return { service: res.service, paths: res.paths };
   }
 
-  async explainRoute(dst: string): Promise<RouteExplanation> {
+  async explainRoute(dst: string, app = ""): Promise<RouteExplanation> {
     const res = await this.routing.explainRoute(
-      new ExplainRouteRequest({ dst }),
+      new ExplainRouteRequest({ dst, app }),
     );
     return {
       destination: res.destination,
@@ -149,6 +164,23 @@ export class ConnectApi implements Api {
   async listRules() {
     const res = await this.routing.listRules(new ListRulesRequest({}));
     return res.rules;
+  }
+
+  async setRule(rule: Rule) {
+    const res = await this.routing.setRule(new SetRuleRequest({ rule }));
+    return res.version;
+  }
+
+  async rollbackPolicy(version: bigint) {
+    const res = await this.routing.rollbackPolicy(
+      new RollbackPolicyRequest({ version }),
+    );
+    return res.version;
+  }
+
+  async simulate(rule: Rule) {
+    const res = await this.routing.simulate(new SimulateRequest({ rule }));
+    return { affected: res.affected, summary: res.summary };
   }
 
   async runChecks(

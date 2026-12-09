@@ -176,6 +176,39 @@
         ]
       }
     },
+    "/nexus.v1.DirectoryService/ListAllServices": {
+      "post": {
+        "summary": "ListAllServices returns every published service in the network\n(P3, I4): the local registry plus a best-effort fan-out to roster\nmembers over the QUIC control plane. Members that cannot be\nreached are named in unreachable_devices instead of failing the\ncall. ListServices keeps its local-only meaning.",
+        "operationId": "DirectoryService_ListAllServices",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListAllServicesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListAllServicesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DirectoryService"
+        ]
+      }
+    },
     "/nexus.v1.DirectoryService/ListServices": {
       "post": {
         "summary": "ListServices returns all published services.",
@@ -672,6 +705,39 @@
             "required": true,
             "schema": {
               "$ref": "#/definitions/v1ListRulesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/RollbackPolicy": {
+      "post": {
+        "summary": "RollbackPolicy restores a previous policy version (R125). The\nversion is a SetRuleResponse version (or a version listed by the\ndaemon's policy history); the response carries the version the\ndaemon is on after the rollback.",
+        "operationId": "RoutingService_RollbackPolicy",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RollbackPolicyResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RollbackPolicyRequest"
             }
           }
         ],
@@ -1198,6 +1264,10 @@
       "properties": {
         "dst": {
           "type": "string"
+        },
+        "app": {
+          "type": "string",
+          "description": "app is the calling application, when known (R150 layer 1): an\napp-scoped rule only matches when it names this app. Empty means\n\"any app\" (the pre-I4 behaviour)."
         }
       }
     },
@@ -1372,6 +1442,32 @@
         "rosterVersion": {
           "type": "string",
           "format": "uint64"
+        }
+      }
+    },
+    "v1ListAllServicesRequest": {
+      "type": "object"
+    },
+    "v1ListAllServicesResponse": {
+      "type": "object",
+      "properties": {
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Service"
+          }
+        },
+        "unreachableDevices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Roster device names that could not be reached (offline or timed\nout): their services are absent from services, not an error."
+        },
+        "queriedAtUnix": {
+          "type": "string",
+          "format": "int64"
         }
       }
     },
@@ -1587,6 +1683,24 @@
     "v1RevokeServiceResponse": {
       "type": "object"
     },
+    "v1RollbackPolicyRequest": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
+    "v1RollbackPolicyResponse": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
     "v1RotateRootRequest": {
       "type": "object"
     },
@@ -1621,6 +1735,22 @@
         "priority": {
           "type": "integer",
           "format": "int32"
+        },
+        "exact": {
+          "type": "boolean",
+          "description": "exact matches only this hostname, not its subdomains (R100)."
+        },
+        "viaTarget": {
+          "type": "string",
+          "description": "via_target is the exit of a VIA rule (R107): socks5://host:port\n(upstream SOCKS5) or exit:\u003cdevice\u003e (a roster device exit; the\nexit-forward protocol is I5 — until then the engine selects it\nbut the SOCKS5 layer refuses it, never drifting). Empty for\nnon-VIA rules."
+        },
+        "region": {
+          "type": "string",
+          "description": "region is an opaque exit-region constraint name (R107); empty\nmeans no constraint."
+        },
+        "fixed": {
+          "type": "boolean",
+          "description": "fixed: when true the constraint must be met or the traffic is\nblocked — never drift to another exit (R107)."
         }
       },
       "description": "Rule: app x domain/CIDR cross rule with a four-layer priority (R150)."

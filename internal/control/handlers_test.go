@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -94,10 +95,16 @@ func TestDirectoryServiceRoundTrip(t *testing.T) {
 	if len(list.Msg.GetServices()) != 0 {
 		t.Fatalf("ListServices = %d, want 0", len(list.Msg.GetServices()))
 	}
-	// Publish a local service (no listener on the port: allowed,
-	// health unknown).
+	// Publish a local service. Publish probes the port (legacy 15),
+	// so hold a listener open on it first.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
 	_, err = dir.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
-		Service: &nexusv1.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080},
+		Service: &nexusv1.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: int32(port)},
 	}))
 	if err != nil {
 		t.Fatalf("PublishService: %v", err)
@@ -106,7 +113,7 @@ func TestDirectoryServiceRoundTrip(t *testing.T) {
 	if err != nil || len(list.Msg.GetServices()) != 1 {
 		t.Fatalf("ListServices after publish = %v, %v", list, err)
 	}
-	if got := list.Msg.GetServices()[0]; got.GetName() != "code-server.xc-pc-linux.internal" || got.GetPort() != 18080 {
+	if got := list.Msg.GetServices()[0]; got.GetName() != "code-server.xc-pc-linux.internal" || got.GetPort() != int32(port) {
 		t.Errorf("listed service = %+v", got)
 	}
 	// Resolve the local service: port known.
@@ -114,8 +121,8 @@ func TestDirectoryServiceRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve local: %v", err)
 	}
-	if res.Msg.GetService().GetPort() != 18080 {
-		t.Errorf("Resolve local port = %d, want 18080", res.Msg.GetService().GetPort())
+	if res.Msg.GetService().GetPort() != int32(port) {
+		t.Errorf("Resolve local port = %d, want %d", res.Msg.GetService().GetPort(), port)
 	}
 	// Resolve a remote service: device + paths, port 0.
 	res, err = dir.Resolve(ctx, connect.NewRequest(&nexusv1.ResolveRequest{Name: "web.nu-sh-1217.internal"}))
@@ -168,7 +175,12 @@ func TestRoutingServiceRoundTrip(t *testing.T) {
 	// ExplainRoute: local direct (published service), remote direct,
 	// unknown blocked — and an unpublished local service is blocked
 	// too (B6: Explain checks the local registry).
-	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: ln.Addr().(*net.TCPAddr).Port}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	ex, err := route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "code-server.xc-pc-linux.internal"}))
@@ -191,17 +203,176 @@ func TestRoutingServiceRoundTrip(t *testing.T) {
 		t.Error("ExplainRoute blocked has an empty reason")
 	}
 
-	// SetRule and Simulate are honestly unimplemented in I2.
-	_, err = route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
+	// SetRule and Simulate are live in I4: SetRule writes the rule
+	// (and bumps the policy version), Simulate predicts its impact
+	// without writing — and the rule then shows up in ListRules and
+	// in ExplainRoute.
+	set, err := route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
 		Rule: &nexusv1.Rule{Domain: "example.com", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
 	}))
-	if err == nil || connect.CodeOf(err) != connect.CodeUnimplemented {
-		t.Errorf("SetRule = %v, want CodeUnimplemented", err)
+	if err != nil {
+		t.Fatalf("SetRule: %v", err)
 	}
-	_, err = route.Simulate(ctx, connect.NewRequest(&nexusv1.SimulateRequest{
+	if set.Msg.GetVersion() < 1 {
+		t.Errorf("SetRule version = %d, want >= 1", set.Msg.GetVersion())
+	}
+	sim, err := route.Simulate(ctx, connect.NewRequest(&nexusv1.SimulateRequest{
 		Rule: &nexusv1.Rule{Domain: "example.com", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
 	}))
-	if err == nil || connect.CodeOf(err) != connect.CodeUnimplemented {
-		t.Errorf("Simulate = %v, want CodeUnimplemented", err)
+	if err != nil {
+		t.Fatalf("Simulate: %v", err)
+	}
+	if sim.Msg.GetSummary() == "" {
+		t.Error("Simulate returned an empty summary")
+	}
+	ex, err = route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "example.com"}))
+	if err != nil || ex.Msg.GetVia() != "blocked" {
+		t.Fatalf("ExplainRoute after SetRule = %+v, %v (want blocked)", ex, err)
+	}
+}
+
+// TestRoutingServiceRuleFieldsRoundTrip: the P-R2 fields cross the RPC
+// verbatim (no "=" exact-domain prefix encoding any more): a via rule
+// with target/region/fixed comes back identical from ListRules, and
+// an exact domain is reported as Exact=true with the bare domain.
+func TestRoutingServiceRuleFieldsRoundTrip(t *testing.T) {
+	e := testEngine(t)
+	_, route := testServer(t, e)
+	ctx := context.Background()
+
+	want := &nexusv1.Rule{
+		App:       "chrome",
+		Domain:    "example.com",
+		Action:    nexusv1.RuleAction_RULE_ACTION_VIA,
+		Priority:  10,
+		Exact:     true,
+		ViaTarget: "socks5://127.0.0.1:11080",
+		Region:    "cn-east",
+		Fixed:     true,
+	}
+	if _, err := route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{Rule: want})); err != nil {
+		t.Fatalf("SetRule via: %v", err)
+	}
+	rules, err := route.ListRules(ctx, connect.NewRequest(&nexusv1.ListRulesRequest{}))
+	if err != nil {
+		t.Fatalf("ListRules: %v", err)
+	}
+	var got *nexusv1.Rule
+	for _, r := range rules.Msg.GetRules() {
+		if r.GetDomain() == "example.com" {
+			got = r
+		}
+	}
+	if got == nil {
+		t.Fatalf("ListRules has no example.com rule: %+v", rules.Msg.GetRules())
+	}
+	if got.GetDomain() != "example.com" || !got.GetExact() ||
+		got.GetViaTarget() != "socks5://127.0.0.1:11080" ||
+		got.GetRegion() != "cn-east" || !got.GetFixed() ||
+		got.GetApp() != "chrome" || got.GetAction() != nexusv1.RuleAction_RULE_ACTION_VIA {
+		t.Errorf("rule round-trip = %+v, want %+v", got, want)
+	}
+}
+
+// TestRoutingServiceRollbackPolicy: two SetRules (v1, v2), rollback to
+// v1 restores the first rule set; an unknown version is rejected.
+func TestRoutingServiceRollbackPolicy(t *testing.T) {
+	e := testEngine(t)
+	_, route := testServer(t, e)
+	ctx := context.Background()
+
+	v1, err := route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
+		Rule: &nexusv1.Rule{Domain: "one.example", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
+	}))
+	if err != nil {
+		t.Fatalf("SetRule 1: %v", err)
+	}
+	if _, err := route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
+		Rule: &nexusv1.Rule{Domain: "two.example", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
+	})); err != nil {
+		t.Fatalf("SetRule 2: %v", err)
+	}
+	rb, err := route.RollbackPolicy(ctx, connect.NewRequest(&nexusv1.RollbackPolicyRequest{Version: v1.Msg.GetVersion()}))
+	if err != nil {
+		t.Fatalf("RollbackPolicy: %v", err)
+	}
+	// Two SetRules took the policy to version 2; the rollback itself
+	// bumps the version, so the daemon is on 3 with v1's rules.
+	if rb.Msg.GetVersion() != 3 {
+		t.Errorf("RollbackPolicy version = %d, want 3", rb.Msg.GetVersion())
+	}
+	rules, err := route.ListRules(ctx, connect.NewRequest(&nexusv1.ListRulesRequest{}))
+	if err != nil {
+		t.Fatalf("ListRules after rollback: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, r := range rules.Msg.GetRules() {
+		seen[r.GetDomain()] = true
+	}
+	if !seen["one.example"] || seen["two.example"] {
+		t.Errorf("rules after rollback = %v, want one.example only", seen)
+	}
+	if _, err := route.RollbackPolicy(ctx, connect.NewRequest(&nexusv1.RollbackPolicyRequest{Version: 9999})); err == nil || connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("RollbackPolicy unknown = %v, want CodeInvalidArgument", err)
+	}
+}
+
+// TestRoutingServiceExplainRouteApp: an app-scoped rule only fires
+// when ExplainRoute names that app (P-R4).
+func TestRoutingServiceExplainRouteApp(t *testing.T) {
+	e := testEngine(t)
+	_, route := testServer(t, e)
+	ctx := context.Background()
+
+	if _, err := route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
+		Rule: &nexusv1.Rule{App: "chrome", Domain: "example.com", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
+	})); err != nil {
+		t.Fatalf("SetRule app rule: %v", err)
+	}
+	ex, err := route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "example.com", App: "chrome"}))
+	if err != nil || ex.Msg.GetVia() != "blocked" {
+		t.Fatalf("ExplainRoute app=chrome = %+v, %v (want blocked)", ex, err)
+	}
+	ex, err = route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "example.com", App: "firefox"}))
+	if err != nil || ex.Msg.GetVia() == "blocked" {
+		t.Fatalf("ExplainRoute app=firefox = %+v, %v (want not blocked)", ex, err)
+	}
+	ex, err = route.ExplainRoute(ctx, connect.NewRequest(&nexusv1.ExplainRouteRequest{Dst: "example.com"}))
+	if err != nil || ex.Msg.GetVia() == "blocked" {
+		t.Fatalf("ExplainRoute no app = %+v, %v (want not blocked)", ex, err)
+	}
+}
+
+// TestDirectoryServiceListAllServices: the P-R1 RPC lists the local
+// service and names the unreached member instead of failing (no
+// RemoteLister in this test server, so the member is unreachable).
+func TestDirectoryServiceListAllServices(t *testing.T) {
+	e := testEngine(t)
+	dir, _ := testServer(t, e)
+	ctx := context.Background()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+	if _, err := dir.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
+		Service: &nexusv1.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: int32(port)},
+	})); err != nil {
+		t.Fatalf("PublishService: %v", err)
+	}
+	all, err := dir.ListAllServices(ctx, connect.NewRequest(&nexusv1.ListAllServicesRequest{}))
+	if err != nil {
+		t.Fatalf("ListAllServices: %v", err)
+	}
+	if len(all.Msg.GetServices()) != 1 || all.Msg.GetServices()[0].GetPort() != int32(port) {
+		t.Errorf("ListAllServices services = %+v, want the one local service", all.Msg.GetServices())
+	}
+	if len(all.Msg.GetUnreachableDevices()) != 1 || all.Msg.GetUnreachableDevices()[0] != "nu-sh-1217" {
+		t.Errorf("ListAllServices unreachable = %v, want [nu-sh-1217]", all.Msg.GetUnreachableDevices())
+	}
+	if all.Msg.GetQueriedAtUnix() <= 0 {
+		t.Errorf("ListAllServices queried_at_unix = %d, want > 0", all.Msg.GetQueriedAtUnix())
 	}
 }

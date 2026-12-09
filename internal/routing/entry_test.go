@@ -49,6 +49,10 @@ const (
 	testMixedPort4     = 18310
 	testHTTPPort4      = 18311
 	testInternalSOCKS4 = 18313
+	// Port set 5: UDP .internal test (mixed-port UDP ASSOCIATE).
+	testMixedPort5     = 18320
+	testHTTPPort5      = 18321
+	testInternalSOCKS5 = 18323
 )
 
 // recordingDNS is a minimal DNS server over TCP that records every
@@ -291,6 +295,121 @@ func socks5Get(t *testing.T, proxyAddr, host string, port int) (string, error) {
 	return string(body), nil
 }
 
+// startUDPEchoTarget starts a UDP echo server on 127.0.0.1 and
+// returns its port.
+func startUDPEchoTarget(t *testing.T) int {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp echo target: %v", err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], addr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+// socks5UDPEcho sends one UDP datagram to host:port through a
+// SOCKS5 proxy's UDP ASSOCIATE at proxyAddr and returns the payload
+// echoed back. Hand-rolled, mirroring socks5Get (no external
+// dependency, no proxy env consulted).
+func socks5UDPEcho(t *testing.T, proxyAddr, host string, port int, payload []byte) ([]byte, error) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", proxyAddr, 5*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("dial socks proxy: %w", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return nil, err
+	}
+	var sel [2]byte
+	if _, err := io.ReadFull(c, sel[:]); err != nil {
+		return nil, fmt.Errorf("socks greeting reply: %w", err)
+	}
+	if sel != [2]byte{0x05, 0x00} {
+		return nil, fmt.Errorf("socks greeting reply = %v, want [5 0]", sel)
+	}
+	// UDP ASSOCIATE with 0.0.0.0:0; the relay address comes back.
+	if _, err := c.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return nil, err
+	}
+	var rep [4]byte
+	if _, err := io.ReadFull(c, rep[:]); err != nil {
+		return nil, fmt.Errorf("socks associate reply: %w", err)
+	}
+	if rep[1] != 0x00 {
+		return nil, fmt.Errorf("socks associate failed, rep=0x%02x", rep[1])
+	}
+	var relay string
+	switch rep[3] {
+	case 0x01:
+		var b [6]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil {
+			return nil, err
+		}
+		relay = net.JoinHostPort(net.IP(b[:4]).String(), fmt.Sprint(int(b[4])<<8|int(b[5])))
+	case 0x03:
+		var l [1]byte
+		if _, err := io.ReadFull(c, l[:]); err != nil {
+			return nil, err
+		}
+		b := make([]byte, int(l[0])+2)
+		if _, err := io.ReadFull(c, b); err != nil {
+			return nil, err
+		}
+		relay = net.JoinHostPort(string(b[:len(b)-2]), fmt.Sprint(int(b[len(b)-2])<<8|int(b[len(b)-1])))
+	default:
+		return nil, fmt.Errorf("socks associate reply address type 0x%02x", rep[3])
+	}
+	uc, err := net.DialTimeout("udp", relay, 5*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("dial udp relay %s: %w", relay, err)
+	}
+	defer uc.Close()
+	_ = uc.SetDeadline(time.Now().Add(10 * time.Second))
+	pkt := []byte{0x00, 0x00, 0x00, 0x03, byte(len(host))}
+	pkt = append(pkt, host...)
+	pkt = append(pkt, byte(port>>8), byte(port))
+	pkt = append(pkt, payload...)
+	if _, err := uc.Write(pkt); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 65535)
+	n, err := uc.Read(buf)
+	if err != nil {
+		return nil, fmt.Errorf("read udp echo reply: %w", err)
+	}
+	if n < 4+1+len(host)+2 {
+		return nil, fmt.Errorf("udp echo reply too short: %d bytes", n)
+	}
+	// Strip the SOCKS5 UDP header (RSV 2, FRAG 1, ATYP + addr + port).
+	off := 3
+	switch buf[3] {
+	case 0x01:
+		off += 4 + 2
+	case 0x03:
+		off += 1 + int(buf[4]) + 2
+	case 0x04:
+		off += 16 + 2
+	default:
+		return nil, fmt.Errorf("udp echo reply address type 0x%02x", buf[3])
+	}
+	if off > n {
+		return nil, fmt.Errorf("udp echo reply header overruns packet: %d > %d", off, n)
+	}
+	return buf[off:n], nil
+}
+
 // httpProxyGet fetches url through an HTTP proxy at proxyAddr, with
 // a correct Host header (a real client sends the target host; a
 // bogus Host makes the proxy resolve the wrong name).
@@ -311,7 +430,7 @@ func httpProxyGet(t *testing.T, proxyAddr, url, host string) (string, error) {
 }
 
 func TestRenderEntryYAML(t *testing.T) {
-	yaml := renderEntryYAML(DefaultEntryConfig())
+	yaml := renderEntryYAML(DefaultEntryConfig(), nil)
 	for _, want := range []string{
 		"bind-address: 127.0.0.1",
 		"mixed-port: 1080",
@@ -319,15 +438,67 @@ func TestRenderEntryYAML(t *testing.T) {
 		"DOMAIN-SUFFIX,internal,nexus-internal,no-resolve",
 		"MATCH,DIRECT",
 		"port: 18081",
+		"external-controller: 127.0.0.1:9090",
+	} {
+		if !strings.Contains(yaml, want) {
+			t.Errorf("rendered YAML missing %q:\n%s", yaml, yaml)
+		}
+	}
+	// The nexus-internal SOCKS5 proxy must declare UDP support:
+	// mihomo skips UDP-unsupported proxies at rule-match time, so
+	// without `udp: true` every UDP .internal packet falls through
+	// to MATCH,DIRECT (live catch 2026-12-09). With no user rules
+	// there is exactly one socks5 proxy, so exactly one `udp: true`.
+	if n := strings.Count(yaml, "udp: true"); n != 1 {
+		t.Errorf("rendered YAML has %d 'udp: true' lines, want 1 (nexus-internal):\n%s", n, yaml)
+	}
+	if strings.Index(yaml, "name: nexus-internal") > strings.Index(yaml, "udp: true") {
+		t.Errorf("'udp: true' must come with the nexus-internal proxy, before the rules:\n%s", yaml)
+	}
+	// Without a DNS authority started, no nameserver-policy line.
+	if strings.Contains(yaml, "nameserver-policy") {
+		t.Errorf("rendered YAML without an internal DNS port must not mention nameserver-policy:\n%s", yaml)
+	}
+	// With the authority's port, .internal resolves locally.
+	cfg := DefaultEntryConfig()
+	cfg.InternalDNS = 53535
+	yaml = renderEntryYAML(cfg, nil)
+	if !strings.Contains(yaml, `"+.internal": "127.0.0.1:53535"`) {
+		t.Errorf("rendered YAML missing the +.internal nameserver-policy:\n%s", yaml)
+	}
+}
+
+func TestRenderEntryYAMLWithRules(t *testing.T) {
+	rules := []Rule{
+		{Domain: "example.com", Action: ActionBlock, Priority: 10},
+		{Domain: "exact.example.com", Exact: true, Action: ActionDirect, Priority: 10},
+		{Domain: "via.example.com", Action: ActionVia, ViaTarget: "socks5://127.0.0.1:11080", Priority: 10},
+		{Domain: "device.example.com", Action: ActionVia, ViaTarget: "exit:xc-pc-linux", Priority: 10},
+		{CIDR: "10.0.0.0/8", Action: ActionBlock, Priority: 5},
+	}
+	yaml := renderEntryYAML(DefaultEntryConfig(), rules)
+	for _, want := range []string{
+		"DOMAIN-SUFFIX,example.com,REJECT,no-resolve",
+		"DOMAIN,exact.example.com,DIRECT,no-resolve",
+		"nexus-via-1",
+		"DOMAIN-SUFFIX,via.example.com,nexus-via-1,no-resolve",
+		// A device exit has no exit-forward protocol in I4: it must
+		// render REJECT, never silently DIRECT.
+		"DOMAIN-SUFFIX,device.example.com,REJECT,no-resolve",
+		"IP-CIDR,10.0.0.0/8,REJECT,no-resolve",
 	} {
 		if !strings.Contains(yaml, want) {
 			t.Errorf("rendered YAML missing %q:\n%s", want, yaml)
 		}
 	}
-	// No external controller in I2 (see mihomo.go): nothing may
-	// listen on an extra port.
-	if strings.Contains(yaml, "external-controller") {
-		t.Errorf("rendered YAML must not contain an external-controller:\n%s", yaml)
+	// The .internal rule stays first, ahead of any user rule.
+	if strings.Index(yaml, "DOMAIN-SUFFIX,internal,") > strings.Index(yaml, "DOMAIN-SUFFIX,example.com,") {
+		t.Errorf(".internal rule must render before user rules:\n%s", yaml)
+	}
+	// One socks5 via proxy (nexus-via-1) plus nexus-internal: both
+	// must declare UDP support, or via rules silently lose UDP.
+	if n := strings.Count(yaml, "udp: true"); n != 2 {
+		t.Errorf("rendered YAML has %d 'udp: true' lines, want 2 (nexus-internal + nexus-via-1):\n%s", n, yaml)
 	}
 }
 
@@ -396,6 +567,59 @@ func TestEntryServesInternalOverSOCKS5AndHTTP(t *testing.T) {
 	}
 }
 
+// TestEntryServesInternalUDPOverSOCKS5: UDP .internal through the
+// mixed port's SOCKS5 UDP ASSOCIATE must reach the published UDP
+// service — and .internal must still never reach public DNS.
+// Regression test for the live catch 2026-12-09: UDP .internal via
+// the mixed port timed out (mihomo fell through to MATCH,DIRECT
+// and failed resolving .internal) while TCP worked, because the
+// generated nexus-internal SOCKS5 proxy lacked `udp: true` and
+// mihomo skips UDP-unsupported proxies at rule-match time.
+func TestEntryServesInternalUDPOverSOCKS5(t *testing.T) {
+	skipUnderRace(t)
+	// The sandbox blocks UDP loopback (see udpLoopbackOK): the
+	// datagrams never arrive, so the test would time out on the
+	// environment, not the code. It runs on CI and real machines;
+	// the live verify-part2.sh run is the sandbox-side proof.
+	if !udpLoopbackOK() {
+		t.Skip("UDP loopback unavailable in this environment (sandbox blocks UDP)")
+	}
+	t.Setenv("HOME", t.TempDir())
+	dns := startRecordingDNS(t)
+	targetPort := startUDPEchoTarget(t)
+
+	s, self, _ := testStore(t, "svc-box")
+	e := NewEngine(s.Dir(), s, self, nil)
+	if err := e.Publish(core.Service{Name: "echo.svc-box.internal", Device: "svc-box", Proto: "udp", Port: targetPort}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	entry := NewEntry(e, EntryConfig{
+		MixedPort:     testMixedPort5,
+		HTTPPort:      testHTTPPort5,
+		InternalSOCKS: testInternalSOCKS5,
+		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
+	})
+	if err := entry.Start(); err != nil {
+		t.Fatalf("Entry.Start: %v", err)
+	}
+	defer entry.Stop()
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort5))
+
+	got, err := socks5UDPEcho(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort5), "echo.svc-box.internal", targetPort, []byte("hello-m5-udp"))
+	if err != nil {
+		t.Fatalf("SOCKS5 UDP to .internal: %v", err)
+	}
+	if string(got) != "hello-m5-udp" {
+		t.Fatalf("UDP echo = %q, want %q", got, "hello-m5-udp")
+	}
+
+	// .internal NEVER reached the (recording) public DNS.
+	time.Sleep(500 * time.Millisecond)
+	if dns.saw(".internal") {
+		t.Fatalf(".internal leaked to public DNS: recorded queries = %v", dns.queries)
+	}
+}
+
 func TestEntryInternalSOCKSRefusesPublic(t *testing.T) {
 	skipUnderRace(t)
 	t.Setenv("HOME", t.TempDir())
@@ -414,13 +638,14 @@ func TestEntryInternalSOCKSRefusesPublic(t *testing.T) {
 	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS2))
 
 	// The internal SOCKS5 server is not a general exit: a public
-	// name through it must be refused (rep != 0x00), never dialed.
+	// name through it must be refused (rep 0x04 host unreachable —
+	// no rule serves it), never dialed.
 	_, err := socks5Get(t, fmt.Sprintf("127.0.0.1:%d", testInternalSOCKS2), "example.com", 80)
 	if err == nil {
 		t.Fatal("internal SOCKS5 served a public name, want a refusal")
 	}
-	if !strings.Contains(err.Error(), "rep=0x02") {
-		t.Fatalf("internal SOCKS5 refusal = %v, want rep=0x02 (not allowed by ruleset)", err)
+	if !strings.Contains(err.Error(), "rep=0x04") {
+		t.Fatalf("internal SOCKS5 refusal = %v, want rep=0x04 (host unreachable)", err)
 	}
 }
 

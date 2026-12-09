@@ -104,10 +104,11 @@ type Server struct {
 	// client stays attached.
 	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
 
-	join    *JoinHandler
-	sync    *RosterSyncHandler
-	forward *Forwarder
-	once    sync.Once
+	join     *JoinHandler
+	sync     *RosterSyncHandler
+	announce *AddrAnnounceHandler
+	forward  *Forwarder
+	once     sync.Once
 
 	// conns is the live inbound connection registry, keyed by peer:
 	// revocation propagation (I2-TASK.md §1 (b)) closes a newly
@@ -127,6 +128,7 @@ func (s *Server) init() {
 	s.once.Do(func() {
 		s.join = &JoinHandler{Store: s.Store, Verifier: s.Verifier, Logger: s.Logger}
 		s.sync = &RosterSyncHandler{Store: s.Store, Logger: s.Logger}
+		s.announce = &AddrAnnounceHandler{Store: s.Store, Logger: s.Logger}
 		s.conns = map[core.PeerID]map[Conn]struct{}{}
 		// Local delivery for relay streams addressed to this node. An
 		// explicit Endpoint (tests, M4/M5 later) wins; otherwise the
@@ -409,7 +411,8 @@ func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, str
 // handleControlOp routes one 0x01 control stream by its op byte (see
 // roster_sync.go for the op table): join (0x01) to the JoinHandler,
 // roster-sync (0x02) to the RosterSyncHandler, roster-notice (0x03) to
-// the notice callback. The op byte is read here, so the join handler's
+// the notice callback, address announce (0x04) to the
+// AddrAnnounceHandler. The op byte is read here, so the join handler's
 // own layout (Handshake first) is unchanged, and the relayed control
 // endpoint routes through this same function with the originator peer.
 func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream Stream) error {
@@ -427,6 +430,8 @@ func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream S
 		return s.sync.HandleAs(ctx, peer, stream)
 	case controlOpRosterNotice:
 		return s.handleRosterNotice(peer, stream)
+	case controlOpAnnounceAddrs:
+		return s.announce.HandleAs(ctx, peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)

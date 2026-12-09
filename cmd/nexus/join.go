@@ -348,16 +348,34 @@ func parseManagerAddr(s string) (netip.AddrPort, error) {
 
 // managerAddrsFor returns the addresses to record for the manager:
 // its current roster addresses first (they track the manager
-// re-joining with new addresses), the --via address as fallback.
+// re-joining with new addresses), the --via address appended when it
+// is not already there. The --via address is the one that
+// demonstrably worked at join time, so it must survive in the record:
+// when the roster's manager entry is stale (the :4433/:14533 case —
+// init recorded the default port, the daemon listens elsewhere),
+// the recorded --via address is the member's only way back to the
+// manager, and ResolveManagerAddrs merges it into the dial
+// candidates instead of letting the stale roster shadow it.
 func managerAddrsFor(store *identity.FileStore, peer core.PeerID, via netip.AddrPort) []netip.AddrPort {
+	var out []netip.AddrPort
+	seen := map[netip.AddrPort]bool{}
+	add := func(a netip.AddrPort) {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
 	if roster, err := store.Roster(); err == nil {
 		for _, d := range roster {
-			if d.PeerID == peer && len(d.Addrs) > 0 {
-				return append([]netip.AddrPort(nil), d.Addrs...)
+			if d.PeerID == peer {
+				for _, a := range d.Addrs {
+					add(a)
+				}
 			}
 		}
 	}
-	return []netip.AddrPort{via}
+	add(via)
+	return out
 }
 
 // localAddrs returns this machine's non-loopback IPv4 addresses with the
