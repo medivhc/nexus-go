@@ -334,3 +334,193 @@ func TestMigrateCloseRaceNoLeak(t *testing.T) {
 		}
 	}
 }
+
+// TestMigratePeerCloseDuringProbeNoPanic (I5 A1, known limitation
+// (b)): the peer closes while a probe is in flight. Probe never
+// watches the connection — it returns only on validation, abandon, or
+// its own timeout — so if the peer close runs the connection run loop
+// to completion while a PATH_CHALLENGE is still pending, the failure
+// branch's path.Close() panics in quic-go v0.54.0 ("connection ID
+// manager is closed"). Migrate must never let that panic escape.
+//
+// What this test pins down is the liveness property: Migrate returns
+// (never hangs, never panics) when the peer dies mid-probe. No single
+// outcome is asserted — success is legitimate if validation won, a
+// probe error is legitimate if the challenge never went out, and
+// "closed during migration" is the contained-panic outcome — because
+// the interleaving is timing-dependent.
+//
+// Honest scope note: on loopback this test NEVER enters the panic
+// window, so it cannot prove the recover works. Measured on xc:
+// close-first 0/10 panics, immediate-close 0/10, and a delay sweep
+// (0/1/2/5/10/50ms, 3 reps each) flips straight from "probe timeout"
+// at 0ms to "migration succeeded" at >=1ms — the run loop's
+// receive-before-send ordering plus the sub-millisecond loopback RTT
+// leave no room between "challenge never sent" and "validation won".
+// The panic itself was reproduced, and the recover verified, in a
+// cross-machine experiment (xc client -> NU server over the mesh,
+// ~10ms RTT, 2ms stagger between the "go" signal and Migrate):
+// pre-fix it panics with "connection ID manager is closed", post-fix
+// it returns "connection closed during migration" (2/2 runs). See
+// I5-fix-a1.md for the full evidence. This test stays as the
+// loopback liveness guard for the same scenario; it is not claimed
+// to be the panic repro.
+func TestMigratePeerCloseDuringProbeNoPanic(t *testing.T) {
+	requireRealUDP(t)
+	srvCreds := newTestCredentials(t)
+	cliCreds := newTestCredentials(t)
+	server, err := New(Options{Credentials: srvCreds, Version: "0.1.0", DeviceName: "server"})
+	if err != nil {
+		t.Fatalf("new server transport: %v", err)
+	}
+	defer server.Close()
+	client, err := New(Options{Credentials: cliCreds, Version: "0.1.0", DeviceName: "client"})
+	if err != nil {
+		t.Fatalf("new client transport: %v", err)
+	}
+	defer client.Close()
+	if err := server.Listen(netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 0)); err != nil {
+		t.Fatalf("server listen: %v", err)
+	}
+	srvAddr := server.Addr()
+	accepted := make(chan *quicConn, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		c, err := server.Accept(ctx)
+		if err == nil {
+			accepted <- c.(*quicConn)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	dialed, err := client.Dial(ctx, srvCreds.peer, []netip.AddrPort{srvAddr})
+	if err != nil {
+		t.Fatalf("client dial: %v", err)
+	}
+	cliConn := dialed.(*quicConn)
+	defer cliConn.Close()
+	var srvConn *quicConn
+	select {
+	case srvConn = <-accepted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("server accept timed out")
+	}
+
+	// Migrate first, then kill the peer immediately: the close races
+	// the probe's validation round trip.
+	migrateDone := make(chan error, 1)
+	go func() {
+		mctx, mcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer mcancel()
+		_, merr := cliConn.Migrate(mctx, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 2}), 0))
+		migrateDone <- merr
+	}()
+	_ = srvConn.Close()
+	select {
+	case merr := <-migrateDone:
+		// Any outcome is a legitimate interleaving (see above);
+		// the assertion is that Migrate returned at all — a
+		// panic in the failure branch would fail the test here.
+		t.Logf("Migrate with peer closed mid-probe: err=%v", merr)
+	case <-time.After(20 * time.Second):
+		t.Fatal("Migrate did not return after peer closed during probe")
+	}
+}
+
+// TestMigrateProbeFailureCloseRaceNoPanic (I5 A1, N2): local Close
+// racing a failing Probe must never panic and never leak a migration
+// transport. The probe is failed fast by cancelling the caller's ctx
+// (Probe returns on ctx done), while Close fires at a staggered delay
+// so it lands at different points relative to the failure branch on
+// each iteration — before the closed re-check, between the check and
+// the path close, or after it. Like TestMigrateCloseRaceNoLeak this
+// asserts the post-condition invariant over 20 iterations (no single
+// run can force the interleaving); the panic-with-pending-challenge
+// case itself is covered by TestMigratePeerCloseDuringProbeNoPanic,
+// which enters the same path.Close() call with the connection already
+// dead (probabilistically — see its comment).
+func TestMigrateProbeFailureCloseRaceNoPanic(t *testing.T) {
+	requireRealUDP(t)
+	srvCreds := newTestCredentials(t)
+	cliCreds := newTestCredentials(t)
+	server, err := New(Options{Credentials: srvCreds, Version: "0.1.0", DeviceName: "server"})
+	if err != nil {
+		t.Fatalf("new server transport: %v", err)
+	}
+	defer server.Close()
+	client, err := New(Options{Credentials: cliCreds, Version: "0.1.0", DeviceName: "client"})
+	if err != nil {
+		t.Fatalf("new client transport: %v", err)
+	}
+	defer client.Close()
+	if err := server.Listen(netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 0)); err != nil {
+		t.Fatalf("server listen: %v", err)
+	}
+	srvAddr := server.Addr()
+
+	for i := 0; i < 20; i++ {
+		accepted := make(chan *quicConn, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			c, err := server.Accept(ctx)
+			if err == nil {
+				accepted <- c.(*quicConn)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		dialed, err := client.Dial(ctx, srvCreds.peer, []netip.AddrPort{srvAddr})
+		cancel()
+		if err != nil {
+			t.Fatalf("iteration %d: client dial: %v", i, err)
+		}
+		cliConn := dialed.(*quicConn)
+		var srvConn *quicConn
+		select {
+		case srvConn = <-accepted:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: server accept timed out", i)
+		}
+		defer srvConn.Close()
+
+		// The probe is failed fast by a pre-cancelled caller ctx
+		// (Probe returns on ctx done), so validation can never win
+		// the race; Close fires at a staggered delay so it lands at
+		// different points relative to the failure branch. The
+		// egress is a valid loopback address (TEST-NET does not bind
+		// on xc) — the cancel, not the address, is what fails the
+		// probe. The panic-with-pending-challenge case is covered by
+		// TestMigratePeerCloseDuringProbeNoPanic; this test covers
+		// the local-Close interleaving itself.
+		mctx, mcancel := context.WithCancel(context.Background())
+		mcancel()
+		migrateDone := make(chan error, 1)
+		go func() {
+			_, merr := cliConn.Migrate(mctx, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 2}), 0))
+			migrateDone <- merr
+		}()
+		time.Sleep(time.Duration(i%4) * time.Millisecond)
+		_ = cliConn.Close()
+		merr := <-migrateDone
+		if merr == nil {
+			t.Fatalf("iteration %d: Migrate with cancelled ctx succeeded, want an error", i)
+		}
+		// "closed connection" is the entry guard firing when Close
+		// landed before Migrate's goroutine even started (iteration
+		// 0, zero sleep) — a legitimate outcome of the race, same
+		// as TestMigrateCloseRaceNoLeak accepts it.
+		if !strings.Contains(merr.Error(), "closed during migration") &&
+			!strings.Contains(merr.Error(), "closed connection") &&
+			!strings.Contains(merr.Error(), "probe") &&
+			!strings.Contains(merr.Error(), "canceled") {
+			t.Fatalf("iteration %d: unexpected Migrate error: %v", i, merr)
+		}
+		cliConn.mu.Lock()
+		leaked := len(cliConn.extraTransports)
+		cliConn.mu.Unlock()
+		if leaked != 0 {
+			t.Fatalf("iteration %d: %d migration transport(s) left after failed Migrate + Close (leaked)", i, leaked)
+		}
+	}
+}

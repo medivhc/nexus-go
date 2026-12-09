@@ -554,6 +554,9 @@ func TestRenderEntryYAMLWithAppRules(t *testing.T) {
 		{App: "chrome", Domain: "exact.example.com", Exact: true, Action: ActionDirect, Priority: 10},
 		{App: "chrome", CIDR: "10.0.0.0/8", Action: ActionBlock, Priority: 10},
 		{App: "firefox", Action: ActionBlock, Priority: 10},
+		// N1: a dual-selector app rule must render BOTH halves — one
+		// AND line per selector — never just the domain line.
+		{App: "chrome", Domain: "dual.example.com", CIDR: "192.168.0.0/16", Action: ActionBlock, Priority: 10},
 		{Domain: "plain.example.com", Action: ActionBlock, Priority: 10},
 	}
 	yaml := renderEntryYAML(DefaultEntryConfig(), rules)
@@ -562,6 +565,8 @@ func TestRenderEntryYAMLWithAppRules(t *testing.T) {
 		"AND,((PROCESS-NAME,chrome),(DOMAIN,exact.example.com,no-resolve)),DIRECT",
 		"AND,((PROCESS-NAME,chrome),(IP-CIDR,10.0.0.0/8,no-resolve)),REJECT",
 		"PROCESS-NAME,firefox,REJECT",
+		"AND,((PROCESS-NAME,chrome),(DOMAIN-SUFFIX,dual.example.com,no-resolve)),REJECT",
+		"AND,((PROCESS-NAME,chrome),(IP-CIDR,192.168.0.0/16,no-resolve)),REJECT",
 		"DOMAIN-SUFFIX,plain.example.com,REJECT,no-resolve",
 	} {
 		if !strings.Contains(yaml, want) {
@@ -629,6 +634,37 @@ func TestRenderedAppRulesParseInMihomo(t *testing.T) {
 	// Matches uses EqualFold; mihomo uses EqualFold).
 	if ok, _ := match(t, l2, "Firefox", "anything.example"); !ok {
 		t.Errorf("L2 line: Firefox (capitalised) did not match, want case-insensitive match")
+	}
+	// N1: the two lines a dual-selector app rule renders must each
+	// parse and match their own half — the domain line for the app's
+	// hostnames, the CIDR line for the app's IPs — and neither may
+	// match another app.
+	dualDomain := "AND,((PROCESS-NAME,chrome),(DOMAIN-SUFFIX,dual.example.com,no-resolve)),REJECT"
+	if ok, adapter := match(t, dualDomain, "chrome", "www.dual.example.com"); !ok || adapter != "REJECT" {
+		t.Errorf("dual domain line: chrome x www.dual.example.com: match=%v adapter=%q, want true/REJECT", ok, adapter)
+	}
+	if ok, _ := match(t, dualDomain, "chrome", "10.1.2.3"); ok {
+		t.Errorf("dual domain line: chrome x 10.1.2.3 matched, want no match (domain line must not cover IPs)")
+	}
+	dualCIDR := "AND,((PROCESS-NAME,chrome),(IP-CIDR,192.168.0.0/16,no-resolve)),REJECT"
+	matchIP := func(t *testing.T, line, process, ip string) (bool, string) {
+		t.Helper()
+		r := parse(t, line)
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			t.Fatalf("bad test IP %q: %v", ip, err)
+		}
+		// IP-CIDR matches on DstIP, not Host (rules/common/ipcidr.go).
+		return r.Match(&C.Metadata{NetWork: C.TCP, DstIP: addr, Process: process}, C.RuleMatchHelper{})
+	}
+	if ok, adapter := matchIP(t, dualCIDR, "chrome", "192.168.1.2"); !ok || adapter != "REJECT" {
+		t.Errorf("dual CIDR line: chrome x 192.168.1.2: match=%v adapter=%q, want true/REJECT", ok, adapter)
+	}
+	if ok, _ := matchIP(t, dualCIDR, "firefox", "192.168.1.2"); ok {
+		t.Errorf("dual CIDR line: firefox x 192.168.1.2 matched, want no match (app-scoped)")
+	}
+	if ok, _ := matchIP(t, dualCIDR, "chrome", "10.1.2.3"); ok {
+		t.Errorf("dual CIDR line: chrome x 10.1.2.3 matched, want no match (outside the CIDR)")
 	}
 }
 
