@@ -452,6 +452,12 @@ func TestEntryStartRefusesOccupiedPort(t *testing.T) {
 	if !strings.Contains(err.Error(), fmt.Sprint(testMixedPort3)) {
 		t.Fatalf("Entry.Start error = %v, want it to name the occupied port %d", err, testMixedPort3)
 	}
+	// C2: the "QUIC service access still works" suffix must appear
+	// exactly once — the daemon used to append it again when logging
+	// this error, printing it twice.
+	if n := strings.Count(err.Error(), "QUIC service access still works"); n != 1 {
+		t.Fatalf("Entry.Start error = %v, want the suffix exactly once, got %d", err, n)
+	}
 }
 
 // TestEntryStartRefusesOccupiedInternalSOCKS (B7): the same refusal

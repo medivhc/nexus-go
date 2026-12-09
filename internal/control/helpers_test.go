@@ -1,12 +1,8 @@
 package control
 
 import (
-	"bufio"
 	"crypto/ed25519"
-	"io"
-	"net/http"
 	"net/netip"
-	"sync"
 	"testing"
 	"time"
 
@@ -86,25 +82,7 @@ func newMemberStore(t *testing.T, dir string, mgr *identity.FileStore) (*identit
 	return s, self
 }
 
-// pipeRoundTripper is an http.RoundTripper that speaks HTTP/1.1 over a
-// single pre-connected stream (a net.Pipe end or a QUIC stream). One
-// reader is kept for the connection's lifetime: a fresh bufio.Reader
-// per call would drop buffered bytes. Calls are serialised — a
-// connection carries one request at a time.
-type pipeRoundTripper struct {
-	conn io.ReadWriteCloser
-	mu   sync.Mutex
-	br   *bufio.Reader
-}
-
-func (rt *pipeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if rt.br == nil {
-		rt.br = bufio.NewReader(rt.conn)
-	}
-	if err := req.Write(rt.conn); err != nil {
-		return nil, err
-	}
-	return http.ReadResponse(rt.br, req)
-}
+// pipeRoundTripper is the test name for streamRoundTripper
+// (production, remote_doctor.go): the QUIC-bridge tests predate the
+// remote-diagnosis dialer and keep their name.
+type pipeRoundTripper = streamRoundTripper

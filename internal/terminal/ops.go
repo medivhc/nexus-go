@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/observe"
 )
 
 // Subscription is one client's attachment to a session. Replay holds
@@ -110,6 +111,11 @@ func (m *Manager) openLocal(ctx context.Context, command string) (string, error)
 	m.sessions[id] = s
 	m.mu.Unlock()
 	m.logf("terminal: opened session %s (%q)", id, command)
+	m.observe().TaskStart(observe.TaskEvent{
+		At: time.Now(), ID: id, Kind: "terminal-session",
+		Name: observe.Redact(command), Owner: s.ownerHex,
+		Status: "started",
+	})
 	m.saveSoon()
 	go m.pumpSession(s, handle)
 	return id, nil

@@ -1,12 +1,17 @@
 // Command doctor: one-click health check (DESIGN M11, SCOPE R94, R149).
 //
-//	nexus doctor [--json] [--include-remote]
+//	nexus doctor [--json] [--include-remote] [--device <name>]
 //
 // The checks run in the daemon, behind the DoctorService control-plane
 // API (proto/nexus/v1/doctor.proto): the CLI streams RunChecks and
 // prints one line per check as it completes — ✓ pass, ! warn, ✗ fail.
 // Failing checks print a second line with the next step in plain
 // language — never a bare error code.
+//
+//	--device <name>     run the checks on a roster device instead
+//	                    (remote diagnosis, P4): the local daemon
+//	                    dials the peer and streams its checks back;
+//	                    the peer is named by roster name or peer id
 //
 //	--json            print a machine-readable report instead:
 //	                  {"checks":[{"name","status","detail","hint"}], "checked_at",
@@ -47,7 +52,7 @@ func init() { Register("doctor", runDoctor) }
 const doctorHelp = `nexus doctor — one-click health check (R94)
 
 Usage:
-  nexus doctor [--json] [--include-remote]
+  nexus doctor [--json] [--include-remote] [--device <name>]
 
 Runs the daemon's health checks (DoctorService) and prints one line
 per check as it completes:
@@ -66,6 +71,11 @@ Flags:
   --json              print a machine-readable JSON report instead of the human lines
   --include-remote    include the peer-dial checks (default true);
                       --include-remote=false skips dialling peers
+  --device <name>     remote diagnosis (P4): run the checks on a roster
+                      device (name or peer id) instead of this one; the
+                      local daemon dials the peer and streams its checks
+                      back. A peer that cannot be reached reports one
+                      fail "remote-dial" check with the next step.
 
 The daemon must be running (start it with nexus daemon). If it
 predates DoctorService the command fails honestly and says to restart
@@ -83,6 +93,7 @@ func runDoctor(args []string) error {
 	fs.SetOutput(io.Discard) // usage is printed by us, not by flag
 	jsonOut := fs.Bool("json", false, "print a machine-readable JSON report")
 	includeRemote := fs.Bool("include-remote", true, "include peer-dial checks")
+	device := fs.String("device", "", "run the checks on a roster device (remote diagnosis)")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
 			fmt.Print(doctorHelp)
@@ -99,31 +110,57 @@ func runDoctor(args []string) error {
 
 	// The checks run in the daemon: one streaming RPC, no local
 	// substitute. DialLocal fails plainly when the daemon is not
-	// running (no daemon.json / no control_addr).
+	// running (no daemon.json / no control_addr). --device runs the
+	// remote variant (P4): the local daemon dials the peer and
+	// streams its checks back; the rest of the flow is identical.
 	c, err := control.DialLocal()
 	if err != nil {
 		return err
 	}
-	stream, err := c.Doctor.RunChecks(context.Background(), connect.NewRequest(&nexusv1.RunChecksRequest{
-		IncludeRemote: *includeRemote,
-	}))
-	if err != nil {
-		return doctorServiceError(err)
-	}
 	checks := make([]doctor.Check, 0, 8)
-	for stream.Receive() {
-		ev := stream.Msg().GetCheck()
-		if ev == nil {
-			continue
+	if *device != "" {
+		stream, err := c.Doctor.RunRemoteChecks(context.Background(), connect.NewRequest(&nexusv1.RunRemoteChecksRequest{
+			Peer:          *device,
+			IncludeRemote: *includeRemote,
+		}))
+		if err != nil {
+			return doctorServiceError(err)
 		}
-		check := eventToCheck(ev)
-		checks = append(checks, check)
-		if !*jsonOut {
-			printCheck(os.Stdout, check)
+		for stream.Receive() {
+			ev := stream.Msg().GetCheck()
+			if ev == nil {
+				continue
+			}
+			check := eventToCheck(ev)
+			checks = append(checks, check)
+			if !*jsonOut {
+				printCheck(os.Stdout, check)
+			}
 		}
-	}
-	if err := stream.Err(); err != nil {
-		return doctorServiceError(err)
+		if err := stream.Err(); err != nil {
+			return doctorServiceError(err)
+		}
+	} else {
+		stream, err := c.Doctor.RunChecks(context.Background(), connect.NewRequest(&nexusv1.RunChecksRequest{
+			IncludeRemote: *includeRemote,
+		}))
+		if err != nil {
+			return doctorServiceError(err)
+		}
+		for stream.Receive() {
+			ev := stream.Msg().GetCheck()
+			if ev == nil {
+				continue
+			}
+			check := eventToCheck(ev)
+			checks = append(checks, check)
+			if !*jsonOut {
+				printCheck(os.Stdout, check)
+			}
+		}
+		if err := stream.Err(); err != nil {
+			return doctorServiceError(err)
+		}
 	}
 
 	report := buildDoctorReport(checks)

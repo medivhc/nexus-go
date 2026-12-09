@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { GetReportRequest, GetReportResponse, RunChecksRequest, RunChecksResponse } from "./doctor_pb.js";
+import { GetReportRequest, GetReportResponse, RunChecksRequest, RunChecksResponse, RunRemoteChecksRequest, RunRemoteChecksResponse } from "./doctor_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -37,6 +37,23 @@ export const DoctorService = {
       I: GetReportRequest,
       O: GetReportResponse,
       kind: MethodKind.Unary,
+    },
+    /**
+     * RunRemoteChecks runs the health checks on a remote roster device
+     * (P4, I4): this daemon dials the peer (direct, relay on failure)
+     * and streams the peer's own DoctorService.RunChecks events back.
+     * peer is a roster name or a peer-id hex. A dial failure is
+     * reported as one fail check event (name "remote-dial"), not an RPC
+     * error, so the console and the CLI show the cause with the next
+     * step instead of a bare error code.
+     *
+     * @generated from rpc nexus.v1.DoctorService.RunRemoteChecks
+     */
+    runRemoteChecks: {
+      name: "RunRemoteChecks",
+      I: RunRemoteChecksRequest,
+      O: RunRemoteChecksResponse,
+      kind: MethodKind.ServerStreaming,
     },
   }
 } as const;

@@ -53,11 +53,31 @@ func (s *RoutingService) ListRules(ctx context.Context, req *connect.Request[nex
 	return connect.NewResponse(&nexusv1.ListRulesResponse{Rules: out}), nil
 }
 
-// SetRule is the I4 rule engine (R150). It is not implemented in I2:
-// returning Unimplemented instead of silently accepting a rule that
-// would never take effect.
+// SetRule is the I4 rule engine (R150). It delegates to the engine:
+// in V1 the engine has no rule store yet, so it refuses with
+// Unimplemented instead of silently accepting a rule that would never
+// take effect. When the m5 track implements the store, a successful
+// SetRule records an M12 rule-change event from inside the engine
+// (see Engine.SetRule) — the handler needs no further change.
 func (s *RoutingService) SetRule(ctx context.Context, req *connect.Request[nexusv1.SetRuleRequest]) (*connect.Response[nexusv1.SetRuleResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errString("routing: SetRule is not implemented in I2; the rule engine (R150) lands in I4"))
+	rule := routing.Rule{
+		App:      req.Msg.GetRule().GetApp(),
+		Domain:   req.Msg.GetRule().GetDomain(),
+		CIDR:     req.Msg.GetRule().GetCidr(),
+		Priority: int(req.Msg.GetRule().GetPriority()),
+	}
+	switch req.Msg.GetRule().GetAction() {
+	case nexusv1.RuleAction_RULE_ACTION_DIRECT:
+		rule.Action = routing.ActionDirect
+	case nexusv1.RuleAction_RULE_ACTION_VIA:
+		rule.Action = routing.ActionVia
+	case nexusv1.RuleAction_RULE_ACTION_BLOCK:
+		rule.Action = routing.ActionBlock
+	}
+	if err := s.engine.SetRule(rule); err != nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, err)
+	}
+	return connect.NewResponse(&nexusv1.SetRuleResponse{}), nil
 }
 
 // ExplainRoute says where a destination goes and why (R41). The RTT

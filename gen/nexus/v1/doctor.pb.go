@@ -177,6 +177,102 @@ func (x *RunChecksRequest) GetIncludeRemote() bool {
 	return false
 }
 
+type RunRemoteChecksRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Peer          string                 `protobuf:"bytes,1,opt,name=peer,proto3" json:"peer,omitempty"` // roster device name or peer-id hex
+	IncludeRemote bool                   `protobuf:"varint,2,opt,name=include_remote,json=includeRemote,proto3" json:"include_remote,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RunRemoteChecksRequest) Reset() {
+	*x = RunRemoteChecksRequest{}
+	mi := &file_nexus_v1_doctor_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunRemoteChecksRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunRemoteChecksRequest) ProtoMessage() {}
+
+func (x *RunRemoteChecksRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_doctor_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunRemoteChecksRequest.ProtoReflect.Descriptor instead.
+func (*RunRemoteChecksRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_doctor_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *RunRemoteChecksRequest) GetPeer() string {
+	if x != nil {
+		return x.Peer
+	}
+	return ""
+}
+
+func (x *RunRemoteChecksRequest) GetIncludeRemote() bool {
+	if x != nil {
+		return x.IncludeRemote
+	}
+	return false
+}
+
+type RunRemoteChecksResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Check         *CheckEvent            `protobuf:"bytes,1,opt,name=check,proto3" json:"check,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RunRemoteChecksResponse) Reset() {
+	*x = RunRemoteChecksResponse{}
+	mi := &file_nexus_v1_doctor_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunRemoteChecksResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunRemoteChecksResponse) ProtoMessage() {}
+
+func (x *RunRemoteChecksResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_doctor_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunRemoteChecksResponse.ProtoReflect.Descriptor instead.
+func (*RunRemoteChecksResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_doctor_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *RunRemoteChecksResponse) GetCheck() *CheckEvent {
+	if x != nil {
+		return x.Check
+	}
+	return nil
+}
+
 type GetReportRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -185,7 +281,7 @@ type GetReportRequest struct {
 
 func (x *GetReportRequest) Reset() {
 	*x = GetReportRequest{}
-	mi := &file_nexus_v1_doctor_proto_msgTypes[3]
+	mi := &file_nexus_v1_doctor_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -197,7 +293,7 @@ func (x *GetReportRequest) String() string {
 func (*GetReportRequest) ProtoMessage() {}
 
 func (x *GetReportRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_doctor_proto_msgTypes[3]
+	mi := &file_nexus_v1_doctor_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -210,7 +306,7 @@ func (x *GetReportRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetReportRequest.ProtoReflect.Descriptor instead.
 func (*GetReportRequest) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_doctor_proto_rawDescGZIP(), []int{3}
+	return file_nexus_v1_doctor_proto_rawDescGZIP(), []int{5}
 }
 
 type GetReportResponse struct {
@@ -224,7 +320,7 @@ type GetReportResponse struct {
 
 func (x *GetReportResponse) Reset() {
 	*x = GetReportResponse{}
-	mi := &file_nexus_v1_doctor_proto_msgTypes[4]
+	mi := &file_nexus_v1_doctor_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -236,7 +332,7 @@ func (x *GetReportResponse) String() string {
 func (*GetReportResponse) ProtoMessage() {}
 
 func (x *GetReportResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_doctor_proto_msgTypes[4]
+	mi := &file_nexus_v1_doctor_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -249,7 +345,7 @@ func (x *GetReportResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetReportResponse.ProtoReflect.Descriptor instead.
 func (*GetReportResponse) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_doctor_proto_rawDescGZIP(), []int{4}
+	return file_nexus_v1_doctor_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *GetReportResponse) GetChecks() []*CheckEvent {
@@ -287,15 +383,21 @@ const file_nexus_v1_doctor_proto_rawDesc = "" +
 	"\x11RunChecksResponse\x12*\n" +
 	"\x05check\x18\x01 \x01(\v2\x14.nexus.v1.CheckEventR\x05check\"9\n" +
 	"\x10RunChecksRequest\x12%\n" +
-	"\x0einclude_remote\x18\x01 \x01(\bR\rincludeRemote\"\x12\n" +
+	"\x0einclude_remote\x18\x01 \x01(\bR\rincludeRemote\"S\n" +
+	"\x16RunRemoteChecksRequest\x12\x12\n" +
+	"\x04peer\x18\x01 \x01(\tR\x04peer\x12%\n" +
+	"\x0einclude_remote\x18\x02 \x01(\bR\rincludeRemote\"E\n" +
+	"\x17RunRemoteChecksResponse\x12*\n" +
+	"\x05check\x18\x01 \x01(\v2\x14.nexus.v1.CheckEventR\x05check\"\x12\n" +
 	"\x10GetReportRequest\"\x83\x01\n" +
 	"\x11GetReportResponse\x12,\n" +
 	"\x06checks\x18\x01 \x03(\v2\x14.nexus.v1.CheckEventR\x06checks\x12&\n" +
 	"\x0fchecked_at_unix\x18\x02 \x01(\x03R\rcheckedAtUnix\x12\x18\n" +
-	"\asummary\x18\x03 \x01(\tR\asummary2\x9d\x01\n" +
+	"\asummary\x18\x03 \x01(\tR\asummary2\xf7\x01\n" +
 	"\rDoctorService\x12F\n" +
 	"\tRunChecks\x12\x1a.nexus.v1.RunChecksRequest\x1a\x1b.nexus.v1.RunChecksResponse0\x01\x12D\n" +
-	"\tGetReport\x12\x1a.nexus.v1.GetReportRequest\x1a\x1b.nexus.v1.GetReportResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
+	"\tGetReport\x12\x1a.nexus.v1.GetReportRequest\x1a\x1b.nexus.v1.GetReportResponse\x12X\n" +
+	"\x0fRunRemoteChecks\x12 .nexus.v1.RunRemoteChecksRequest\x1a!.nexus.v1.RunRemoteChecksResponse0\x01B2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
 
 var (
 	file_nexus_v1_doctor_proto_rawDescOnce sync.Once
@@ -309,26 +411,31 @@ func file_nexus_v1_doctor_proto_rawDescGZIP() []byte {
 	return file_nexus_v1_doctor_proto_rawDescData
 }
 
-var file_nexus_v1_doctor_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_nexus_v1_doctor_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_nexus_v1_doctor_proto_goTypes = []any{
-	(*CheckEvent)(nil),        // 0: nexus.v1.CheckEvent
-	(*RunChecksResponse)(nil), // 1: nexus.v1.RunChecksResponse
-	(*RunChecksRequest)(nil),  // 2: nexus.v1.RunChecksRequest
-	(*GetReportRequest)(nil),  // 3: nexus.v1.GetReportRequest
-	(*GetReportResponse)(nil), // 4: nexus.v1.GetReportResponse
+	(*CheckEvent)(nil),              // 0: nexus.v1.CheckEvent
+	(*RunChecksResponse)(nil),       // 1: nexus.v1.RunChecksResponse
+	(*RunChecksRequest)(nil),        // 2: nexus.v1.RunChecksRequest
+	(*RunRemoteChecksRequest)(nil),  // 3: nexus.v1.RunRemoteChecksRequest
+	(*RunRemoteChecksResponse)(nil), // 4: nexus.v1.RunRemoteChecksResponse
+	(*GetReportRequest)(nil),        // 5: nexus.v1.GetReportRequest
+	(*GetReportResponse)(nil),       // 6: nexus.v1.GetReportResponse
 }
 var file_nexus_v1_doctor_proto_depIdxs = []int32{
 	0, // 0: nexus.v1.RunChecksResponse.check:type_name -> nexus.v1.CheckEvent
-	0, // 1: nexus.v1.GetReportResponse.checks:type_name -> nexus.v1.CheckEvent
-	2, // 2: nexus.v1.DoctorService.RunChecks:input_type -> nexus.v1.RunChecksRequest
-	3, // 3: nexus.v1.DoctorService.GetReport:input_type -> nexus.v1.GetReportRequest
-	1, // 4: nexus.v1.DoctorService.RunChecks:output_type -> nexus.v1.RunChecksResponse
-	4, // 5: nexus.v1.DoctorService.GetReport:output_type -> nexus.v1.GetReportResponse
-	4, // [4:6] is the sub-list for method output_type
-	2, // [2:4] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	0, // 1: nexus.v1.RunRemoteChecksResponse.check:type_name -> nexus.v1.CheckEvent
+	0, // 2: nexus.v1.GetReportResponse.checks:type_name -> nexus.v1.CheckEvent
+	2, // 3: nexus.v1.DoctorService.RunChecks:input_type -> nexus.v1.RunChecksRequest
+	5, // 4: nexus.v1.DoctorService.GetReport:input_type -> nexus.v1.GetReportRequest
+	3, // 5: nexus.v1.DoctorService.RunRemoteChecks:input_type -> nexus.v1.RunRemoteChecksRequest
+	1, // 6: nexus.v1.DoctorService.RunChecks:output_type -> nexus.v1.RunChecksResponse
+	6, // 7: nexus.v1.DoctorService.GetReport:output_type -> nexus.v1.GetReportResponse
+	4, // 8: nexus.v1.DoctorService.RunRemoteChecks:output_type -> nexus.v1.RunRemoteChecksResponse
+	6, // [6:9] is the sub-list for method output_type
+	3, // [3:6] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_nexus_v1_doctor_proto_init() }
@@ -342,7 +449,7 @@ func file_nexus_v1_doctor_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nexus_v1_doctor_proto_rawDesc), len(file_nexus_v1_doctor_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

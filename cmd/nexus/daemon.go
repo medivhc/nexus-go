@@ -16,6 +16,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/doctor"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
@@ -149,9 +150,20 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("state holds no root key; run `nexus init <name>` or `nexus join <code>` first")
 	}
 	deviceName := deviceNameFromRoster(store, self)
+	dir, err := identity.DefaultDir()
+	if err != nil {
+		return err
+	}
+	// M12: one observer for the whole daemon — transport, relay
+	// pool, terminal manager and routing engine all report to it
+	// (see internal/observe). A sink failure falls back to
+	// memory-only recording; the daemon never fails to start over it.
+	obs, closeObs := newObserver(dir)
+	defer closeObs()
 	tr, err := transport.New(transport.Options{
 		Credentials: store.Credentials(),
 		DeviceName:  deviceName,
+		Observe:     obs,
 	})
 	if err != nil {
 		return fmt.Errorf("build transport: %w", err)
@@ -160,12 +172,9 @@ func cmdDaemon(args []string) error {
 		return err
 	}
 
-	dir, err := identity.DefaultDir()
-	if err != nil {
-		return err
-	}
-
-	logger := log.New(os.Stderr, "nexus: ", log.LstdFlags)
+	// The shared logger redacts secrets/tokens on every line (M12):
+	// every module that logs through it is covered by the one rule.
+	logger := observe.NewLogger(log.New(os.Stderr, "nexus: ", log.LstdFlags))
 	adapted := relay.AdaptTransport(tr)
 	srv := &relay.Server{
 		Transport: adapted,
@@ -175,6 +184,7 @@ func cmdDaemon(args []string) error {
 		Logger:    logger,
 	}
 	pool := relay.NewPool(adapted, store, self)
+	pool.Observe = obs
 	// The control plane (Connect services over loopback + QUIC 0x01)
 	// is wired after the engine below: all four services register
 	// on one mux before ListenLoopback starts serving, so no
@@ -194,6 +204,7 @@ func cmdDaemon(args []string) error {
 	// loadFailed), so the operator sees the error, fixes or moves
 	// the file, and restarts; nothing is silently dropped.
 	termMgr := newTerminalManager(dir, store, tr, pool, self, deviceName)
+	termMgr.Observe = obs
 	if err := termMgr.Load(); err != nil {
 		logger.Printf("terminal: load sessions: %v (starting with no sessions)", err)
 	}
@@ -252,11 +263,12 @@ func cmdDaemon(args []string) error {
 	// are taken it logs loudly and the daemon keeps serving QUIC.
 	engine := routing.NewEngine(dir, store, self, routing.NewRelayDialer(adapted, pool))
 	engine.Logger = logger
+	engine.Observe = obs
 	dispatcher := &routing.ServiceDispatcher{Engine: engine, Logger: logger}
 	srv.ServiceHandler = dispatcher.Handle
 	entry := routing.NewEntry(engine, routing.DefaultEntryConfig())
 	if err := entry.Start(); err != nil {
-		logger.Printf("unified entry (SOCKS5 :1080 / HTTP :8080) failed to start: %v (QUIC service access still works)", err)
+		logger.Printf("unified entry (SOCKS5 :1080 / HTTP :8080) failed to start: %v", err)
 	} else {
 		defer entry.Stop()
 		logger.Printf("unified entry listening on 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP)")
@@ -298,7 +310,11 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return fmt.Errorf("doctor runner: %w", err)
 	}
-	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner))
+	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner,
+		// P4 (M12): remote diagnosis dials a roster peer over the
+		// same adapted transport and relay pool the daemon already
+		// uses, resolving the peer against this daemon's roster.
+		control.WithRemoteDoctor(control.NewRemoteDoctorDialer(adapted, pool, store))))
 	// Web console (M10, I3 integration): the daemon serves the built
 	// console at "/" on the loopback listener. Static files are not
 	// token-gated (see control.Server.SetConsoleHandler); every API

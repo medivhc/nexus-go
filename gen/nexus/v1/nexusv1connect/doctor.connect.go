@@ -37,6 +37,9 @@ const (
 	DoctorServiceRunChecksProcedure = "/nexus.v1.DoctorService/RunChecks"
 	// DoctorServiceGetReportProcedure is the fully-qualified name of the DoctorService's GetReport RPC.
 	DoctorServiceGetReportProcedure = "/nexus.v1.DoctorService/GetReport"
+	// DoctorServiceRunRemoteChecksProcedure is the fully-qualified name of the DoctorService's
+	// RunRemoteChecks RPC.
+	DoctorServiceRunRemoteChecksProcedure = "/nexus.v1.DoctorService/RunRemoteChecks"
 )
 
 // DoctorServiceClient is a client for the nexus.v1.DoctorService service.
@@ -45,6 +48,14 @@ type DoctorServiceClient interface {
 	RunChecks(context.Context, *connect.Request[v1.RunChecksRequest]) (*connect.ServerStreamForClient[v1.RunChecksResponse], error)
 	// GetReport returns the latest completed report.
 	GetReport(context.Context, *connect.Request[v1.GetReportRequest]) (*connect.Response[v1.GetReportResponse], error)
+	// RunRemoteChecks runs the health checks on a remote roster device
+	// (P4, I4): this daemon dials the peer (direct, relay on failure)
+	// and streams the peer's own DoctorService.RunChecks events back.
+	// peer is a roster name or a peer-id hex. A dial failure is
+	// reported as one fail check event (name "remote-dial"), not an RPC
+	// error, so the console and the CLI show the cause with the next
+	// step instead of a bare error code.
+	RunRemoteChecks(context.Context, *connect.Request[v1.RunRemoteChecksRequest]) (*connect.ServerStreamForClient[v1.RunRemoteChecksResponse], error)
 }
 
 // NewDoctorServiceClient constructs a client for the nexus.v1.DoctorService service. By default, it
@@ -70,13 +81,20 @@ func NewDoctorServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(doctorServiceMethods.ByName("GetReport")),
 			connect.WithClientOptions(opts...),
 		),
+		runRemoteChecks: connect.NewClient[v1.RunRemoteChecksRequest, v1.RunRemoteChecksResponse](
+			httpClient,
+			baseURL+DoctorServiceRunRemoteChecksProcedure,
+			connect.WithSchema(doctorServiceMethods.ByName("RunRemoteChecks")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // doctorServiceClient implements DoctorServiceClient.
 type doctorServiceClient struct {
-	runChecks *connect.Client[v1.RunChecksRequest, v1.RunChecksResponse]
-	getReport *connect.Client[v1.GetReportRequest, v1.GetReportResponse]
+	runChecks       *connect.Client[v1.RunChecksRequest, v1.RunChecksResponse]
+	getReport       *connect.Client[v1.GetReportRequest, v1.GetReportResponse]
+	runRemoteChecks *connect.Client[v1.RunRemoteChecksRequest, v1.RunRemoteChecksResponse]
 }
 
 // RunChecks calls nexus.v1.DoctorService.RunChecks.
@@ -89,12 +107,25 @@ func (c *doctorServiceClient) GetReport(ctx context.Context, req *connect.Reques
 	return c.getReport.CallUnary(ctx, req)
 }
 
+// RunRemoteChecks calls nexus.v1.DoctorService.RunRemoteChecks.
+func (c *doctorServiceClient) RunRemoteChecks(ctx context.Context, req *connect.Request[v1.RunRemoteChecksRequest]) (*connect.ServerStreamForClient[v1.RunRemoteChecksResponse], error) {
+	return c.runRemoteChecks.CallServerStream(ctx, req)
+}
+
 // DoctorServiceHandler is an implementation of the nexus.v1.DoctorService service.
 type DoctorServiceHandler interface {
 	// RunChecks streams check events as they complete.
 	RunChecks(context.Context, *connect.Request[v1.RunChecksRequest], *connect.ServerStream[v1.RunChecksResponse]) error
 	// GetReport returns the latest completed report.
 	GetReport(context.Context, *connect.Request[v1.GetReportRequest]) (*connect.Response[v1.GetReportResponse], error)
+	// RunRemoteChecks runs the health checks on a remote roster device
+	// (P4, I4): this daemon dials the peer (direct, relay on failure)
+	// and streams the peer's own DoctorService.RunChecks events back.
+	// peer is a roster name or a peer-id hex. A dial failure is
+	// reported as one fail check event (name "remote-dial"), not an RPC
+	// error, so the console and the CLI show the cause with the next
+	// step instead of a bare error code.
+	RunRemoteChecks(context.Context, *connect.Request[v1.RunRemoteChecksRequest], *connect.ServerStream[v1.RunRemoteChecksResponse]) error
 }
 
 // NewDoctorServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -116,12 +147,20 @@ func NewDoctorServiceHandler(svc DoctorServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(doctorServiceMethods.ByName("GetReport")),
 		connect.WithHandlerOptions(opts...),
 	)
+	doctorServiceRunRemoteChecksHandler := connect.NewServerStreamHandler(
+		DoctorServiceRunRemoteChecksProcedure,
+		svc.RunRemoteChecks,
+		connect.WithSchema(doctorServiceMethods.ByName("RunRemoteChecks")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/nexus.v1.DoctorService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case DoctorServiceRunChecksProcedure:
 			doctorServiceRunChecksHandler.ServeHTTP(w, r)
 		case DoctorServiceGetReportProcedure:
 			doctorServiceGetReportHandler.ServeHTTP(w, r)
+		case DoctorServiceRunRemoteChecksProcedure:
+			doctorServiceRunRemoteChecksHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -137,4 +176,8 @@ func (UnimplementedDoctorServiceHandler) RunChecks(context.Context, *connect.Req
 
 func (UnimplementedDoctorServiceHandler) GetReport(context.Context, *connect.Request[v1.GetReportRequest]) (*connect.Response[v1.GetReportResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.DoctorService.GetReport is not implemented"))
+}
+
+func (UnimplementedDoctorServiceHandler) RunRemoteChecks(context.Context, *connect.Request[v1.RunRemoteChecksRequest], *connect.ServerStream[v1.RunRemoteChecksResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.DoctorService.RunRemoteChecks is not implemented"))
 }

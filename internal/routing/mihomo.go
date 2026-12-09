@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
@@ -187,6 +188,16 @@ func (en *Entry) Start() error {
 		return fmt.Errorf("routing: unified entry failed to bind port(s) %v on 127.0.0.1 (already in use?); entry is down, QUIC service access still works", bad)
 	}
 	en.started = true
+	// The entry rule set is applied: record it (M12). This is the
+	// live rule-change event in V1 — user rules (SetRule) are I4,
+	// but the entry's own rules take effect here, on every start.
+	en.engine.observe().RuleChange(observe.RuleChange{
+		At:     time.Now(),
+		RuleID: "entry",
+		Action: "apply",
+		Summary: fmt.Sprintf("entry rules applied: DOMAIN-SUFFIX,internal->nexus-internal (:%d), MATCH,DIRECT (mixed :%d, http :%d)",
+			en.cfg.InternalSOCKS, en.cfg.MixedPort, en.cfg.HTTPPort),
+	})
 	return nil
 }
 

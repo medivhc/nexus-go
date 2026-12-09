@@ -43,6 +43,7 @@ import (
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
@@ -162,6 +163,9 @@ type Engine struct {
 	Logger interface {
 		Printf(format string, args ...any)
 	}
+	// Observe, when set, receives M12 events (route decisions, DNS,
+	// service health, rule changes). Nil means no observation.
+	Observe observe.Observe
 
 	mu sync.Mutex
 }
@@ -176,6 +180,11 @@ func (e *Engine) logf(format string, args ...any) {
 	if e.Logger != nil {
 		e.Logger.Printf(format, args...)
 	}
+}
+
+// observe returns the M12 observer, or the Nop when none is wired.
+func (e *Engine) observe() observe.Observe {
+	return observe.OrNop(e.Observe)
 }
 
 // --- .internal names ---
@@ -378,15 +387,17 @@ func (e *Engine) LookupService(name string) (core.Service, bool) {
 
 // probeLocalPort checks whether something answers on 127.0.0.1:port
 // (TCP). It only measures reachability; a published service that is
-// temporarily down is still published, just reported unhealthy.
-func probeLocalPort(port int) core.Health {
+// temporarily down is still published, just reported unhealthy. The
+// second return is the TCP connect latency (R119).
+func probeLocalPort(port int) (core.Health, time.Duration) {
+	start := time.Now()
 	d := net.Dialer{Timeout: 500 * time.Millisecond}
 	c, err := d.Dial("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
 	if err != nil {
-		return core.HealthUnknown
+		return core.HealthUnknown, time.Since(start)
 	}
 	c.Close()
-	return core.HealthOK
+	return core.HealthOK, time.Since(start)
 }
 
 // Publish records a local service (R37). Only this device's own
@@ -421,7 +432,8 @@ func (e *Engine) Publish(svc core.Service) error {
 	}
 	svc.Name = parsed.Full
 	svc.Device = core.NodeID(selfName)
-	svc.Health = probeLocalPort(svc.Port)
+	health, latency := probeLocalPort(svc.Port)
+	svc.Health = health
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -443,6 +455,11 @@ func (e *Engine) Publish(svc core.Service) error {
 		return err
 	}
 	e.logf("published service %s (%s :%d)", svc.Name, svc.Proto, svc.Port)
+	e.observe().ServiceHealth(observe.ServiceHealthEvent{
+		At: time.Now(), Service: svc.Name, Device: selfName,
+		Health: string(health), LatencyMs: latency.Milliseconds(),
+		Port: svc.Port, Proto: svc.Proto,
+	})
 	return nil
 }
 
@@ -526,7 +543,36 @@ func (e *Engine) pathsFor(dev core.Device) []core.Path {
 //     services). The Reason says so.
 //   - Bare <device>.internal (R159): resolves to the device itself
 //     (port 0, empty service name).
+//
+// Resolve resolves an .internal name against the roster (never public
+// DNS, R105/R106) and records the lookup as an M12 DNS event.
 func (e *Engine) Resolve(name string) (Resolved, error) {
+	start := time.Now()
+	res, err := e.resolve(name)
+	ev := observe.DNSEvent{
+		At: time.Now(), Name: name, Source: "internal",
+		LatencyMs: time.Since(start).Milliseconds(),
+	}
+	if err != nil {
+		ev.Status = "failed"
+		ev.Error = err.Error()
+	} else {
+		ev.Status = "ok"
+		if len(res.Device.Addrs) > 0 {
+			addrs := make([]string, 0, len(res.Device.Addrs))
+			for _, ap := range res.Device.Addrs {
+				addrs = append(addrs, ap.String())
+			}
+			ev.Result = strings.Join(addrs, ",")
+		} else {
+			ev.Result = res.Service.Name
+		}
+	}
+	e.observe().DNS(ev)
+	return res, err
+}
+
+func (e *Engine) resolve(name string) (Resolved, error) {
 	parsed, ok := ParseInternalName(name)
 	if !ok {
 		return Resolved{}, fmt.Errorf("routing: %q is not an .internal name", name)
@@ -586,11 +632,83 @@ func (e *Engine) ListRules() []Rule {
 	return []Rule{DefaultRule}
 }
 
+// SetRule applies one rule change. V1 seam for the I4 rule engine
+// (m5 track): the store does not exist yet, so every call is refused
+// with Unimplemented — the control handler delegates here and maps
+// the error to CodeUnimplemented, so the refusal behaviour is
+// identical to I2. When the m5 track implements the store, the
+// successful path must call e.recordRuleChange(rule, "add"/"update",
+// actor) before returning nil: only a successful application is
+// recorded, never an attempt. The live rule-change event in V1 is
+// the entry applying its rule set at Start (see Entry.Start).
+func (e *Engine) SetRule(rule Rule) error {
+	return errors.New("routing: SetRule is not implemented in I2; the rule engine (R150) lands in I4")
+}
+
+// recordRuleChange emits one M12 rule-change event for an applied
+// rule. Callers must only call it after the rule is stored.
+func (e *Engine) recordRuleChange(rule Rule, action string, actor string) {
+	e.observe().RuleChange(observe.RuleChange{
+		At: time.Now(), RuleID: ruleKey(rule), Action: action,
+		Summary: ruleSummary(rule), Actor: actor,
+	})
+}
+
+// ruleKey identifies a rule for the record: domain, else CIDR, else app.
+func ruleKey(rule Rule) string {
+	if rule.Domain != "" {
+		return rule.Domain
+	}
+	if rule.CIDR != "" {
+		return rule.CIDR
+	}
+	return rule.App
+}
+
+// ruleSummary describes a rule without secrets (rules carry none,
+// but the record is still redacted at write time).
+func ruleSummary(rule Rule) string {
+	return fmt.Sprintf("app=%s domain=%s cidr=%s action=%s priority=%d",
+		rule.App, rule.Domain, rule.CIDR, rule.Action, rule.Priority)
+}
+
 // Explain says where a destination goes and why (R41), from the roster
 // and the candidate paths only — it never dials. Via is direct, relay
 // or blocked (transit is I4). RTT is always 0 here; a measured RTT
 // comes from ExplainProbed, which dials the destination device.
+// Explain says where a destination goes and why (R41), and records
+// the decision as an M12 route-decision event (G05).
 func (e *Engine) Explain(dst string) (RouteExplanation, error) {
+	start := time.Now()
+	ex, err := e.explain(dst)
+	if err == nil {
+		e.observe().RouteDecision(observe.RouteDecision{
+			At: time.Now(), Destination: dst,
+			MatchedRule: defaultRuleID, Action: routeAction(ex.Via),
+			Via: ex.Via, Reason: ex.Reason,
+			DurationMs: time.Since(start).Milliseconds(),
+		})
+	}
+	return ex, err
+}
+
+// defaultRuleID names the single built-in rule ListRules returns in
+// I2; user rules (I4) will carry their own ids.
+const defaultRuleID = "default (.internal -> direct)"
+
+// routeAction maps an Explain Via to the RouteDecision Action
+// vocabulary: a blocked destination is an action, not a missing one.
+func routeAction(via string) string {
+	if via == "blocked" {
+		return "block"
+	}
+	if via == "direct" || via == "relay" {
+		return via
+	}
+	return via
+}
+
+func (e *Engine) explain(dst string) (RouteExplanation, error) {
 	dst = strings.TrimSpace(dst)
 	if dst == "" {
 		return RouteExplanation{}, errors.New("routing: empty destination")
@@ -693,19 +811,25 @@ const ProbeTimeout = 3 * time.Second
 //     Explain stays the pure, dial-free function for callers that
 //     only need the routing decision.
 func (e *Engine) ExplainProbed(ctx context.Context, dst string) (RouteExplanation, error) {
-	ex, err := e.Explain(dst)
+	ex, err := e.explain(dst)
 	if err != nil || e.Dialer == nil {
+		if err == nil {
+			e.recordDecision(dst, ex, 0)
+		}
 		return ex, err
 	}
 	if ex.Via != "direct" && ex.Via != "relay" {
+		e.recordDecision(dst, ex, 0)
 		return ex, nil // blocked (or anything else): nothing to dial
 	}
 	parsed, ok := ParseInternalName(dst)
 	if !ok {
+		e.recordDecision(dst, ex, 0)
 		return ex, nil // public name / IP literal: no roster device
 	}
 	dev, found := e.deviceByName(parsed.Device)
 	if !found || dev.PeerID == e.Self || e.isRevoked(dev.PeerID) {
+		e.recordDecision(dst, ex, 0)
 		return ex, nil // unknown, local, or revoked: never dialled
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, ProbeTimeout)
@@ -720,9 +844,22 @@ func (e *Engine) ExplainProbed(ctx context.Context, dst string) (RouteExplanatio
 	}
 	if perr != nil {
 		ex.Reason += fmt.Sprintf(" (probe failed: %v)", perr)
+		e.recordDecision(dst, ex, 0)
 		return ex, nil
 	}
 	ex.RTT = time.Since(start)
 	conn.Close()
+	e.recordDecision(dst, ex, ex.RTT)
 	return ex, nil
+}
+
+// recordDecision emits one M12 route-decision event for an Explain /
+// ExplainProbed outcome, with the probed RTT when one was measured.
+func (e *Engine) recordDecision(dst string, ex RouteExplanation, rtt time.Duration) {
+	e.observe().RouteDecision(observe.RouteDecision{
+		At: time.Now(), Destination: dst,
+		MatchedRule: defaultRuleID, Action: routeAction(ex.Via),
+		Via: ex.Via, Reason: ex.Reason,
+		RTTMs: rtt.Milliseconds(),
+	})
 }

@@ -140,6 +140,88 @@ export class RunChecksRequest extends Message<RunChecksRequest> {
 }
 
 /**
+ * @generated from message nexus.v1.RunRemoteChecksRequest
+ */
+export class RunRemoteChecksRequest extends Message<RunRemoteChecksRequest> {
+  /**
+   * roster device name or peer-id hex
+   *
+   * @generated from field: string peer = 1;
+   */
+  peer = "";
+
+  /**
+   * @generated from field: bool include_remote = 2;
+   */
+  includeRemote = false;
+
+  constructor(data?: PartialMessage<RunRemoteChecksRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.RunRemoteChecksRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "peer", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "include_remote", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RunRemoteChecksRequest {
+    return new RunRemoteChecksRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RunRemoteChecksRequest {
+    return new RunRemoteChecksRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RunRemoteChecksRequest {
+    return new RunRemoteChecksRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RunRemoteChecksRequest | PlainMessage<RunRemoteChecksRequest> | undefined, b: RunRemoteChecksRequest | PlainMessage<RunRemoteChecksRequest> | undefined): boolean {
+    return proto3.util.equals(RunRemoteChecksRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.RunRemoteChecksResponse
+ */
+export class RunRemoteChecksResponse extends Message<RunRemoteChecksResponse> {
+  /**
+   * @generated from field: nexus.v1.CheckEvent check = 1;
+   */
+  check?: CheckEvent;
+
+  constructor(data?: PartialMessage<RunRemoteChecksResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.RunRemoteChecksResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "check", kind: "message", T: CheckEvent },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RunRemoteChecksResponse {
+    return new RunRemoteChecksResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RunRemoteChecksResponse {
+    return new RunRemoteChecksResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RunRemoteChecksResponse {
+    return new RunRemoteChecksResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: RunRemoteChecksResponse | PlainMessage<RunRemoteChecksResponse> | undefined, b: RunRemoteChecksResponse | PlainMessage<RunRemoteChecksResponse> | undefined): boolean {
+    return proto3.util.equals(RunRemoteChecksResponse, a, b);
+  }
+}
+
+/**
  * @generated from message nexus.v1.GetReportRequest
  */
 export class GetReportRequest extends Message<GetReportRequest> {

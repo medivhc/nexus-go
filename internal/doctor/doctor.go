@@ -456,14 +456,26 @@ func (r *Runner) probeUDPPort(listenAddr string) Check {
 		Hint:   "the daemon may have exited while leaving daemon.json behind; restart the daemon"}
 }
 
-// loopbackAddr rewrites a wildcard listen address (":4433", "0.0.0.0:4433",
-// "[::]:4433") to the loopback address for probing.
+// loopbackAddr maps a listen address to the address the UDP probe
+// should bind: wildcard listens (":4433", "0.0.0.0:4433",
+// "[::]:4433") are probed on loopback, because binding the wildcard
+// would claim the port on every interface. A concrete host — a LAN
+// IP, a mesh address, a hostname — is probed as written: rewriting
+// it to 127.0.0.1 would probe a different listener and could pass
+// while the daemon listens elsewhere, or fail while it is healthy
+// (N10). An unparseable address is returned unchanged so the caller
+// reports the resolve failure instead of probing a wrong address.
 func loopbackAddr(listenAddr string) string {
-	_, port, err := net.SplitHostPort(listenAddr)
+	host, port, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return listenAddr
 	}
-	return net.JoinHostPort("127.0.0.1", port)
+	switch host {
+	case "", "0.0.0.0", "::":
+		return net.JoinHostPort("127.0.0.1", port)
+	default:
+		return listenAddr
+	}
 }
 
 // checkPeerDial dials every online roster peer (except ourselves) through

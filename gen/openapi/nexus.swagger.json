@@ -383,6 +383,48 @@
         ]
       }
     },
+    "/nexus.v1.DoctorService/RunRemoteChecks": {
+      "post": {
+        "summary": "RunRemoteChecks runs the health checks on a remote roster device\n(P4, I4): this daemon dials the peer (direct, relay on failure)\nand streams the peer's own DoctorService.RunChecks events back.\npeer is a roster name or a peer-id hex. A dial failure is\nreported as one fail check event (name \"remote-dial\"), not an RPC\nerror, so the console and the CLI show the cause with the next\nstep instead of a bare error code.",
+        "operationId": "DoctorService_RunRemoteChecks",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1RunRemoteChecksResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1RunRemoteChecksResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RunRemoteChecksRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DoctorService"
+        ]
+      }
+    },
     "/nexus.v1.NodeService/GetDevice": {
       "post": {
         "summary": "GetDevice returns one roster entry by human-readable name.",
@@ -1644,6 +1686,26 @@
       }
     },
     "v1RunChecksResponse": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "$ref": "#/definitions/v1CheckEvent"
+        }
+      }
+    },
+    "v1RunRemoteChecksRequest": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string",
+          "title": "roster device name or peer-id hex"
+        },
+        "includeRemote": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1RunRemoteChecksResponse": {
       "type": "object",
       "properties": {
         "check": {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/observe"
 )
 
 // Manager owns terminal sessions in one daemon: local sessions (the
@@ -32,6 +33,12 @@ type Manager struct {
 	Logger interface {
 		Printf(format string, args ...any)
 	}
+	// Observe, when set, receives M12 task events: TaskStart when a
+	// session opens, TaskEnd when its process exits (M12). The
+	// command is redacted before it is recorded. Nil means no
+	// observation. Agent tasks (M9) call the same two methods with
+	// Kind "agent-task".
+	Observe observe.Observe
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -45,6 +52,11 @@ type Manager struct {
 	// running with no sessions; the operator fixes or moves the
 	// file and restarts. See Load/Save.
 	loadFailed bool
+}
+
+// observe returns the M12 observer, or the Nop when none is wired.
+func (m *Manager) observe() observe.Observe {
+	return observe.OrNop(m.Observe)
 }
 
 func (m *Manager) logf(format string, args ...any) {
@@ -332,7 +344,7 @@ func (m *Manager) pumpSession(s *session, h SessionHandle) {
 		s.append(c)
 		m.saveSoon()
 	}
-	_ = h.Wait()
+	waitErr := h.Wait()
 	s.mu.Lock()
 	s.dead = true
 	s.rec.State = core.SessionDead
@@ -357,6 +369,18 @@ func (m *Manager) pumpSession(s *session, h SessionHandle) {
 		sub.close()
 	}
 	m.logf("terminal: session %s exited", s.rec.ID)
+	status := "finished"
+	exitCode := 0
+	if waitErr != nil {
+		status = "failed"
+		exitCode = -1
+	}
+	m.observe().TaskEnd(observe.TaskEvent{
+		At: time.Now(), ID: s.rec.ID, Kind: "terminal-session",
+		Name: observe.Redact(s.rec.Command), Owner: s.ownerHex,
+		Status: status, DurationMs: time.Since(s.rec.CreatedAt).Milliseconds(),
+		ExitCode: exitCode,
+	})
 	m.saveSoon()
 }
 

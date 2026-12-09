@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
@@ -217,11 +219,21 @@ func (d *ServiceDispatcher) serve(ctx context.Context, peer core.PeerID, stream 
 	if err != nil {
 		return fmt.Errorf("routing: write service ack: %w", err)
 	}
+	// Established: record the service connection (M12). The path
+	// (direct vs relayed) is not visible at this layer — the
+	// dispatcher serves both — so Via is left empty here; the
+	// dial-side record and the QUIC connection record carry it.
+	// A refused stream is not a connection and is not recorded.
+	d.Engine.observe().Connection(observe.ConnectionEvent{
+		At: time.Now(), ID: observe.NewID(), Kind: "service",
+		Direction: "in", Peer: hex.EncodeToString(peer[:]),
+		Service: hdr.Name, Status: "ok",
+	})
 	switch hdr.Proto {
 	case "udp":
-		return d.pumpUDP(ctx, stream, hdr.Port)
+		return d.pumpUDP(ctx, stream, hdr.Name, hdr.Port)
 	default: // tcp, http: raw byte pump
-		return d.pumpTCP(ctx, stream, hdr.Port)
+		return d.pumpTCP(ctx, stream, hdr.Name, hdr.Port)
 	}
 }
 
@@ -255,12 +267,26 @@ func validateHeader(h serviceHeader) error {
 
 // pumpTCP dials the service's loopback TCP port and copies bytes both
 // ways until either side closes.
-func (d *ServiceDispatcher) pumpTCP(ctx context.Context, stream relay.Stream, port int) error {
+func (d *ServiceDispatcher) pumpTCP(ctx context.Context, stream relay.Stream, svcName string, port int) error {
 	dialer := net.Dialer{Timeout: serviceDialTimeout}
+	start := time.Now()
 	local, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
+	latency := time.Since(start)
 	if err != nil {
+		// The service was admitted but its local port is down: that
+		// is a health observation (R119), not just a dial error.
+		d.Engine.observe().ServiceHealth(observe.ServiceHealthEvent{
+			At: time.Now(), Service: svcName,
+			Health: string(core.HealthUnknown), LatencyMs: latency.Milliseconds(),
+			Port: port, Proto: "tcp",
+		})
 		return fmt.Errorf("routing: dial local service :%d: %w", port, err)
 	}
+	d.Engine.observe().ServiceHealth(observe.ServiceHealthEvent{
+		At: time.Now(), Service: svcName,
+		Health: string(core.HealthOK), LatencyMs: latency.Milliseconds(),
+		Port: port, Proto: "tcp",
+	})
 	defer local.Close()
 	done := make(chan struct{}, 2)
 	go func() {
@@ -299,11 +325,23 @@ func (d *ServiceDispatcher) pumpTCP(ctx context.Context, stream relay.Stream, po
 // (loopback sendto to a listening socket's peer is EPERM / silently
 // dropped — verified 2026-12-09), so a real-socket round-trip test
 // cannot pass there even though the production code is correct.
-func (d *ServiceDispatcher) pumpUDP(ctx context.Context, stream relay.Stream, port int) error {
+func (d *ServiceDispatcher) pumpUDP(ctx context.Context, stream relay.Stream, svcName string, port int) error {
+	start := time.Now()
 	local, err := d.dialUDP(port)
+	latency := time.Since(start)
 	if err != nil {
+		d.Engine.observe().ServiceHealth(observe.ServiceHealthEvent{
+			At: time.Now(), Service: svcName,
+			Health: string(core.HealthUnknown), LatencyMs: latency.Milliseconds(),
+			Port: port, Proto: "udp",
+		})
 		return fmt.Errorf("routing: dial local UDP service :%d: %w", port, err)
 	}
+	d.Engine.observe().ServiceHealth(observe.ServiceHealthEvent{
+		At: time.Now(), Service: svcName,
+		Health: string(core.HealthOK), LatencyMs: latency.Milliseconds(),
+		Port: port, Proto: "udp",
+	})
 	defer local.Close()
 
 	done := make(chan struct{})
@@ -378,40 +416,68 @@ func (d *ServiceDispatcher) pumpUDP(ctx context.Context, stream relay.Stream, po
 // on the loopback directly — no QUIC round-trip for a local service.
 // The requested port is the caller's port (from its SOCKS/HTTP
 // request); the target checks it against its published services.
+//
+// Every call — success or failure — records one M12 service
+// connection event (R106/R120): service, peer, via/exit and the
+// dial latency. A refused stream is recorded as failed, not silent.
 func (e *Engine) DialService(ctx context.Context, name string, port int, proto string) (io.ReadWriteCloser, error) {
+	start := time.Now()
+	rc, peer, via, exit, err := e.dialService(ctx, name, port, proto)
+	ev := observe.ConnectionEvent{
+		At: time.Now(), ID: observe.NewID(), Kind: "service",
+		Direction: "out", Peer: peer, Service: name,
+		Via: via, Exit: exit, Status: "ok",
+		RTTMs: time.Since(start).Milliseconds(),
+	}
+	if err != nil {
+		ev.Status = "failed"
+		ev.Error = err.Error()
+	}
+	e.observe().Connection(ev)
+	return rc, err
+}
+
+// dialService is DialService's body: it returns the stream plus the
+// peer hex and the via/exit the dial actually used ("" on the failure
+// paths where no path won).
+func (e *Engine) dialService(ctx context.Context, name string, port int, proto string) (io.ReadWriteCloser, string, string, string, error) {
 	if err := validateHeader(serviceHeader{Name: name, Port: port, Proto: proto}); err != nil {
-		return nil, err
+		return nil, "", "", "", err
 	}
 	res, err := e.Resolve(name)
 	if err != nil {
-		return nil, err
+		return nil, "", "", "", err
 	}
+	peerHex := hex.EncodeToString(res.Device.PeerID[:])
 	if res.Device.PeerID == e.Self {
 		// Local service: loopback dial, no QUIC involved.
 		if proto == "udp" {
-			return dialLocalUDP(port)
+			c, err := dialLocalUDP(port)
+			return c, peerHex, "direct", "local", err
 		}
 		d := net.Dialer{Timeout: serviceDialTimeout}
 		c, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
 		if err != nil {
-			return nil, fmt.Errorf("routing: dial local service %s :%d: %w", name, port, err)
+			return nil, peerHex, "direct", "local", fmt.Errorf("routing: dial local service %s :%d: %w", name, port, err)
 		}
-		return c, nil
+		return c, peerHex, "direct", "local", nil
 	}
 	if e.Dialer == nil {
-		return nil, errors.New("routing: no dialer configured for remote service access")
+		return nil, peerHex, "", "", errors.New("routing: no dialer configured for remote service access")
 	}
 	ctx, cancel := context.WithTimeout(ctx, serviceDialBudget)
 	defer cancel()
 
+	via := "direct"
 	conn, err := e.Dialer.Dial(ctx, res.Device.PeerID, res.Device.Addrs)
 	if err != nil {
 		directErr := err
 		rconn, _, rerr := e.Dialer.DialViaAny(ctx, res.Device.PeerID)
 		if rerr != nil {
-			return nil, fmt.Errorf("routing: dial service %s: direct failed (%v) and relay fallback failed (%w)", name, directErr, rerr)
+			return nil, peerHex, "", "", fmt.Errorf("routing: dial service %s: direct failed (%v) and relay fallback failed (%w)", name, directErr, rerr)
 		}
 		conn = rconn
+		via = "relay"
 	}
 	defer func() {
 		if err != nil {
@@ -420,30 +486,30 @@ func (e *Engine) DialService(ctx context.Context, name string, port int, proto s
 	}()
 	stream, err := conn.OpenStream(transport.StreamService)
 	if err != nil {
-		return nil, fmt.Errorf("routing: open service stream to %s: %w", name, err)
+		return nil, peerHex, via, via, fmt.Errorf("routing: open service stream to %s: %w", name, err)
 	}
 	if err := relay.WriteKind(stream, byte(transport.StreamService)); err != nil {
 		stream.Close()
-		return nil, fmt.Errorf("routing: write service kind: %w", err)
+		return nil, peerHex, via, via, fmt.Errorf("routing: write service kind: %w", err)
 	}
 	setWriteDeadline(stream, time.Now().Add(serviceHeaderTimeout))
 	err = writeServiceHeader(stream, serviceHeader{Name: res.Service.Name, Port: port, Proto: proto})
 	clearWriteDeadline(stream)
 	if err != nil {
 		stream.Close()
-		return nil, fmt.Errorf("routing: write service header: %w", err)
+		return nil, peerHex, via, via, fmt.Errorf("routing: write service header: %w", err)
 	}
 	setDeadline(stream, time.Now().Add(serviceHeaderTimeout))
 	_, err = relay.ReadStatusFrame(stream)
 	clearDeadline(stream)
 	if err != nil {
 		stream.Close()
-		return nil, fmt.Errorf("routing: service %s refused: %w", name, err)
+		return nil, peerHex, via, via, fmt.Errorf("routing: service %s refused: %w", name, err)
 	}
 	if proto == "udp" {
-		return &ServiceUDPConn{stream: stream, conn: conn}, nil
+		return &ServiceUDPConn{stream: stream, conn: conn}, peerHex, via, via, nil
 	}
-	return &serviceStreamConn{Stream: stream, conn: conn}, nil
+	return &serviceStreamConn{Stream: stream, conn: conn}, peerHex, via, via, nil
 }
 
 // serviceStreamConn is the TCP/HTTP service stream: closing it also

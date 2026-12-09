@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
 )
 
@@ -51,11 +52,23 @@ func readSyncStatus(dir string) (relay.SyncStatus, error) {
 // freshnessLine renders the roster-freshness line for `nexus devices`:
 // whether the roster shown is the local cache or a just-pulled copy,
 // and when the last sync ran (or that it failed / never ran).
-func freshnessLine(st relay.SyncStatus, justRefreshed bool) string {
+//
+// A zero LastSyncUnix must never be rendered as an age: time zero is
+// 1970, which used to print as "last sync 499100h ago" — a 57-year
+// false alarm on the managing device, whose syncer is idle by design
+// (legacy 21). isManager reports that this device holds the root
+// private key: its roster is authoritative, there is nothing to sync.
+func freshnessLine(st relay.SyncStatus, justRefreshed bool, isManager bool) string {
+	if isManager {
+		return "freshness: local roster is authoritative (this device is the manager; no sync needed)"
+	}
 	if justRefreshed {
 		return "freshness: just pulled from the manager"
 	}
-	if st.LastSyncUnix == 0 && st.LastError == "" {
+	if st.LastSyncUnix == 0 {
+		if st.LastError != "" {
+			return fmt.Sprintf("freshness: local cache (never synced; last attempt failed: %s)", st.LastError)
+		}
 		return "freshness: local cache (never synced; run `nexus devices --refresh`)"
 	}
 	ago := time.Since(time.Unix(st.LastSyncUnix, 0)).Round(time.Second)
@@ -63,4 +76,12 @@ func freshnessLine(st relay.SyncStatus, justRefreshed bool) string {
 		return fmt.Sprintf("freshness: local cache (last sync %s ago failed: %s)", ago, st.LastError)
 	}
 	return fmt.Sprintf("freshness: local cache (last sync %s ago, version %d)", ago, st.Version)
+}
+
+// isManagingDevice reports whether the store holds the root private
+// key — i.e. this device is the network manager and its roster is
+// authoritative (no manager to sync from).
+func isManagingDevice(s *identity.FileStore) bool {
+	root, err := s.Root()
+	return err == nil && len(root.Private) > 0
 }

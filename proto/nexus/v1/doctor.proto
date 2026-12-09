@@ -12,6 +12,14 @@ service DoctorService {
   rpc RunChecks(RunChecksRequest) returns (stream RunChecksResponse);
   // GetReport returns the latest completed report.
   rpc GetReport(GetReportRequest) returns (GetReportResponse);
+  // RunRemoteChecks runs the health checks on a remote roster device
+  // (P4, I4): this daemon dials the peer (direct, relay on failure)
+  // and streams the peer's own DoctorService.RunChecks events back.
+  // peer is a roster name or a peer-id hex. A dial failure is
+  // reported as one fail check event (name "remote-dial"), not an RPC
+  // error, so the console and the CLI show the cause with the next
+  // step instead of a bare error code.
+  rpc RunRemoteChecks(RunRemoteChecksRequest) returns (stream RunRemoteChecksResponse);
 }
 
 message CheckEvent {
@@ -27,6 +35,15 @@ message RunChecksResponse {
 
 message RunChecksRequest {
   bool include_remote = 1;
+}
+
+message RunRemoteChecksRequest {
+  string peer = 1; // roster device name or peer-id hex
+  bool include_remote = 2;
+}
+
+message RunRemoteChecksResponse {
+  CheckEvent check = 1;
 }
 
 message GetReportRequest {}
