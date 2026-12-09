@@ -31,10 +31,14 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -130,6 +134,93 @@ func CombineRoot(shares []string) (RootKey, uint64, error) {
 		Public:  ed25519.PublicKey(priv.Public().(ed25519.PublicKey)),
 		Private: priv,
 	}, generation, nil
+}
+
+// RecoveryCheck is the transcription-verification state (R144) for the
+// current root generation: whether the operator has copied the recovery
+// code down and proved the copy by re-entering it (`nexus recover
+// --verify`). The record is a single local fact, not a secret — it
+// holds only the generation and the verification time, never a share.
+// A rotation (or a fresh network) resets it: the new code has not been
+// copied until the operator says so.
+type RecoveryCheck struct {
+	// Generation is the root generation this record is about (the
+	// current one at read time, even when Verified is false).
+	Generation uint64
+	// VerifiedAt is when the current generation's code was verified
+	// by re-entry. Zero when it has not been verified.
+	VerifiedAt time.Time
+	// Verified is true only when the recorded generation equals the
+	// current root generation and a verification time is recorded.
+	Verified bool
+}
+
+// recoveryCheckFile is the verification record, next to root.json.
+// 0600 like the rest of the store — it is not a secret, but the store
+// directory holds the root key and keeps one permission for all files.
+const recoveryCheckFile = "recovery-check.json"
+
+// RecoveryCheck reads the transcription-verification state for the
+// current root generation. No record (or a record for an older
+// generation, left by a rotation) reads as unverified, never as an
+// error: the absence of proof is the normal pre-verification state.
+func (s *FileStore) RecoveryCheck() (RecoveryCheck, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRootLocked()
+	if err != nil {
+		return RecoveryCheck{}, err
+	}
+	check := RecoveryCheck{Generation: rf.Generation}
+	raw, err := os.ReadFile(filepath.Join(s.dir, recoveryCheckFile))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return check, nil
+		}
+		return RecoveryCheck{}, err
+	}
+	var rec struct {
+		Generation     uint64 `json:"generation"`
+		VerifiedAtUnix int64  `json:"verified_at_unix"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return RecoveryCheck{}, err
+	}
+	if rec.Generation == rf.Generation && rec.VerifiedAtUnix > 0 {
+		check.Verified = true
+		check.VerifiedAt = time.Unix(rec.VerifiedAtUnix, 0)
+	}
+	return check, nil
+}
+
+// RecordRecoveryVerified records that the current generation's
+// recovery code was verified by re-entry (R144). Call only after
+// VerifyRecoveryShares has accepted the copied shares: the record
+// asserts "the copy in the operator's hands rebuilds this root".
+func (s *FileStore) RecordRecoveryVerified() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRootLocked()
+	if err != nil {
+		return err
+	}
+	rec := struct {
+		Generation     uint64 `json:"generation"`
+		VerifiedAtUnix int64  `json:"verified_at_unix"`
+	}{Generation: rf.Generation, VerifiedAtUnix: time.Now().Unix()}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(s.dir, recoveryCheckFile), data, 0o600)
+}
+
+// resetRecoveryCheckLocked removes the verification record (R144): a
+// new root generation has a new code that nobody has copied yet. The
+// removal is best-effort — a stale record never verifies anyway,
+// because RecoveryCheck requires the generation to match.
+func (s *FileStore) resetRecoveryCheckLocked() {
+	_ = os.Remove(filepath.Join(s.dir, recoveryCheckFile))
 }
 
 // SplitRecoveryShares splits this store's root key into the 3-share

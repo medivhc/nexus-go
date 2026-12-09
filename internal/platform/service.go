@@ -9,9 +9,10 @@ import (
 // not available on this build.
 //
 // R146 (daemon system-level keep-alive installation: systemd unit,
-// launchd plist, Windows service) landed for Windows in I5 wave B
-// (the wave B fix round); macOS/Linux are still pending, and
-// NewServiceInstaller returns this error there.
+// launchd plist, Windows service) is implemented on Linux (systemd),
+// macOS (launchd) and Windows (Service Control Manager) since I5
+// wave C3 (Linux/macOS) and wave B (Windows). Other platforms still
+// return this error.
 var ErrServiceNotSupported = errors.New("platform: system service installation not implemented on this platform (SCOPE R146)")
 
 // ServiceState is the lifecycle state reported by a ServiceInstaller.
@@ -35,6 +36,10 @@ type ServiceInstaller interface {
 	Uninstall() error
 	Start() error
 	Stop() error
+	// Restart stops and starts the installed service (R67: the
+	// upgrade flow restarts the daemon after swapping in a new
+	// binary). A service that is not running is started.
+	Restart() error
 	Status() (ServiceState, error)
 }
 

@@ -34,13 +34,22 @@ type CapabilitySet map[string]string
 
 // Device is one node in the network (a machine, a phone, a relay).
 type Device struct {
-	PeerID   PeerID
-	Name     NodeID
-	Addrs    []netip.AddrPort // candidate addresses (direct / relay / LAN)
-	Caps     CapabilitySet
-	Version  string
-	LastSeen time.Time
-	Online   bool
+	PeerID  PeerID
+	Name    NodeID
+	Addrs   []netip.AddrPort // candidate addresses (direct / relay / LAN)
+	Caps    CapabilitySet
+	Version string
+	// MachineID is the stable per-machine identifier (R148): two
+	// roster entries with the same MachineID are nodes on the same
+	// physical/virtual machine. Empty means unknown (admitted by an
+	// older binary, or the platform could not provide one). It is a
+	// display grouping hint, not a security claim, and is NOT
+	// covered by the root roster signature (see DeviceSigningBytes):
+	// the manager only writes the value the device itself signed
+	// in its self-announce.
+	MachineID string
+	LastSeen  time.Time
+	Online    bool
 }
 
 // Service is a published service, addressed as

@@ -137,14 +137,15 @@ type Server struct {
 	// Nil means a fresh store is created by init().
 	Reachability *ReachabilityStore
 
-	join      *JoinHandler
-	sync      *RosterSyncHandler
-	identify  *IdentifyHandler
-	subscribe *SubscribeHandler
-	subs      *SubscriberRegistry
-	announce  *AddrAnnounceHandler
-	forward   *Forwarder
-	once      sync.Once
+	join         *JoinHandler
+	sync         *RosterSyncHandler
+	identify     *IdentifyHandler
+	subscribe    *SubscribeHandler
+	subs         *SubscriberRegistry
+	announce     *AddrAnnounceHandler
+	announceSelf *SelfAnnounceHandler
+	forward      *Forwarder
+	once         sync.Once
 
 	// conns is the live inbound connection registry, keyed by peer:
 	// revocation propagation (I2-TASK.md §1 (b)) closes a newly
@@ -177,6 +178,7 @@ func (s *Server) init() {
 		s.subs = NewSubscriberRegistry()
 		s.subscribe = &SubscribeHandler{Store: s.Store, Subs: s.subs, Logger: s.Logger}
 		s.announce = &AddrAnnounceHandler{Store: s.Store, Logger: s.Logger}
+		s.announceSelf = &SelfAnnounceHandler{Store: s.Store, Logger: s.Logger}
 		if s.Rendezvous == nil {
 			s.Rendezvous = NewRendezvousRegistry()
 		}
@@ -563,7 +565,8 @@ func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, str
 // subscribe (0x05) to the SubscribeHandler, NAT probe (0x06) to the
 // NAT probe handler, rendezvous (0x07) to the rendezvous handler,
 // reachability advert (0x08) to the reachability handler, and address
-// announce (0x09) to the AddrAnnounceHandler. The op byte is read
+// announce (0x09) to the AddrAnnounceHandler, self-description
+// announce (0x0A) to the SelfAnnounceHandler. The op byte is read
 // here, so the join handler's own layout (Handshake first) is
 // unchanged, and the relayed control endpoint routes through this same
 // function with the originator peer.
@@ -603,6 +606,8 @@ func (s *Server) handleControlOpConn(ctx context.Context, conn Conn, peer core.P
 		return s.handleReachability(peer, stream)
 	case controlOpAnnounceAddrs:
 		return s.announce.HandleAs(ctx, peer, stream)
+	case controlOpAnnounceSelf:
+		return s.announceSelf.HandleAs(ctx, peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)

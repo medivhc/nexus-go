@@ -180,6 +180,14 @@ export class ListRulesResponse extends Message<ListRulesResponse> {
    */
   rules: Rule[] = [];
 
+  /**
+   * policy_version is the version a SetRule with expected_version
+   * must name to be accepted (R152).
+   *
+   * @generated from field: uint64 policy_version = 2;
+   */
+  policyVersion = protoInt64.zero;
+
   constructor(data?: PartialMessage<ListRulesResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -189,6 +197,7 @@ export class ListRulesResponse extends Message<ListRulesResponse> {
   static readonly typeName = "nexus.v1.ListRulesResponse";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "rules", kind: "message", T: Rule, repeated: true },
+    { no: 2, name: "policy_version", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListRulesResponse {
@@ -217,6 +226,17 @@ export class SetRuleRequest extends Message<SetRuleRequest> {
    */
   rule?: Rule;
 
+  /**
+   * expected_version is the optimistic-concurrency guard (R152):
+   * when non-zero the rule is only applied when the daemon's policy
+   * version equals it, otherwise the RPC fails with
+   * FailedPrecondition and nothing changes. Zero means "no check"
+   * (the `route set` behaviour).
+   *
+   * @generated from field: uint64 expected_version = 2;
+   */
+  expectedVersion = protoInt64.zero;
+
   constructor(data?: PartialMessage<SetRuleRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -226,6 +246,7 @@ export class SetRuleRequest extends Message<SetRuleRequest> {
   static readonly typeName = "nexus.v1.SetRuleRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "rule", kind: "message", T: Rule },
+    { no: 2, name: "expected_version", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SetRuleRequest {

@@ -376,3 +376,71 @@ func TestDirectoryServiceListAllServices(t *testing.T) {
 		t.Errorf("ListAllServices queried_at_unix = %d, want > 0", all.Msg.GetQueriedAtUnix())
 	}
 }
+
+// TestRoutingServiceSetRuleExpectedVersion (R152, I5-C3): ListRules
+// reports the policy version, and a SetRule that pins a stale
+// version is refused with FailedPrecondition and changes nothing —
+// the concurrent-edit guard for two operators (or CLI + console)
+// editing the policy at once. expected_version=0 keeps the old
+// unconditional behaviour.
+func TestRoutingServiceSetRuleExpectedVersion(t *testing.T) {
+	e := testEngine(t)
+	_, route := testServer(t, e)
+	ctx := context.Background()
+
+	list, err := route.ListRules(ctx, connect.NewRequest(&nexusv1.ListRulesRequest{}))
+	if err != nil {
+		t.Fatalf("ListRules: %v", err)
+	}
+	if list.Msg.GetPolicyVersion() != 0 {
+		t.Fatalf("initial policy version = %d, want 0", list.Msg.GetPolicyVersion())
+	}
+	// Unconditional write (expected_version 0): version 0 -> 1.
+	set, err := route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
+		Rule: &nexusv1.Rule{Domain: "one.example", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
+	}))
+	if err != nil {
+		t.Fatalf("SetRule unconditional: %v", err)
+	}
+	if set.Msg.GetVersion() != 1 {
+		t.Fatalf("SetRule version = %d, want 1", set.Msg.GetVersion())
+	}
+	list, err = route.ListRules(ctx, connect.NewRequest(&nexusv1.ListRulesRequest{}))
+	if err != nil {
+		t.Fatalf("ListRules after SetRule: %v", err)
+	}
+	if list.Msg.GetPolicyVersion() != 1 {
+		t.Fatalf("policy version = %d, want 1", list.Msg.GetPolicyVersion())
+	}
+	// Conditional write against the current version: applies.
+	set, err = route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
+		Rule:            &nexusv1.Rule{Domain: "two.example", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
+		ExpectedVersion: 1,
+	}))
+	if err != nil {
+		t.Fatalf("SetRule expected=1: %v", err)
+	}
+	if set.Msg.GetVersion() != 2 {
+		t.Fatalf("SetRule version = %d, want 2", set.Msg.GetVersion())
+	}
+	// Stale expectation: refused, and the rule set is unchanged.
+	_, err = route.SetRule(ctx, connect.NewRequest(&nexusv1.SetRuleRequest{
+		Rule:            &nexusv1.Rule{Domain: "stale.example", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 10},
+		ExpectedVersion: 1,
+	}))
+	if err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("SetRule stale expected=1 = %v, want CodeFailedPrecondition", err)
+	}
+	list, err = route.ListRules(ctx, connect.NewRequest(&nexusv1.ListRulesRequest{}))
+	if err != nil {
+		t.Fatalf("ListRules after refused SetRule: %v", err)
+	}
+	if list.Msg.GetPolicyVersion() != 2 {
+		t.Fatalf("policy version after refused SetRule = %d, want 2", list.Msg.GetPolicyVersion())
+	}
+	for _, r := range list.Msg.GetRules() {
+		if r.GetDomain() == "stale.example" {
+			t.Fatal("refused rule stale.example is present in the policy")
+		}
+	}
+}

@@ -264,3 +264,53 @@ func TestContainsRecoveryShareEmbedded(t *testing.T) {
 		}
 	}
 }
+
+// TestRecoveryCheckRecord (R144, I5-C3): the verification record is
+// absent until the operator records it, survives a store reopen,
+// and resets on rotation (the new code has not been copied yet).
+func TestRecoveryCheckRecord(t *testing.T) {
+	mgr := openTestStore(t)
+	if _, err := mgr.InitAsManager(); err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	check, err := mgr.RecoveryCheck()
+	if err != nil {
+		t.Fatalf("RecoveryCheck: %v", err)
+	}
+	if check.Verified || check.Generation != 1 {
+		t.Fatalf("fresh check = %+v, want unverified generation 1", check)
+	}
+	if err := mgr.RecordRecoveryVerified(); err != nil {
+		t.Fatalf("RecordRecoveryVerified: %v", err)
+	}
+	check, err = mgr.RecoveryCheck()
+	if err != nil {
+		t.Fatalf("RecoveryCheck after record: %v", err)
+	}
+	if !check.Verified || check.Generation != 1 || check.VerifiedAt.IsZero() {
+		t.Fatalf("recorded check = %+v, want verified generation 1", check)
+	}
+	// A rotation invalidates the record: the new generation's code
+	// has not been copied or verified.
+	if _, err := mgr.RotateRoot(); err != nil {
+		t.Fatalf("RotateRoot: %v", err)
+	}
+	check, err = mgr.RecoveryCheck()
+	if err != nil {
+		t.Fatalf("RecoveryCheck after rotation: %v", err)
+	}
+	if check.Verified || check.Generation != 2 {
+		t.Fatalf("post-rotation check = %+v, want unverified generation 2", check)
+	}
+	// Verifying the new code records generation 2.
+	if err := mgr.RecordRecoveryVerified(); err != nil {
+		t.Fatalf("RecordRecoveryVerified after rotation: %v", err)
+	}
+	check, err = mgr.RecoveryCheck()
+	if err != nil {
+		t.Fatalf("RecoveryCheck after second record: %v", err)
+	}
+	if !check.Verified || check.Generation != 2 {
+		t.Fatalf("second recorded check = %+v, want verified generation 2", check)
+	}
+}

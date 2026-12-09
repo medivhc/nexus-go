@@ -47,10 +47,23 @@ func TestDaemonHomeDir(t *testing.T) {
 }
 
 func TestServiceInstallerNotImplemented(t *testing.T) {
-	// R146 is wave C3: until then this must fail loudly, not silently
-	// pretend to install a service.
-	if _, err := NewServiceInstaller(); !errors.Is(err, ErrServiceNotSupported) {
-		t.Fatalf("NewServiceInstaller() error = %v, want ErrServiceNotSupported", err)
+	// R146 landed in wave C3 (systemd on Linux, launchd on macOS,
+	// Windows service in wave B): on those platforms the installer
+	// must exist. Any other platform must still fail loudly, not
+	// silently pretend to install a service.
+	inst, err := NewServiceInstaller()
+	switch runtime.GOOS {
+	case "linux", "darwin", "windows":
+		if err != nil {
+			t.Fatalf("NewServiceInstaller() on %s: %v", runtime.GOOS, err)
+		}
+		if inst == nil {
+			t.Fatalf("NewServiceInstaller() on %s returned nil", runtime.GOOS)
+		}
+	default:
+		if !errors.Is(err, ErrServiceNotSupported) {
+			t.Fatalf("NewServiceInstaller() error = %v, want ErrServiceNotSupported", err)
+		}
 	}
 }
 

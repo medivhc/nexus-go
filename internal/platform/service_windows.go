@@ -164,6 +164,16 @@ func (w *windowsInstaller) Stop() error {
 	return nil
 }
 
+// Restart stops the service (when running) and starts it again
+// (R67: the upgrade flow restarts the daemon after swapping in a
+// new binary).
+func (w *windowsInstaller) Restart() error {
+	if err := w.Stop(); err != nil {
+		return err
+	}
+	return w.Start()
+}
+
 func (w *windowsInstaller) Status() (ServiceState, error) {
 	m, err := mgr.Connect()
 	if err != nil {

@@ -9,7 +9,7 @@ import (
 
 func init() { Register("service", cmdService) }
 
-const serviceUsage = `usage: nexus service <install|uninstall|start|stop|status>
+const serviceUsage = `usage: nexus service <install|uninstall|start|stop|restart|status>
 
 Install the daemon as a system service (R146), so it starts at boot,
 restarts on crash, and outlives the session that started it.
@@ -18,15 +18,15 @@ restarts on crash, and outlives the session that started it.
   uninstall  stop (if running) and remove the service
   start      start the installed service
   stop       stop the running service
+  restart    stop and start the installed service
   status     report the service state (running/stopped/not-installed)
 
-Windows only in this round: a daemon started from an SSH session dies
-with the session (M-W1, I5 wave B), a service does not. The service
-runs "nexus daemon" with default flags, using the state directory
-of the user who installed it (pinned via the service environment);
-"nexus doctor" and the other CLI commands keep working against
-that same directory. Installing, starting and stopping need
-administrator rights.
+The service is a systemd unit on Linux, a LaunchDaemon on macOS, and
+a Windows service on Windows. The service runs "nexus daemon" with
+default flags, using the state directory of the user who installed
+it (pinned via the service environment); "nexus doctor" and the
+other CLI commands keep working against that same directory.
+Installing, starting and stopping need administrator rights.
 `
 
 func cmdService(args []string) error {
@@ -35,9 +35,9 @@ func cmdService(args []string) error {
 		return nil
 	}
 	switch args[0] {
-	case "install", "uninstall", "start", "stop", "status":
+	case "install", "uninstall", "start", "stop", "restart", "status":
 	default:
-		return fmt.Errorf("unknown service subcommand %q (want install|uninstall|start|stop|status)", args[0])
+		return fmt.Errorf("unknown service subcommand %q (want install|uninstall|start|stop|restart|status)", args[0])
 	}
 	inst, err := platform.NewServiceInstaller()
 	if err != nil {
@@ -72,6 +72,12 @@ func cmdService(args []string) error {
 			return err
 		}
 		fmt.Println("nexus service stopped")
+		return nil
+	case "restart":
+		if err := inst.Restart(); err != nil {
+			return err
+		}
+		fmt.Println("nexus service restarted")
 		return nil
 	case "status":
 		st, err := inst.Status()

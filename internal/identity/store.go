@@ -459,6 +459,9 @@ func (s *FileStore) InitAsManager() (RootKey, error) {
 	}); err != nil {
 		return RootKey{}, err
 	}
+	// R144: a fresh network has a fresh code that nobody has copied
+	// yet; drop any verification record left by a previous network.
+	s.resetRecoveryCheckLocked()
 	// Record this device in the roster. The manager writes its own entry
 	// directly (it holds the root key); entries arriving from elsewhere
 	// always go through AddDevice and its signature check.
@@ -529,6 +532,9 @@ func (s *FileStore) RotateRoot() (RotateResult, error) {
 	}); err != nil {
 		return RotateResult{}, err
 	}
+	// R144: the new generation has a new code nobody has copied yet;
+	// the old verification record must not carry over.
+	s.resetRecoveryCheckLocked()
 	rf, err := s.loadRosterLocked()
 	if err != nil {
 		return RotateResult{}, err

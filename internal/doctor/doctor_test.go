@@ -22,20 +22,25 @@ import (
 
 // fakeStore is an IdentityReader with scripted results.
 type fakeStore struct {
-	selfID     core.PeerID
-	selfPriv   ed25519.PrivateKey
-	root       identity.RootKey
-	rootErr    error
-	rootPub    ed25519.PublicKey
-	rootPubErr error
-	roster     []core.Device
-	rosterErr  error
+	selfID      core.PeerID
+	selfPriv    ed25519.PrivateKey
+	root        identity.RootKey
+	rootErr     error
+	rootPub     ed25519.PublicKey
+	rootPubErr  error
+	roster      []core.Device
+	rosterErr   error
+	recovery    identity.RecoveryCheck
+	recoveryErr error
 }
 
 func (f *fakeStore) Self() (core.PeerID, ed25519.PrivateKey) { return f.selfID, f.selfPriv }
 func (f *fakeStore) Root() (identity.RootKey, error)         { return f.root, f.rootErr }
 func (f *fakeStore) RootPublic() (ed25519.PublicKey, error)  { return f.rootPub, f.rootPubErr }
 func (f *fakeStore) Roster() ([]core.Device, error)          { return f.roster, f.rosterErr }
+func (f *fakeStore) RecoveryCheck() (identity.RecoveryCheck, error) {
+	return f.recovery, f.recoveryErr
+}
 
 func testIdentity(t *testing.T) (core.PeerID, ed25519.PrivateKey) {
 	t.Helper()
@@ -574,7 +579,7 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 			t.Fatalf("emitted[%d] != report.Checks[%d]", i, i)
 		}
 	}
-	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "listener", "tun", "peer-dial/xc", "clock"}
+	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "recovery", "listener", "startup", "tun", "peer-dial/xc", "clock"}
 	if len(report.Checks) != len(wantOrder) {
 		t.Fatalf("got %d checks, want %d: %v", len(report.Checks), len(wantOrder), report.Checks)
 	}
@@ -584,15 +589,16 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 		}
 	}
 	// state-dir passes (TempDir), identity/roster/root-key pass,
-	// listener warns (no daemon.json), tun warns (no daemon.json),
-	// peer-dial passes, clock passes.
-	if report.Passed != 6 || report.Warned != 2 || report.Failed != 0 {
-		t.Fatalf("counts = %d/%d/%d, want 6/2/0", report.Passed, report.Warned, report.Failed)
+	// recovery passes (public-only root: not a managing device),
+	// listener warns (no daemon.json), startup warns (no daemon.json),
+	// tun warns (no daemon.json), peer-dial passes, clock passes.
+	if report.Passed != 7 || report.Warned != 3 || report.Failed != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 7/3/0", report.Passed, report.Warned, report.Failed)
 	}
 	if report.HasFailure() {
 		t.Fatal("HasFailure true, want false")
 	}
-	if report.Summary != "6 passed, 2 warning, 0 failed" {
+	if report.Summary != "7 passed, 3 warning, 0 failed" {
 		t.Fatalf("summary = %q", report.Summary)
 	}
 }
@@ -857,6 +863,110 @@ func TestTUNCheck(t *testing.T) {
 		c := findCheck(t, report.Checks, "tun")
 		if c.Status != StatusWarn {
 			t.Fatalf("tun = %+v, want warn list-error", c)
+		}
+	})
+}
+
+// TestRecoveryCheck (R144, I5-C3): the recovery check passes for a
+// verified manager and for non-managers (the code lives elsewhere),
+// warns for an unverified manager, and passes with no network yet.
+func TestRecoveryCheck(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub := priv.Public().(ed25519.PublicKey)
+	managerRoot := identity.RootKey{Public: pub, Private: priv}
+	now := time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC)
+
+	cases := []struct {
+		name   string
+		store  *fakeStore
+		status Status
+	}{
+		{"verified manager", &fakeStore{selfID: id, selfPriv: priv, root: managerRoot,
+			recovery: identity.RecoveryCheck{Generation: 1, Verified: true, VerifiedAt: now}}, StatusPass},
+		{"unverified manager", &fakeStore{selfID: id, selfPriv: priv, root: managerRoot,
+			recovery: identity.RecoveryCheck{Generation: 1}}, StatusWarn},
+		{"non-manager", &fakeStore{selfID: id, selfPriv: priv,
+			root: identity.RootKey{Public: pub}}, StatusPass},
+		{"no network", &fakeStore{selfID: id, selfPriv: priv, rootErr: identity.ErrNoRoot}, StatusPass},
+		{"recovery read error", &fakeStore{selfID: id, selfPriv: priv, root: managerRoot,
+			recoveryErr: errors.New("boom")}, StatusWarn},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRunner(t, t.TempDir(), tc.store, nil)
+			if got := r.checkRecovery(); got.Status != tc.status {
+				t.Fatalf("checkRecovery = %q (%s), want %q", got.Status, got.Detail, tc.status)
+			}
+		})
+	}
+}
+
+// TestStartupCheck (R154, I5-C3): the startup check reports the
+// redacted args summary, and warns when a restart is pending —
+// either because an upgrade is staged awaiting restart, or because
+// the binary on disk no longer matches the hash the running daemon
+// recorded at start.
+func TestStartupCheck(t *testing.T) {
+	id, priv := testIdentity(t)
+	store := &fakeStore{selfID: id, selfPriv: priv}
+	writeDaemon := func(t *testing.T, dir string, st daemonStatus) {
+		t.Helper()
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "daemon.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("no daemon", func(t *testing.T) {
+		r := newTestRunner(t, t.TempDir(), store, nil)
+		if got := r.checkStartup(); got.Status != StatusWarn {
+			t.Fatalf("checkStartup = %q, want warn", got.Status)
+		}
+	})
+	t.Run("running, args shown, no restart pending", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDaemon(t, dir, daemonStatus{Version: "0.1.0",
+			StartedAtUnix: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC).Unix(),
+			ArgsSummary:   "nexus daemon --listen :4433",
+			BinarySHA256:  executableSHA256Prefix()})
+		r := newTestRunner(t, dir, store, nil)
+		got := r.checkStartup()
+		if got.Status != StatusPass {
+			t.Fatalf("checkStartup = %q (%s), want pass", got.Status, got.Detail)
+		}
+		if !strings.Contains(got.Detail, "nexus daemon --listen :4433") {
+			t.Fatalf("detail %q does not contain the args summary", got.Detail)
+		}
+	})
+	t.Run("binary replaced under the daemon", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDaemon(t, dir, daemonStatus{Version: "0.1.0",
+			StartedAtUnix: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC).Unix(),
+			ArgsSummary:   "nexus daemon",
+			BinarySHA256:  "deadbeefdeadbeef"})
+		r := newTestRunner(t, dir, store, nil)
+		got := r.checkStartup()
+		if got.Status != StatusWarn || !strings.Contains(got.Detail, "restart pending") {
+			t.Fatalf("checkStartup = %q (%s), want warn with restart pending", got.Status, got.Detail)
+		}
+	})
+	t.Run("upgrade staged awaiting restart", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDaemon(t, dir, daemonStatus{Version: "0.1.0",
+			StartedAtUnix: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC).Unix(),
+			ArgsSummary:   "nexus daemon",
+			BinarySHA256:  executableSHA256Prefix()})
+		up := `{"state":"awaiting-restart","target_version":"0.1.1"}`
+		if err := os.WriteFile(filepath.Join(dir, "upgrade.json"), []byte(up), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := newTestRunner(t, dir, store, nil)
+		got := r.checkStartup()
+		if got.Status != StatusWarn || !strings.Contains(got.Detail, "restart pending: upgrade to 0.1.1") {
+			t.Fatalf("checkStartup = %q (%s), want warn with staged upgrade", got.Status, got.Detail)
 		}
 	})
 }

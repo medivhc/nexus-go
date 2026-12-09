@@ -860,6 +860,12 @@ type Syncer struct {
 	// SelfKey signs the announcement; without it no announce is sent.
 	AdvertiseAddrs []netip.AddrPort
 	SelfKey        ed25519.PrivateKey
+	// SelfDesc, when set, is this daemon's self-description
+	// (version, caps, machine id — R148). maybeAnnounce sends it
+	// with the addresses (op 0x0A, falling back to op 0x09 on an
+	// older manager), so a version upgrade or a capability change
+	// converges the same way a listen-port change does.
+	SelfDesc SelfDesc
 
 	mu        sync.Mutex
 	status    SyncStatus
@@ -992,12 +998,13 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 	}
 }
 
-// maybeAnnounce re-advertises this device's listen addresses to the
-// manager when the freshly pulled roster still shows different ones
-// for this device (see Syncer.AdvertiseAddrs). Best-effort: a
-// failure is logged and retried after the next successful pull, and
-// the manager device never announces (its own entry is fixed by
-// RefreshOwnEntry at daemon start).
+// maybeAnnounce re-advertises this device's listen addresses (and,
+// when SelfDesc is set, its self-description) to the manager when
+// the freshly pulled roster still shows different ones for this
+// device (see Syncer.AdvertiseAddrs). Best-effort: a failure is
+// logged and retried after the next successful pull, and the manager
+// device never announces (its own entry is fixed by RefreshOwnEntry
+// at daemon start).
 func (s *Syncer) maybeAnnounce(ctx context.Context) {
 	if len(s.AdvertiseAddrs) == 0 || s.SelfKey == nil {
 		return
@@ -1013,7 +1020,13 @@ func (s *Syncer) maybeAnnounce(ctx context.Context) {
 		if d.PeerID != s.Self {
 			continue
 		}
-		if addrsEqual(d.Addrs, s.AdvertiseAddrs) {
+		// A zero SelfDesc (version "") means "addresses only": an
+		// unset descriptor must not keep the entry looking stale.
+		stale := !addrsEqual(d.Addrs, s.AdvertiseAddrs)
+		if s.SelfDesc.Version != "" && !selfDescEqual(d, s.SelfDesc) {
+			stale = true
+		}
+		if !stale {
 			return
 		}
 		ms, ok := s.Store.(ManagerSource)
@@ -1024,12 +1037,16 @@ func (s *Syncer) maybeAnnounce(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		version, err := AnnounceAddrs(ctx, s.Transport, s.Pool, rec.Peer, ResolveManagerAddrs(s.Store, rec), s.AdvertiseAddrs, s.Self, s.SelfKey)
+		version, selfApplied, err := AnnounceSelfOrAddrs(ctx, s.Transport, s.Pool, rec.Peer, ResolveManagerAddrs(s.Store, rec), s.AdvertiseAddrs, s.SelfDesc, s.Self, s.SelfKey)
 		if err != nil {
-			s.logf("announce-addrs failed (keeping last known roster): %v", err)
+			s.logf("announce-self failed (keeping last known roster): %v", err)
 			return
 		}
-		s.logf("announce-addrs: manager updated roster to version %d", version)
+		if selfApplied {
+			s.logf("announce-self: manager updated roster to version %d", version)
+		} else {
+			s.logf("announce-addrs (manager predates self-announce): manager updated roster to version %d", version)
+		}
 		s.Trigger() // pull the corrected roster promptly
 		return
 	}

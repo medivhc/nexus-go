@@ -27,10 +27,13 @@ const (
 // Control and join payloads reuse the NodeService messages from node.proto;
 // this file only holds messages with no Connect equivalent.
 type Handshake struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Caps          map[string]string      `protobuf:"bytes,1,rep,name=caps,proto3" json:"caps,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // G02 capability set
-	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`                                                                     // software version, e.g. "0.1.0"
-	DeviceName    string                 `protobuf:"bytes,3,opt,name=device_name,json=deviceName,proto3" json:"device_name,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Caps       map[string]string      `protobuf:"bytes,1,rep,name=caps,proto3" json:"caps,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // G02 capability set
+	Version    string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`                                                                     // software version, e.g. "0.1.0"
+	DeviceName string                 `protobuf:"bytes,3,opt,name=device_name,json=deviceName,proto3" json:"device_name,omitempty"`
+	// machine_id is the stable per-machine identifier (R148): the
+	// same value the roster entry carries. Empty from older binaries.
+	MachineId     string `protobuf:"bytes,4,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -82,6 +85,13 @@ func (x *Handshake) GetVersion() string {
 func (x *Handshake) GetDeviceName() string {
 	if x != nil {
 		return x.DeviceName
+	}
+	return ""
+}
+
+func (x *Handshake) GetMachineId() string {
+	if x != nil {
+		return x.MachineId
 	}
 	return ""
 }
@@ -145,12 +155,14 @@ var File_nexus_v1_wire_proto protoreflect.FileDescriptor
 
 const file_nexus_v1_wire_proto_rawDesc = "" +
 	"\n" +
-	"\x13nexus/v1/wire.proto\x12\bnexus.v1\"\xb2\x01\n" +
+	"\x13nexus/v1/wire.proto\x12\bnexus.v1\"\xd1\x01\n" +
 	"\tHandshake\x121\n" +
 	"\x04caps\x18\x01 \x03(\v2\x1d.nexus.v1.Handshake.CapsEntryR\x04caps\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1f\n" +
 	"\vdevice_name\x18\x03 \x01(\tR\n" +
-	"deviceName\x1a7\n" +
+	"deviceName\x12\x1d\n" +
+	"\n" +
+	"machine_id\x18\x04 \x01(\tR\tmachineId\x1a7\n" +
 	"\tCapsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"L\n" +
