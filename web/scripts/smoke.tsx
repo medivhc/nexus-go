@@ -143,8 +143,8 @@ async function main(): Promise<void> {
   await sleep(2500);
   expectContains("terminal", [
     "新建会话",
-    "本页会话",
-    "只列出本标签页创建的会话",
+    "服务端会话",
+    "列出服务端全部会话",
   ]);
 
   window.location.hash = "#/network";

@@ -8,13 +8,13 @@
 // re-attaches with backoff and the server replays the scrollback,
 // so a network drop looks like a pause, not a lost session.
 //
-// Listing limit (honest): TerminalService has no ListSessions RPC,
-// so this page lists only the sessions this tab created, plus any
-// session id typed in for attach. A ListSessions RPC is proposed
-// to the coordinator in I5-fix-c2.md (proto change, needs approval);
-// until then the server-side list stays a CLI matter
-// (`nexus` lists sessions from the daemon's sessions.json).
+// Listing (I5-C2b, R156): the sidebar lists every session the
+// daemon knows via TerminalService.ListSessions — local and remote,
+// attached or detached, live or dead — not just the ones this tab
+// created. Attach by id still works for a session that has not
+// appeared in the list yet (the list refreshes after attach).
 import { useCallback, useEffect, useRef, useState } from "react";
+import { TerminalSession } from "../gen/nexus/v1/terminal_pb.js";
 import { useApi } from "../api/context.js";
 import {
   Chip,
@@ -32,12 +32,18 @@ import type { TerminalAttach } from "../api/types.js";
 
 const MAX_BUFFER = 200 * 1024;
 
-type TabSession = {
-  id: string;
-  device: string;
-  command: string;
-  createdAt: number;
-};
+function stateLabel(state: string): string {
+  switch (state) {
+    case "attached":
+      return "已附着";
+    case "detached":
+      return "已分离";
+    case "dead":
+      return "已结束";
+    default:
+      return state || "未知";
+  }
+}
 
 type ConnState =
   | { kind: "idle" }
@@ -66,7 +72,6 @@ function connLabel(s: ConnState): { text: string; tone: "green" | "amber" | "red
 
 export function Terminal() {
   const { api, mode } = useApi();
-  const [sessions, setSessions] = useState<TabSession[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   // Preselect the device from #/terminal?device=<name> (the Devices
   // page's "打开终端" link).
@@ -86,6 +91,10 @@ export function Terminal() {
 
   const devicesLoad = useLoad(() => api.listDevices(), [api]);
   const devices = devicesLoad.data?.devices ?? [];
+  // Server-side session list (ListSessions): every session the
+  // daemon knows, refreshed after create/close/attach-by-id.
+  const sessionsLoad = useLoad(() => api.listSessions(), [api]);
+  const sessions = sessionsLoad.data ?? [];
   const attachRef = useRef<TerminalAttach | null>(null);
   const genRef = useRef(0);
   const outputRef = useRef<HTMLPreElement | null>(null);
@@ -195,13 +204,7 @@ export function Terminal() {
       const target = device || devices.find((d) => d.online)?.name || "";
       if (!target) throw new Error("没有可用的设备：请先在设备页加入一台设备");
       const id = await api.openSession(target, command.trim());
-      const tab: TabSession = {
-        id,
-        device: target,
-        command: command.trim() || "shell",
-        createdAt: Date.now(),
-      };
-      setSessions((prev) => [tab, ...prev]);
+      sessionsLoad.retry();
       setActiveId(id);
     } catch (e) {
       setError(errMsg(e));
@@ -218,7 +221,7 @@ export function Terminal() {
       detach();
       setActiveId(null);
       await api.closeSession(id, kill);
-      setSessions((prev) => prev.filter((s) => s.id !== id));
+      sessionsLoad.retry();
     } catch (e) {
       setError(errMsg(e));
     }
@@ -230,7 +233,13 @@ export function Terminal() {
   };
 
   const status = connLabel(conn);
-  const active = sessions.find((s) => s.id === activeId) ?? null;
+  // The active session may not be in the list yet (attached by id
+  // before the next refresh): render a placeholder row for it.
+  const active =
+    sessions.find((s) => s.sessionId === activeId) ??
+    (activeId
+      ? new TerminalSession({ sessionId: activeId, device: "?", command: "?" })
+      : null);
 
   return (
     <div className="space-y-4">
@@ -271,18 +280,14 @@ export function Terminal() {
             onClick={() => {
               const id = attachId.trim();
               if (!id) return;
-              setSessions((prev) =>
-                prev.some((s) => s.id === id)
-                  ? prev
-                  : [{ id, device: "?", command: "?", createdAt: Date.now() }, ...prev],
-              );
+              sessionsLoad.retry();
               setActiveId(id);
             }}
           >
             附着
           </GhostButton>
           <span className="text-xs text-slate-500">
-            只列出本标签页创建的会话；服务端会话列表需 ListSessions RPC（proto 提案，见报告）。
+            列出服务端全部会话（含其他标签页与 nexus ssh 创建的）；也可按 ID 附着未列出的会话。
           </span>
         </div>
         {error && (
@@ -294,28 +299,37 @@ export function Terminal() {
 
       <div className="flex gap-4">
         <GlassCard className="w-64 shrink-0">
-          <div className="px-4 pt-4 pb-2 text-sm font-semibold text-slate-200">
-            本页会话
+          <div className="flex items-center justify-between px-4 pt-4 pb-2">
+            <span className="text-sm font-semibold text-slate-200">服务端会话</span>
+            <GhostButton onClick={() => sessionsLoad.retry()}>刷新</GhostButton>
           </div>
-          {sessions.length === 0 ? (
+          {sessionsLoad.loading ? (
+            <div className="py-8 text-center">
+              <Spinner />
+            </div>
+          ) : sessionsLoad.error ? (
+            <div className="px-4 pb-4">
+              <ErrorBox message={sessionsLoad.error} onRetry={sessionsLoad.retry} />
+            </div>
+          ) : sessions.length === 0 ? (
             <div className="px-4 pb-4">
               <EmptyState text="还没有会话：新建一个，或附着已知会话 ID" />
             </div>
           ) : (
             <ul className="divide-y divide-white/5 pb-2">
               {sessions.map((s) => (
-                <li key={s.id}>
+                <li key={s.sessionId}>
                   <button
-                    onClick={() => setActiveId(s.id)}
+                    onClick={() => setActiveId(s.sessionId)}
                     className={`block w-full px-4 py-3 text-left hover:bg-white/5 ${
-                      s.id === activeId ? "bg-sky-400/10" : ""
+                      s.sessionId === activeId ? "bg-sky-400/10" : ""
                     }`}
                   >
                     <span className="block truncate font-mono text-[13px] text-slate-100">
-                      {s.id}
+                      {s.sessionId}
                     </span>
                     <span className="block text-xs text-slate-500">
-                      {s.device} · {s.command}
+                      {s.device} · {s.command || "shell"} · {stateLabel(s.state)}
                     </span>
                   </button>
                 </li>
@@ -327,7 +341,7 @@ export function Terminal() {
         <GlassCard className="min-w-0 flex-1">
           <div className="flex items-center justify-between px-5 pt-4 pb-2">
             <h2 className="text-[17px] font-semibold text-slate-100">
-              {active ? `${active.device} · ${active.id}` : "终端"}
+              {active ? `${active.device} · ${active.sessionId}` : "终端"}
             </h2>
             <span className="flex items-center gap-3">
               <Chip tone={status.tone}>{status.text}</Chip>

@@ -1105,6 +1105,39 @@
         ]
       }
     },
+    "/nexus.v1.TerminalService/ListSessions": {
+      "post": {
+        "summary": "ListSessions lists every session the daemon knows (I5-C2b,\nR156): local and remote, attached or detached, live or dead.\nIt carries no scrollback — Attach replays that on demand.",
+        "operationId": "TerminalService_ListSessions",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListSessionsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListSessionsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
     "/nexus.v1.TerminalService/OpenSession": {
       "post": {
         "summary": "OpenSession starts a persistent session on a device.",
@@ -1918,6 +1951,21 @@
         }
       }
     },
+    "v1ListSessionsRequest": {
+      "type": "object"
+    },
+    "v1ListSessionsResponse": {
+      "type": "object",
+      "properties": {
+        "sessions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TerminalSession"
+          }
+        }
+      }
+    },
     "v1OpenSessionRequest": {
       "type": "object",
       "properties": {
@@ -2235,6 +2283,10 @@
         },
         "health": {
           "$ref": "#/definitions/v1Health"
+        },
+        "group": {
+          "type": "string",
+          "description": "group is the R159 port-group label (I5-C2b): services published\nwith the same group belong to one multi-port group (e.g. a\ndev-stack's http + api + db ports), listed and revoked together.\nEmpty means ungrouped. It is a publish attribute, not a\npermission: a group grants nothing by itself."
         }
       },
       "description": "Service is a published service, addressed as \u003cservice\u003e.\u003cdevice\u003e.internal."
@@ -2356,6 +2408,42 @@
           "$ref": "#/definitions/v1TaskEvent"
         }
       }
+    },
+    "v1TerminalSession": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "cols": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "rows": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "createdAtUnix": {
+          "type": "string",
+          "format": "int64"
+        },
+        "remote": {
+          "type": "boolean"
+        },
+        "ownerPeer": {
+          "type": "string"
+        }
+      },
+      "description": "TerminalSession is one row of ListSessions: the daemon-side\nrecord, without scrollback (Attach replays that). state is one\nof attached | detached | dead; created_at_unix is seconds since\nthe Unix epoch; owner_peer is the hex PeerID of the device that\nopened the session (empty when unknown)."
     }
   }
 }

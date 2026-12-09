@@ -27,10 +27,10 @@ import {
   Rule,
   RuleAction,
 } from "../gen/nexus/v1/routing_pb.js";
+import { TerminalSession } from "../gen/nexus/v1/terminal_pb.js";
 import type {
   Api,
   DoctorReport,
-  GroupedService,
   InviteResult,
   NetworkInfo,
   PasskeyInfo,
@@ -80,6 +80,7 @@ function service(
   proto: string,
   port: number,
   health: Health,
+  group = "",
 ): Service {
   return new Service({
     name: `${name}.${deviceName.toLowerCase()}.internal`,
@@ -87,6 +88,7 @@ function service(
     proto,
     port,
     health,
+    group,
   });
 }
 
@@ -160,8 +162,8 @@ const DEFAULT_DEVICES: Device[] = [
 ];
 
 const DEFAULT_SERVICES: Service[] = [
-  service("code-server", "xc-pc-linux", "http", 8443, Health.OK),
-  service("PostgreSQL", "xc-pc-linux", "tcp", 5432, Health.OK),
+  service("code-server", "xc-pc-linux", "http", 8443, Health.OK, "dev-stack"),
+  service("PostgreSQL", "xc-pc-linux", "tcp", 5432, Health.OK, "dev-stack"),
   service("ollama", "xc-pc-linux", "tcp", 11434, Health.UNKNOWN),
   service("Immich 相册", "NU-SH-1217", "http", 2283, Health.OK),
   service("jellyfin", "NU-SH-1217", "http", 8096, Health.OK),
@@ -648,7 +650,10 @@ export class MockApi implements Api {
   // real daemon. Sessions live only in this page's memory, like the
   // real ones live in the daemon.
 
-  private mockSessions = new Map<string, { device: string; command: string }>();
+  private mockSessions = new Map<
+    string,
+    { device: string; command: string; createdAtUnix: number }
+  >();
   private mockSessionSeq = 0;
   private mockPasskeys: PasskeyInfo[] = [
     {
@@ -659,22 +664,38 @@ export class MockApi implements Api {
       createdUnix: BigInt(Math.floor(Date.now() / 1000) - 86400 * 30),
     },
   ];
-  private mockGroups = new Map<string, string>([
-    ["code-server.xc-pc-linux.internal", "dev-stack"],
-    ["PostgreSQL.xc-pc-linux.internal", "dev-stack"],
-  ]);
 
   async openSession(device: string, command: string): Promise<string> {
     await this.lag();
     this.mockSessionSeq += 1;
     const id = `mock-session-${this.mockSessionSeq}`;
-    this.mockSessions.set(id, { device, command });
+    this.mockSessions.set(id, {
+      device,
+      command,
+      createdAtUnix: Math.floor(Date.now() / 1000),
+    });
     return id;
   }
 
   async closeSession(sessionId: string, _kill: boolean): Promise<void> {
     await this.lag();
     this.mockSessions.delete(sessionId);
+  }
+
+  async listSessions(): Promise<TerminalSession[]> {
+    await this.lag();
+    return [...this.mockSessions.entries()].map(
+      ([sessionId, s]) =>
+        new TerminalSession({
+          sessionId,
+          device: s.device,
+          command: s.command || "shell",
+          state: "detached",
+          cols: 120,
+          rows: 30,
+          createdAtUnix: BigInt(s.createdAtUnix),
+        }),
+    );
   }
 
   attachSession(
@@ -776,23 +797,6 @@ export class MockApi implements Api {
       tunOk: null,
       tunError: "TUN 未启用（mock 演示）",
     };
-  }
-
-  async listGroupedServices(): Promise<GroupedService[]> {
-    await this.lag();
-    return this.services.map((s) => ({
-      name: s.name,
-      device: s.device,
-      proto: s.proto,
-      port: s.port,
-      health: String(s.health),
-      group: this.mockGroups.get(s.name) ?? "",
-    }));
-  }
-
-  async publishGroupedService(service: Service, group: string): Promise<void> {
-    await this.publishService(service);
-    this.mockGroups.set(service.name, group);
   }
 
   serviceProxyUrl(_name: string, _path = "/"): string | null {

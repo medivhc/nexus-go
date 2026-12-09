@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { AttachRequest, AttachResponse, CloseSessionRequest, CloseSessionResponse, ExecRequest, ExecResponse, ExecStreamRequest, ExecStreamResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse } from "./terminal_pb.js";
+import { AttachRequest, AttachResponse, CloseSessionRequest, CloseSessionResponse, ExecRequest, ExecResponse, ExecStreamRequest, ExecStreamResponse, ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse } from "./terminal_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -91,6 +91,19 @@ export const TerminalService = {
       name: "Resize",
       I: ResizeRequest,
       O: ResizeResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * ListSessions lists every session the daemon knows (I5-C2b,
+     * R156): local and remote, attached or detached, live or dead.
+     * It carries no scrollback — Attach replays that on demand.
+     *
+     * @generated from rpc nexus.v1.TerminalService.ListSessions
+     */
+    listSessions: {
+      name: "ListSessions",
+      I: ListSessionsRequest,
+      O: ListSessionsResponse,
       kind: MethodKind.Unary,
     },
   }

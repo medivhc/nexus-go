@@ -9,7 +9,8 @@
 //     ListRules (summary + link to the Rules page, which owns
 //     editing). 内部 DNS: the .internal naming rule, with this
 //     network's device addresses as live examples (R159).
-//   - 服务组: GET /web/services (R159 groups).
+//   - 服务组: DirectoryService.ListServices (R159 groups travel
+//     in the proto Service message since I5-C2b).
 import { useMemo } from "react";
 import { useApi } from "../api/context.js";
 import {
@@ -39,7 +40,10 @@ export function Network() {
   const relaysLoad = useLoad(() => api.listRelays(), [api]);
   const rulesLoad = useLoad(() => api.listRules(), [api]);
   const devicesLoad = useLoad(() => api.listDevices(), [api]);
-  const groupsLoad = useLoad(() => api.listGroupedServices(), [api]);
+  // R159 port groups (I5-C2b): the proto Service carries the group,
+  // so the group summary derives from the local RPC list, not
+  // /web/services.
+  const groupsLoad = useLoad(() => api.listServices(), [api]);
 
   const net = netLoad.data;
   const groups = useMemo(() => {

@@ -65,9 +65,10 @@ const SessionTokenHeader = "X-Nexus-Web-Session"
 const SessionCookieName = "nexus-web-session"
 
 // ServiceInfo is one published service as the web plane sees it. It
-// mirrors core.Service plus the R159 publish group, which the frozen
-// proto Service message cannot carry (see the proto proposal in
-// I5-fix-c2.md); the console reads groups through /web/services.
+// mirrors core.Service plus the R159 publish group. Since I5-C2b the
+// proto Service message also carries group, so /web/services is a
+// compatibility endpoint — the console reads groups through the RPC
+// list calls instead.
 type ServiceInfo struct {
 	Name   string `json:"name"`
 	Device string `json:"device"`

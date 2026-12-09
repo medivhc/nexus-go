@@ -346,6 +346,71 @@ func TestRoutingServiceExplainRouteApp(t *testing.T) {
 // TestDirectoryServiceListAllServices: the P-R1 RPC lists the local
 // service and names the unreached member instead of failing (no
 // RemoteLister in this test server, so the member is unreachable).
+func TestDirectoryServiceGroupRoundTrip(t *testing.T) {
+	e := testEngine(t)
+	dir, _ := testServer(t, e)
+	ctx := context.Background()
+
+	// Publish probes the port, so hold listeners open first.
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { ln1.Close() })
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { ln2.Close() })
+	p1 := ln1.Addr().(*net.TCPAddr).Port
+	p2 := ln2.Addr().(*net.TCPAddr).Port
+
+	// A grouped publish travels through the proto Service message
+	// (I5-C2b): PublishService -> ListServices and ListAllServices
+	// must both carry the group back.
+	if _, err := dir.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
+		Service: &nexusv1.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: int32(p1), Group: "dev-stack"},
+	})); err != nil {
+		t.Fatalf("PublishService grouped: %v", err)
+	}
+	if _, err := dir.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
+		Service: &nexusv1.Service{Name: "web.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: int32(p2)},
+	})); err != nil {
+		t.Fatalf("PublishService ungrouped: %v", err)
+	}
+	list, err := dir.ListServices(ctx, connect.NewRequest(&nexusv1.ListServicesRequest{}))
+	if err != nil {
+		t.Fatalf("ListServices: %v", err)
+	}
+	groups := map[string]string{}
+	for _, s := range list.Msg.GetServices() {
+		groups[s.GetName()] = s.GetGroup()
+	}
+	if groups["code-server.xc-pc-linux.internal"] != "dev-stack" {
+		t.Errorf("ListServices group for code-server = %q, want %q", groups["code-server.xc-pc-linux.internal"], "dev-stack")
+	}
+	if groups["web.xc-pc-linux.internal"] != "" {
+		t.Errorf("ListServices group for web = %q, want empty", groups["web.xc-pc-linux.internal"])
+	}
+	all, err := dir.ListAllServices(ctx, connect.NewRequest(&nexusv1.ListAllServicesRequest{}))
+	if err != nil {
+		t.Fatalf("ListAllServices: %v", err)
+	}
+	groups = map[string]string{}
+	for _, s := range all.Msg.GetServices() {
+		groups[s.GetName()] = s.GetGroup()
+	}
+	if groups["code-server.xc-pc-linux.internal"] != "dev-stack" {
+		t.Errorf("ListAllServices group for code-server = %q, want %q", groups["code-server.xc-pc-linux.internal"], "dev-stack")
+	}
+	// An invalid group label is rejected, not silently dropped.
+	if _, err := dir.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
+		Service: &nexusv1.Service{Name: "bad.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: int32(p2), Group: "Dev_Stack"},
+	})); err == nil {
+		t.Errorf("PublishService with group %q succeeded, want an error", "Dev_Stack")
+	}
+}
+
 func TestDirectoryServiceListAllServices(t *testing.T) {
 	e := testEngine(t)
 	dir, _ := testServer(t, e)

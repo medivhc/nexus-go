@@ -31,6 +31,10 @@ service TerminalService {
   rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
   // Resize changes a session's terminal size.
   rpc Resize(ResizeRequest) returns (ResizeResponse);
+  // ListSessions lists every session the daemon knows (I5-C2b,
+  // R156): local and remote, attached or detached, live or dead.
+  // It carries no scrollback — Attach replays that on demand.
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
 }
 
 message OpenSessionRequest {
@@ -111,6 +115,29 @@ message CloseSessionRequest {
 }
 
 message CloseSessionResponse {}
+
+message ListSessionsRequest {}
+
+// TerminalSession is one row of ListSessions: the daemon-side
+// record, without scrollback (Attach replays that). state is one
+// of attached | detached | dead; created_at_unix is seconds since
+// the Unix epoch; owner_peer is the hex PeerID of the device that
+// opened the session (empty when unknown).
+message TerminalSession {
+  string session_id = 1;
+  string device = 2;
+  string command = 3;
+  string state = 4;
+  int32 cols = 5;
+  int32 rows = 6;
+  int64 created_at_unix = 7;
+  bool remote = 8;
+  string owner_peer = 9;
+}
+
+message ListSessionsResponse {
+  repeated TerminalSession sessions = 1;
+}
 
 message ResizeRequest {
   string session_id = 1;

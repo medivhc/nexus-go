@@ -165,14 +165,11 @@ export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; 
         device: device.trim(),
         proto,
         port: portNum,
+        // R159: the group travels in the proto Service message
+        // (I5-C2b); empty means ungrouped.
+        group: group.trim().toLowerCase(),
       });
-      // R159: a group goes through /web/services (the frozen proto
-      // Service has no group field); ungrouped keeps the RPC path.
-      if (group.trim()) {
-        await api.publishGroupedService(svc, group.trim().toLowerCase());
-      } else {
-        await api.publishService(svc);
-      }
+      await api.publishService(svc);
       onDone();
       onClose();
     } catch (e) {

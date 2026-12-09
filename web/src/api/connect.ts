@@ -53,6 +53,7 @@ import {
 import {
   AttachRequest,
   CloseSessionRequest,
+  ListSessionsRequest,
   OpenSessionRequest,
 } from "../gen/nexus/v1/terminal_pb.js";
 import {
@@ -65,7 +66,6 @@ import type { Rule } from "../gen/nexus/v1/routing_pb.js";
 import type {
   Api,
   DoctorReport,
-  GroupedService,
   InviteResult,
   NetworkInfo,
   PasskeyInfo,
@@ -373,6 +373,13 @@ export class ConnectApi implements Api {
     );
   }
 
+  async listSessions() {
+    const res = await this.terminal.listSessions(
+      new ListSessionsRequest({}),
+    );
+    return res.sessions;
+  }
+
   attachSession(sessionId: string, cb: TerminalCallbacks): TerminalAttach {
     // Bidi stream: a push queue feeds the request generator; an
     // AbortController ends the call when the user detaches (R30:
@@ -635,27 +642,6 @@ export class ConnectApi implements Api {
       tunOk: b.tun_ok ?? null,
       tunError: b.tun_error ?? "",
     };
-  }
-
-  async listGroupedServices(): Promise<GroupedService[]> {
-    const body = (await this.webFetch("/web/services")) as {
-      services?: GroupedService[];
-    };
-    return body.services ?? [];
-  }
-
-  async publishGroupedService(service: Service, group: string): Promise<void> {
-    await this.webFetch("/web/services/publish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: service.name,
-        device: service.device,
-        proto: service.proto,
-        port: service.port,
-        group,
-      }),
-    });
   }
 
   serviceProxyUrl(name: string, path = "/"): string | null {

@@ -662,6 +662,199 @@ func (*CloseSessionResponse) Descriptor() ([]byte, []int) {
 	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{9}
 }
 
+type ListSessionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionsRequest) Reset() {
+	*x = ListSessionsRequest{}
+	mi := &file_nexus_v1_terminal_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionsRequest) ProtoMessage() {}
+
+func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_terminal_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionsRequest.ProtoReflect.Descriptor instead.
+func (*ListSessionsRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{10}
+}
+
+// TerminalSession is one row of ListSessions: the daemon-side
+// record, without scrollback (Attach replays that). state is one
+// of attached | detached | dead; created_at_unix is seconds since
+// the Unix epoch; owner_peer is the hex PeerID of the device that
+// opened the session (empty when unknown).
+type TerminalSession struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Device        string                 `protobuf:"bytes,2,opt,name=device,proto3" json:"device,omitempty"`
+	Command       string                 `protobuf:"bytes,3,opt,name=command,proto3" json:"command,omitempty"`
+	State         string                 `protobuf:"bytes,4,opt,name=state,proto3" json:"state,omitempty"`
+	Cols          int32                  `protobuf:"varint,5,opt,name=cols,proto3" json:"cols,omitempty"`
+	Rows          int32                  `protobuf:"varint,6,opt,name=rows,proto3" json:"rows,omitempty"`
+	CreatedAtUnix int64                  `protobuf:"varint,7,opt,name=created_at_unix,json=createdAtUnix,proto3" json:"created_at_unix,omitempty"`
+	Remote        bool                   `protobuf:"varint,8,opt,name=remote,proto3" json:"remote,omitempty"`
+	OwnerPeer     string                 `protobuf:"bytes,9,opt,name=owner_peer,json=ownerPeer,proto3" json:"owner_peer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TerminalSession) Reset() {
+	*x = TerminalSession{}
+	mi := &file_nexus_v1_terminal_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TerminalSession) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TerminalSession) ProtoMessage() {}
+
+func (x *TerminalSession) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_terminal_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TerminalSession.ProtoReflect.Descriptor instead.
+func (*TerminalSession) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TerminalSession) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *TerminalSession) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *TerminalSession) GetCommand() string {
+	if x != nil {
+		return x.Command
+	}
+	return ""
+}
+
+func (x *TerminalSession) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *TerminalSession) GetCols() int32 {
+	if x != nil {
+		return x.Cols
+	}
+	return 0
+}
+
+func (x *TerminalSession) GetRows() int32 {
+	if x != nil {
+		return x.Rows
+	}
+	return 0
+}
+
+func (x *TerminalSession) GetCreatedAtUnix() int64 {
+	if x != nil {
+		return x.CreatedAtUnix
+	}
+	return 0
+}
+
+func (x *TerminalSession) GetRemote() bool {
+	if x != nil {
+		return x.Remote
+	}
+	return false
+}
+
+func (x *TerminalSession) GetOwnerPeer() string {
+	if x != nil {
+		return x.OwnerPeer
+	}
+	return ""
+}
+
+type ListSessionsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Sessions      []*TerminalSession     `protobuf:"bytes,1,rep,name=sessions,proto3" json:"sessions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSessionsResponse) Reset() {
+	*x = ListSessionsResponse{}
+	mi := &file_nexus_v1_terminal_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSessionsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSessionsResponse) ProtoMessage() {}
+
+func (x *ListSessionsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_terminal_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSessionsResponse.ProtoReflect.Descriptor instead.
+func (*ListSessionsResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListSessionsResponse) GetSessions() []*TerminalSession {
+	if x != nil {
+		return x.Sessions
+	}
+	return nil
+}
+
 type ResizeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -673,7 +866,7 @@ type ResizeRequest struct {
 
 func (x *ResizeRequest) Reset() {
 	*x = ResizeRequest{}
-	mi := &file_nexus_v1_terminal_proto_msgTypes[10]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -685,7 +878,7 @@ func (x *ResizeRequest) String() string {
 func (*ResizeRequest) ProtoMessage() {}
 
 func (x *ResizeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_terminal_proto_msgTypes[10]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -698,7 +891,7 @@ func (x *ResizeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizeRequest.ProtoReflect.Descriptor instead.
 func (*ResizeRequest) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{10}
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ResizeRequest) GetSessionId() string {
@@ -730,7 +923,7 @@ type ResizeResponse struct {
 
 func (x *ResizeResponse) Reset() {
 	*x = ResizeResponse{}
-	mi := &file_nexus_v1_terminal_proto_msgTypes[11]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -742,7 +935,7 @@ func (x *ResizeResponse) String() string {
 func (*ResizeResponse) ProtoMessage() {}
 
 func (x *ResizeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_terminal_proto_msgTypes[11]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -755,7 +948,7 @@ func (x *ResizeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizeResponse.ProtoReflect.Descriptor instead.
 func (*ResizeResponse) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{11}
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{14}
 }
 
 var File_nexus_v1_terminal_proto protoreflect.FileDescriptor
@@ -816,13 +1009,28 @@ const file_nexus_v1_terminal_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04kill\x18\x02 \x01(\bR\x04kill\"\x16\n" +
-	"\x14CloseSessionResponse\"V\n" +
+	"\x14CloseSessionResponse\"\x15\n" +
+	"\x13ListSessionsRequest\"\xff\x01\n" +
+	"\x0fTerminalSession\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x16\n" +
+	"\x06device\x18\x02 \x01(\tR\x06device\x12\x18\n" +
+	"\acommand\x18\x03 \x01(\tR\acommand\x12\x14\n" +
+	"\x05state\x18\x04 \x01(\tR\x05state\x12\x12\n" +
+	"\x04cols\x18\x05 \x01(\x05R\x04cols\x12\x12\n" +
+	"\x04rows\x18\x06 \x01(\x05R\x04rows\x12&\n" +
+	"\x0fcreated_at_unix\x18\a \x01(\x03R\rcreatedAtUnix\x12\x16\n" +
+	"\x06remote\x18\b \x01(\bR\x06remote\x12\x1d\n" +
+	"\n" +
+	"owner_peer\x18\t \x01(\tR\townerPeer\"M\n" +
+	"\x14ListSessionsResponse\x125\n" +
+	"\bsessions\x18\x01 \x03(\v2\x19.nexus.v1.TerminalSessionR\bsessions\"V\n" +
 	"\rResizeRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04cols\x18\x02 \x01(\x05R\x04cols\x12\x12\n" +
 	"\x04rows\x18\x03 \x01(\x05R\x04rows\"\x10\n" +
-	"\x0eResizeResponse2\xac\x03\n" +
+	"\x0eResizeResponse2\xfb\x03\n" +
 	"\x0fTerminalService\x12J\n" +
 	"\vOpenSession\x12\x1c.nexus.v1.OpenSessionRequest\x1a\x1d.nexus.v1.OpenSessionResponse\x12?\n" +
 	"\x06Attach\x12\x17.nexus.v1.AttachRequest\x1a\x18.nexus.v1.AttachResponse(\x010\x01\x125\n" +
@@ -830,7 +1038,8 @@ const file_nexus_v1_terminal_proto_rawDesc = "" +
 	"\n" +
 	"ExecStream\x12\x1b.nexus.v1.ExecStreamRequest\x1a\x1c.nexus.v1.ExecStreamResponse0\x01\x12M\n" +
 	"\fCloseSession\x12\x1d.nexus.v1.CloseSessionRequest\x1a\x1e.nexus.v1.CloseSessionResponse\x12;\n" +
-	"\x06Resize\x12\x17.nexus.v1.ResizeRequest\x1a\x18.nexus.v1.ResizeResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
+	"\x06Resize\x12\x17.nexus.v1.ResizeRequest\x1a\x18.nexus.v1.ResizeResponse\x12M\n" +
+	"\fListSessions\x12\x1d.nexus.v1.ListSessionsRequest\x1a\x1e.nexus.v1.ListSessionsResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
 
 var (
 	file_nexus_v1_terminal_proto_rawDescOnce sync.Once
@@ -844,7 +1053,7 @@ func file_nexus_v1_terminal_proto_rawDescGZIP() []byte {
 	return file_nexus_v1_terminal_proto_rawDescData
 }
 
-var file_nexus_v1_terminal_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_nexus_v1_terminal_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_nexus_v1_terminal_proto_goTypes = []any{
 	(*OpenSessionRequest)(nil),   // 0: nexus.v1.OpenSessionRequest
 	(*OpenSessionResponse)(nil),  // 1: nexus.v1.OpenSessionResponse
@@ -856,31 +1065,37 @@ var file_nexus_v1_terminal_proto_goTypes = []any{
 	(*ExecStreamResponse)(nil),   // 7: nexus.v1.ExecStreamResponse
 	(*CloseSessionRequest)(nil),  // 8: nexus.v1.CloseSessionRequest
 	(*CloseSessionResponse)(nil), // 9: nexus.v1.CloseSessionResponse
-	(*ResizeRequest)(nil),        // 10: nexus.v1.ResizeRequest
-	(*ResizeResponse)(nil),       // 11: nexus.v1.ResizeResponse
-	nil,                          // 12: nexus.v1.ExecRequest.EnvEntry
-	nil,                          // 13: nexus.v1.ExecStreamRequest.EnvEntry
+	(*ListSessionsRequest)(nil),  // 10: nexus.v1.ListSessionsRequest
+	(*TerminalSession)(nil),      // 11: nexus.v1.TerminalSession
+	(*ListSessionsResponse)(nil), // 12: nexus.v1.ListSessionsResponse
+	(*ResizeRequest)(nil),        // 13: nexus.v1.ResizeRequest
+	(*ResizeResponse)(nil),       // 14: nexus.v1.ResizeResponse
+	nil,                          // 15: nexus.v1.ExecRequest.EnvEntry
+	nil,                          // 16: nexus.v1.ExecStreamRequest.EnvEntry
 }
 var file_nexus_v1_terminal_proto_depIdxs = []int32{
-	12, // 0: nexus.v1.ExecRequest.env:type_name -> nexus.v1.ExecRequest.EnvEntry
-	13, // 1: nexus.v1.ExecStreamRequest.env:type_name -> nexus.v1.ExecStreamRequest.EnvEntry
-	0,  // 2: nexus.v1.TerminalService.OpenSession:input_type -> nexus.v1.OpenSessionRequest
-	2,  // 3: nexus.v1.TerminalService.Attach:input_type -> nexus.v1.AttachRequest
-	4,  // 4: nexus.v1.TerminalService.Exec:input_type -> nexus.v1.ExecRequest
-	6,  // 5: nexus.v1.TerminalService.ExecStream:input_type -> nexus.v1.ExecStreamRequest
-	8,  // 6: nexus.v1.TerminalService.CloseSession:input_type -> nexus.v1.CloseSessionRequest
-	10, // 7: nexus.v1.TerminalService.Resize:input_type -> nexus.v1.ResizeRequest
-	1,  // 8: nexus.v1.TerminalService.OpenSession:output_type -> nexus.v1.OpenSessionResponse
-	3,  // 9: nexus.v1.TerminalService.Attach:output_type -> nexus.v1.AttachResponse
-	5,  // 10: nexus.v1.TerminalService.Exec:output_type -> nexus.v1.ExecResponse
-	7,  // 11: nexus.v1.TerminalService.ExecStream:output_type -> nexus.v1.ExecStreamResponse
-	9,  // 12: nexus.v1.TerminalService.CloseSession:output_type -> nexus.v1.CloseSessionResponse
-	11, // 13: nexus.v1.TerminalService.Resize:output_type -> nexus.v1.ResizeResponse
-	8,  // [8:14] is the sub-list for method output_type
-	2,  // [2:8] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	15, // 0: nexus.v1.ExecRequest.env:type_name -> nexus.v1.ExecRequest.EnvEntry
+	16, // 1: nexus.v1.ExecStreamRequest.env:type_name -> nexus.v1.ExecStreamRequest.EnvEntry
+	11, // 2: nexus.v1.ListSessionsResponse.sessions:type_name -> nexus.v1.TerminalSession
+	0,  // 3: nexus.v1.TerminalService.OpenSession:input_type -> nexus.v1.OpenSessionRequest
+	2,  // 4: nexus.v1.TerminalService.Attach:input_type -> nexus.v1.AttachRequest
+	4,  // 5: nexus.v1.TerminalService.Exec:input_type -> nexus.v1.ExecRequest
+	6,  // 6: nexus.v1.TerminalService.ExecStream:input_type -> nexus.v1.ExecStreamRequest
+	8,  // 7: nexus.v1.TerminalService.CloseSession:input_type -> nexus.v1.CloseSessionRequest
+	13, // 8: nexus.v1.TerminalService.Resize:input_type -> nexus.v1.ResizeRequest
+	10, // 9: nexus.v1.TerminalService.ListSessions:input_type -> nexus.v1.ListSessionsRequest
+	1,  // 10: nexus.v1.TerminalService.OpenSession:output_type -> nexus.v1.OpenSessionResponse
+	3,  // 11: nexus.v1.TerminalService.Attach:output_type -> nexus.v1.AttachResponse
+	5,  // 12: nexus.v1.TerminalService.Exec:output_type -> nexus.v1.ExecResponse
+	7,  // 13: nexus.v1.TerminalService.ExecStream:output_type -> nexus.v1.ExecStreamResponse
+	9,  // 14: nexus.v1.TerminalService.CloseSession:output_type -> nexus.v1.CloseSessionResponse
+	14, // 15: nexus.v1.TerminalService.Resize:output_type -> nexus.v1.ResizeResponse
+	12, // 16: nexus.v1.TerminalService.ListSessions:output_type -> nexus.v1.ListSessionsResponse
+	10, // [10:17] is the sub-list for method output_type
+	3,  // [3:10] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_nexus_v1_terminal_proto_init() }
@@ -894,7 +1109,7 @@ func file_nexus_v1_terminal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nexus_v1_terminal_proto_rawDesc), len(file_nexus_v1_terminal_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

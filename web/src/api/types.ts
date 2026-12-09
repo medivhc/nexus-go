@@ -17,6 +17,7 @@ import type {
   RelayStatus,
   Rule,
 } from "../gen/nexus/v1/routing_pb.js";
+import type { TerminalSession } from "../gen/nexus/v1/terminal_pb.js";
 
 export interface RouteExplanation {
   destination: string;
@@ -101,16 +102,6 @@ export interface NetworkInfo {
   tunError: string;
 }
 
-/** One locally published service with its R159 group. */
-export interface GroupedService {
-  name: string;
-  device: string;
-  proto: string;
-  port: number;
-  health: string;
-  group: string;
-}
-
 export interface Api {
   listDevices(): Promise<{ devices: Device[]; rosterVersion: bigint }>;
   join(code: string, deviceName: string): Promise<{ devices: Device[] }>;
@@ -164,12 +155,19 @@ export interface Api {
   getReport(): Promise<DoctorReport>;
 
   // --- Web node (I5-C2, R28–R34/R69/R71/R156/R157/R159) ---
-  // All of these go through the daemon's plain-HTTP /web/* plane
-  // (no proto change); the mock implements them in-memory.
+  // Browser sessions, passkeys and network parameters go through
+  // the daemon's plain-HTTP /web/* plane; terminal sessions and
+  // service groups go through the proto RPCs (ListSessions and
+  // the Service.group field, I5-C2b). The mock implements them
+  // in-memory.
   /** Open a persistent terminal session on a device (R30). */
   openSession(device: string, command: string): Promise<string>;
   /** End a session (kill=true terminates its process group). */
   closeSession(sessionId: string, kill: boolean): Promise<void>;
+  /** Every session the daemon knows (I5-C2b, R156): local and
+   *  remote, attached or detached, live or dead — no scrollback
+   *  (Attach replays that). */
+  listSessions(): Promise<TerminalSession[]>;
   /** Attach to a session; returns the live attach handle. */
   attachSession(
     sessionId: string,
@@ -187,10 +185,6 @@ export interface Api {
   loginWithPasskey(): Promise<WebSessionInfo>;
   /** Daemon-side network parameters (R157). */
   networkInfo(): Promise<NetworkInfo>;
-  /** Local services with R159 groups. */
-  listGroupedServices(): Promise<GroupedService[]>;
-  /** Publish with a group (empty group = ungrouped). */
-  publishGroupedService(service: Service, group: string): Promise<void>;
   /** URL that opens a published service through the daemon's
    *  proxy in a new tab (R69/R71); null when the console cannot
    *  build one (mock mode). */

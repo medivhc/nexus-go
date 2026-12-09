@@ -77,10 +77,10 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
   `/svc/<服务名>` 打开（见下“网页节点平面”），无代理时（mock）
   复制 `<服务>.<设备>.internal:<端口>` 到剪贴板，不做假跳转
   （浏览器里 `.internal` 本来也解析不了）。
-- **终端页（I5-C2）**：`TerminalService.Attach` 流式会话；只列出本
-  标签页创建的会话（proto 无 `ListSessions`，见“proto 缺口”），
-  另可按会话 ID 附加；关闭标签页不结束会话，断网按 1s 起翻倍
-  （上限 30s）自动重连并重放 scrollback。
+- **终端页（I5-C2b）**：`TerminalService.Attach` 流式会话；侧栏经
+  `TerminalService.ListSessions` 列出服务端全部会话（含其他标签页
+  与 `nexus ssh` 创建的），另可按会话 ID 附加；关闭标签页不结束会
+  话，断网按 1s 起翻倍（上限 30s）自动重连并重放 scrollback。
 - **网络参数页（I5-C2）**：入口端口、监听与控制面、TUN、中继池、
   路由规则摘要、设备级 `.internal` 地址、多端口服务组；规则编辑与
   Vault 页仍在原页，不重做。
@@ -114,10 +114,14 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
 
 未闭合（I5-C2，已向协调者提案、待批）：
 
-4. 无 `TerminalService.ListSessions` RPC——终端页只列本页创建的会话
-   + 按 ID 附加；服务端 `terminal.Manager.List()` 已存在，属薄封装。
-5. proto `Service` 无 `group` 字段——多端口服务组目前只走 `/web/services`
-   （见下），RPC `ListAllServices` 不带组信息。
+（本轮 I5-C2b 已闭合，见下。）
+
+已闭合（I5-C2b）：`TerminalService.ListSessions` 已落地——终端页列出
+服务端全部会话（`terminal.Manager.List()` 的薄封装，不含 scrollback）；
+proto `Service` 增加 `group` 字段（R159）——多端口服务组经 RPC 走通，
+`nexus publish --group` / `nexus services --group` / `services --all`
+与控制台服务页、网络参数页三处一致。`/web/services` 仍保留作兼容
+端点，不再是组信息的唯一来源。
 
 ## 网页节点平面 `/web/*` 与 `/svc/*`（I5-C2，`internal/webnode`）
 
@@ -136,9 +140,11 @@ npm run livecheck -- http://127.0.0.1:<control-port>  # 生成客户端直连真
   SameSite=Lax）仅内存、单服务隔离；入站浏览器 cookie 剥离、后端
   `Set-Cookie` 重写（域 / 过期 / Secure 剥离、Path 限本服务）；WS 101
   透传、SSE / 大文件分块 Flush；UDP 服务 400、未知端口 502。
-- **分组与网络**：`GET /web/services`（含 `group`）、
+- **分组与网络**：`GET /web/services`（含 `group`，兼容端点）、
   `POST /web/services/publish|revoke`、`GET /web/network`（入口端口、
-  监听地址、TUN、中继池、规则摘要、服务组）。
+  监听地址、TUN、中继池、规则摘要、服务组）。组信息自 I5-C2b 起也
+  走 proto（`Service.group`）：控制台服务页与网络参数页的组卡片
+  由 `ListAllServices` / `ListServices` 派生，不再调 `/web/services`。
 - **CLI 对应**：`nexus open <服务> [路径]`（R69，打印代理 URL 并尽量
   打开浏览器）；`nexus publish --group <名>` / `nexus services --group <名>`。
 

@@ -542,6 +542,165 @@ export class CloseSessionResponse extends Message<CloseSessionResponse> {
 }
 
 /**
+ * @generated from message nexus.v1.ListSessionsRequest
+ */
+export class ListSessionsRequest extends Message<ListSessionsRequest> {
+  constructor(data?: PartialMessage<ListSessionsRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListSessionsRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListSessionsRequest {
+    return new ListSessionsRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListSessionsRequest {
+    return new ListSessionsRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListSessionsRequest {
+    return new ListSessionsRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListSessionsRequest | PlainMessage<ListSessionsRequest> | undefined, b: ListSessionsRequest | PlainMessage<ListSessionsRequest> | undefined): boolean {
+    return proto3.util.equals(ListSessionsRequest, a, b);
+  }
+}
+
+/**
+ * TerminalSession is one row of ListSessions: the daemon-side
+ * record, without scrollback (Attach replays that). state is one
+ * of attached | detached | dead; created_at_unix is seconds since
+ * the Unix epoch; owner_peer is the hex PeerID of the device that
+ * opened the session (empty when unknown).
+ *
+ * @generated from message nexus.v1.TerminalSession
+ */
+export class TerminalSession extends Message<TerminalSession> {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId = "";
+
+  /**
+   * @generated from field: string device = 2;
+   */
+  device = "";
+
+  /**
+   * @generated from field: string command = 3;
+   */
+  command = "";
+
+  /**
+   * @generated from field: string state = 4;
+   */
+  state = "";
+
+  /**
+   * @generated from field: int32 cols = 5;
+   */
+  cols = 0;
+
+  /**
+   * @generated from field: int32 rows = 6;
+   */
+  rows = 0;
+
+  /**
+   * @generated from field: int64 created_at_unix = 7;
+   */
+  createdAtUnix = protoInt64.zero;
+
+  /**
+   * @generated from field: bool remote = 8;
+   */
+  remote = false;
+
+  /**
+   * @generated from field: string owner_peer = 9;
+   */
+  ownerPeer = "";
+
+  constructor(data?: PartialMessage<TerminalSession>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.TerminalSession";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "session_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "device", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "command", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "state", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "cols", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 6, name: "rows", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 7, name: "created_at_unix", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 8, name: "remote", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 9, name: "owner_peer", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): TerminalSession {
+    return new TerminalSession().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): TerminalSession {
+    return new TerminalSession().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): TerminalSession {
+    return new TerminalSession().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: TerminalSession | PlainMessage<TerminalSession> | undefined, b: TerminalSession | PlainMessage<TerminalSession> | undefined): boolean {
+    return proto3.util.equals(TerminalSession, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.ListSessionsResponse
+ */
+export class ListSessionsResponse extends Message<ListSessionsResponse> {
+  /**
+   * @generated from field: repeated nexus.v1.TerminalSession sessions = 1;
+   */
+  sessions: TerminalSession[] = [];
+
+  constructor(data?: PartialMessage<ListSessionsResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListSessionsResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "sessions", kind: "message", T: TerminalSession, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListSessionsResponse {
+    return new ListSessionsResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListSessionsResponse {
+    return new ListSessionsResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListSessionsResponse {
+    return new ListSessionsResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListSessionsResponse | PlainMessage<ListSessionsResponse> | undefined, b: ListSessionsResponse | PlainMessage<ListSessionsResponse> | undefined): boolean {
+    return proto3.util.equals(ListSessionsResponse, a, b);
+  }
+}
+
+/**
  * @generated from message nexus.v1.ResizeRequest
  */
 export class ResizeRequest extends Message<ResizeRequest> {
