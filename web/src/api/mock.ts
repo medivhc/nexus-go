@@ -212,6 +212,7 @@ export class MockApi implements Api {
   private services: Service[];
   readonly relays: MockRelay[];
   private checks: CheckEvent[];
+  private secrets: Map<string, string>;
   private rosterVersion = 6n;
   private empty: boolean;
 
@@ -221,6 +222,15 @@ export class MockApi implements Api {
     this.services = this.empty ? [] : DEFAULT_SERVICES.map((s) => s);
     this.relays = this.empty ? [] : DEFAULT_RELAYS.map((r) => ({ ...r }));
     this.checks = this.empty ? [] : DEFAULT_CHECKS.map((c) => c);
+    // Demo vault entries (fake values, same shape as the real store).
+    this.secrets = new Map(
+      this.empty
+        ? []
+        : [
+            ["github-token", "ghp-demo-only-not-a-real-token"],
+            ["wifi-password", "demo-wifi-password"],
+          ],
+    );
   }
 
   private async lag(): Promise<void> {
@@ -357,6 +367,31 @@ export class MockApi implements Api {
     return [
       new Rule({ app: "", domain: "", cidr: "", priority: 0 }),
     ];
+  }
+
+  // Vault (M8, mock): same method shape as the live client. R145 is
+  // enforced server-side in production; the mock stores what it is
+  // given — the demo values above are fake by construction.
+  async listSecrets() {
+    await this.lag();
+    return [...this.secrets.keys()].sort();
+  }
+
+  async putSecret(name: string, secret: string) {
+    await this.lag();
+    if (!name.trim() || !secret) {
+      throw new ConnectError("名称与秘密值不能为空", Code.InvalidArgument);
+    }
+    this.secrets.set(name, secret);
+  }
+
+  async getSecret(name: string) {
+    await this.lag();
+    const value = this.secrets.get(name);
+    if (value === undefined) {
+      throw new ConnectError(`没有名为 ${name} 的秘密`, Code.NotFound);
+    }
+    return value;
   }
 
   async runChecks(

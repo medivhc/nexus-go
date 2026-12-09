@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
+	"github.com/medivhc/nexus-go/internal/vault"
 )
 
 func init() { Register("daemon", cmdDaemon) }
@@ -229,12 +231,39 @@ func cmdDaemon(args []string) error {
 			}
 		},
 	}
+	// M8 (Vault, I4): the local encrypted store + the syncer that
+	// carries secrets to the owner's other devices over their control
+	// planes (control.DialPeer). A local Put pushes out through the
+	// VaultService OnPut hook (registered with the control plane
+	// below); a roster change triggers a pull via OnRosterNotice.
+	// A vault that cannot initialise fails the daemon start: a
+	// state directory that cannot hold a key cannot hold daemon
+	// state either, so failing fast with a clear error beats
+	// serving a network whose Vault silently answers nothing.
+	vaultStore, err := vault.New(dir)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	vaultSyncer := &vault.Syncer{
+		Store:  store,
+		Vault:  vaultStore,
+		Self:   self,
+		Logger: logger,
+		DialPeer: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (vault.RemoteVault, func(), error) {
+			c, closeFn, err := control.DialPeer(ctx, adapted, peer, addrs)
+			if err != nil {
+				return nil, nil, err
+			}
+			return c.RemoteVault(), closeFn, nil
+		},
+	}
 	if rec, err := store.Manager(); err == nil {
 		srv.ManagerPeer = rec.Peer
 	}
 	srv.OnManagerConn = syncer.Trigger
 	srv.OnRosterNotice = func(version uint64) {
 		syncer.Trigger()
+		vaultSyncer.Trigger()
 	}
 	watcher := &relay.RosterWatcher{
 		Transport: adapted,
@@ -299,6 +328,22 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("doctor runner: %w", err)
 	}
 	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner))
+	// M8 (Vault, I4): the VaultService serves the local store; its
+	// OnPut hook pushes each stored secret to the owner's other
+	// devices (best-effort, in its own goroutine — a slow or offline
+	// peer must never stall the PutSecret response; the peer's
+	// periodic pull is the backstop).
+	vaultSvc := control.NewVaultService(vaultStore)
+	vaultSvc.OnPut = func(name string) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := vaultSyncer.PushSecret(ctx, name); err != nil {
+				logger.Printf("vault: push secret to peers failed: %v", err)
+			}
+		}()
+	}
+	ctrlSrv.RegisterVault(vaultSvc)
 	// Web console (M10, I3 integration): the daemon serves the built
 	// console at "/" on the loopback listener. Static files are not
 	// token-gated (see control.Server.SetConsoleHandler); every API
@@ -329,6 +374,9 @@ func cmdDaemon(args []string) error {
 	// returns elsewhere), so starting both unconditionally is safe.
 	go syncer.Run(ctx)
 	go watcher.Run(ctx)
+	// The vault syncer pulls on the same cadence (start + 5 minutes +
+	// trigger): secrets converge the same way the roster does.
+	go vaultSyncer.Run(ctx)
 
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)

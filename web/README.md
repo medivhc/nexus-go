@@ -1,7 +1,7 @@
 # Nexus Go 管理控制台（M10）
 
-Vite + TypeScript + React + Tailwind v4 + connect-es 生成客户端，四页 MVP：
-总览、设备、服务、路径（终端 / 规则 / Vault 不在 MVP，导航里置灰）。
+Vite + TypeScript + React + Tailwind v4 + connect-es 生成客户端，五页：
+总览、设备、服务、路径、Vault（I4 新增；终端 / 规则不在 MVP，导航里置灰）。
 设计稿正本：Stitch 四页 v2（`~/workspace/nexus-go-rewrite/stitch-*-v2.png`）
 + `design-review-1.md`（8 项修正已落地 v2 稿）。
 

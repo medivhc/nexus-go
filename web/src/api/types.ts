@@ -50,6 +50,10 @@ export interface Api {
   resolve(name: string): Promise<{ service: Service | undefined; paths: Path[] }>;
   explainRoute(dst: string): Promise<RouteExplanation>;
   listRules(): Promise<Rule[]>;
+  /** Vault (M8, R74): secret names only — values are fetched on demand. */
+  listSecrets(): Promise<string[]>;
+  putSecret(name: string, secret: string): Promise<void>;
+  getSecret(name: string): Promise<string>;
   /** Streams check events as they complete; resolves when the stream ends. */
   runChecks(
     includeRemote: boolean,
