@@ -21,6 +21,8 @@ No interop with the Rust nexus-next nodes or protocol.
 ```sh
 go build ./...
 go run ./tools   # layering check (core must not touch OS/net/clock)
+buf lint         # proto lint (CI runs this before codegen; never skip)
+buf generate     # regenerate gen/ + gen/openapi; must be zero-diff
 ```
 
 Status: scaffold (iteration I1 in progress). See `DESIGN.md` §7 for the
