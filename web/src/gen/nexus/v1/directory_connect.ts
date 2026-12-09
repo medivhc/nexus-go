@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { ListServicesRequest, ListServicesResponse, PublishServiceRequest, PublishServiceResponse, ResolveRequest, ResolveResponse, RevokeServiceRequest, RevokeServiceResponse } from "./directory_pb.js";
+import { ListAllServicesRequest, ListAllServicesResponse, ListServicesRequest, ListServicesResponse, PublishServiceRequest, PublishServiceResponse, ResolveRequest, ResolveResponse, RevokeServiceRequest, RevokeServiceResponse } from "./directory_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -24,6 +24,21 @@ export const DirectoryService = {
       name: "ListServices",
       I: ListServicesRequest,
       O: ListServicesResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * ListAllServices returns every published service in the network
+     * (P3, I4): the local registry plus a best-effort fan-out to roster
+     * members over the QUIC control plane. Members that cannot be
+     * reached are named in unreachable_devices instead of failing the
+     * call. ListServices keeps its local-only meaning.
+     *
+     * @generated from rpc nexus.v1.DirectoryService.ListAllServices
+     */
+    listAllServices: {
+      name: "ListAllServices",
+      I: ListAllServicesRequest,
+      O: ListAllServicesResponse,
       kind: MethodKind.Unary,
     },
     /**

@@ -11,7 +11,7 @@ import (
 
 // TestObserveEngineEvents (M12): Explain records a route decision,
 // Resolve records a DNS event, Publish records a service-health
-// event, and a refused SetRule records no rule change.
+// event, and a successful SetRule records one rule change.
 func TestObserveEngineEvents(t *testing.T) {
 	peer := testDevice(t, "nu-sh-1217", "10.144.144.66:4433")
 	s, self, _ := testStore(t, "xc-pc-linux", peer)
@@ -19,8 +19,14 @@ func TestObserveEngineEvents(t *testing.T) {
 	e := NewEngine(s.Dir(), s, self, nil)
 	e.Observe = rec
 
-	// Publish on a port with nothing listening: health unknown, but
-	// the probe still records reachability + latency (R119).
+	// Publish on a listening port: the app-layer probe passes
+	// (Publish refuses a port nothing listens on, 遗留 15) and
+	// records a service-health event with the measured latency (R119).
+	ln, err := net.Listen("tcp", "127.0.0.1:18991")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
 	if err := e.Publish(core.Service{Name: "demo.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18991}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -29,7 +35,7 @@ func TestObserveEngineEvents(t *testing.T) {
 		t.Fatalf("service-health events = %d, want 1", len(health))
 	}
 	hev := health[0].Event.(observe.ServiceHealthEvent)
-	if hev.Service != "demo.xc-pc-linux.internal" || hev.Health != "unknown" || hev.Port != 18991 {
+	if hev.Service != "demo.xc-pc-linux.internal" || hev.Health != "ok" || hev.Port != 18991 {
 		t.Fatalf("service-health event = %+v", hev)
 	}
 
@@ -71,13 +77,15 @@ func TestObserveEngineEvents(t *testing.T) {
 		t.Fatalf("route-decision events = %d, want 2 (Explain + ExplainProbed)", got)
 	}
 
-	// SetRule is refused in V1: no rule-change event is recorded for
-	// an attempt that did not apply.
-	if err := e.SetRule(Rule{Domain: "example.com", Action: ActionBlock, Priority: 10}); err == nil {
-		t.Fatal("SetRule succeeded, want the V1 refusal")
+	// SetRule applies in V1 (m5 rule engine): a successful
+	// application records exactly one rule-change event.
+	if v, err := e.SetRule(Rule{Domain: "example.com", Action: ActionBlock, Priority: 10}); err != nil {
+		t.Fatalf("SetRule: %v", err)
+	} else if v == 0 {
+		t.Fatalf("SetRule version = 0, want >= 1")
 	}
-	if got := len(rec.EventsOf("rule-change")); got != 0 {
-		t.Fatalf("rule-change events = %d, want 0 (refused, not applied)", got)
+	if got := len(rec.EventsOf("rule-change")); got != 1 {
+		t.Fatalf("rule-change events = %d, want 1 (applied, not attempted)", got)
 	}
 }
 

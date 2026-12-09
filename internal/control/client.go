@@ -14,6 +14,8 @@ import (
 	"connectrpc.com/connect"
 	"github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/relay"
+	"github.com/medivhc/nexus-go/internal/transport"
 	"golang.org/x/net/http2"
 )
 
@@ -143,6 +145,45 @@ func DialLocalWithToken(token string) (*Client, error) {
 		},
 	}
 	return NewClientWithToken("http://"+addr, &http.Client{Transport: tr}, token), nil
+}
+
+// DialRemoteConn builds a Client that talks to a peer daemon's
+// control plane over one QUIC connection (I4, 遗留 13 / P3). Each
+// HTTP connection the client opens becomes one 0x01 control stream
+// on conn: the kind byte is written first (the relay dispatcher
+// peeks the HTTP method byte after it), then raw HTTP/1.1. The
+// server side is control.Server.ServeStream (plain http.Server over
+// the stream, same mux as loopback). Unary RPCs work over HTTP/1.1;
+// server-streaming RPCs (Attach, RunChecks) also work — one stream
+// per HTTP connection, opened lazily by the transport, so concurrent
+// calls get concurrent streams.
+//
+// No loopback token is sent: the QUIC face never checks R158 (the
+// peer is authenticated by its TLS certificate, D4). Admission on
+// the far side is roster membership + revocation, enforced by the
+// relay dispatcher before ControlHTTP runs. The caller owns conn
+// and must close it when the client is done; closing conn aborts
+// in-flight calls. A relayed conn works too (the 0x01 stream rides
+// the relay frame like any other stream) — that is the HTTP-over-
+// QUIC-via-relay path (遗留 18, m6-multipath owns the relay side).
+func DialRemoteConn(conn relay.Conn) (*Client, error) {
+	if conn == nil {
+		return nil, errors.New("control: DialRemoteConn needs a connection")
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			st, err := conn.OpenStream(transport.StreamControl)
+			if err != nil {
+				return nil, fmt.Errorf("control: open remote control stream: %w", err)
+			}
+			if err := relay.WriteKind(st, byte(transport.StreamControl)); err != nil {
+				st.Close()
+				return nil, fmt.Errorf("control: write control kind: %w", err)
+			}
+			return newStreamConn(st, func() error { return nil }), nil
+		},
+	}
+	return NewClient("http://nexus-remote", &http.Client{Transport: tr}), nil
 }
 
 // ReadControlAddr returns the loopback control address from daemon.json

@@ -24,8 +24,14 @@ export function Services() {
   const [revokeTarget, setRevokeTarget] = useState<Service | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
-  const servicesLoad = useLoad(() => api.listServices(), [api]);
-  const services = servicesLoad.data ?? [];
+  const servicesLoad = useLoad(() => api.listAllServices(), [api]);
+  const services = servicesLoad.data?.services ?? [];
+  const unreachable = servicesLoad.data?.unreachableDevices ?? [];
+  // Revoke only applies to services published on this device: the
+  // daemon refuses a remote revoke, so the button is hidden for
+  // services the local registry does not hold.
+  const localLoad = useLoad(() => api.listServices(), [api]);
+  const localNames = new Set((localLoad.data ?? []).map((s) => s.name));
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return services;
@@ -70,8 +76,12 @@ export function Services() {
         />
         <PrimaryButton onClick={() => setPublishOpen(true)}>＋ 发布服务</PrimaryButton>
       </div>
-      {/* 本页只列本机服务：远端服务列表待 I4（P3），不编数据。 */}
-      <p className="text-xs text-slate-500">仅列出本机发布的服务；远端设备上的服务待 I4（P3 远端服务列表）后展示。</p>
+      {/* 全网服务：本机 + 远端扇出（P3）；离线设备的服务缺席，见下行提示。 */}
+      {unreachable.length > 0 && (
+        <p className="text-xs text-amber-300">
+          未能联系：{unreachable.join("、")}（其服务未列出）。
+        </p>
+      )}
       {copied && (
         <p className="text-sm text-emerald-300">已复制地址：{copied}（在网内设备上直接访问即可）</p>
       )}
@@ -108,7 +118,9 @@ export function Services() {
                     <GhostButton onClick={() => openService(s)} title="复制 .internal 地址，在网内设备上访问">
                       打开
                     </GhostButton>
-                    <GhostButton onClick={() => setRevokeTarget(s)}>撤销发布</GhostButton>
+                    {localNames.has(s.name) && (
+                      <GhostButton onClick={() => setRevokeTarget(s)}>撤销发布</GhostButton>
+                    )}
                   </span>
                 </li>
               ))}

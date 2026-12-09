@@ -49,10 +49,14 @@ export interface Api {
   invite(): Promise<InviteResult>;
   revoke(peerId: Uint8Array<ArrayBuffer>): Promise<bigint>;
   listServices(): Promise<Service[]>;
+  /** Every published service in the network (P3): local plus a
+   *  best-effort fan-out; unreachableDevices names members whose
+   *  services are absent. */
+  listAllServices(): Promise<{ services: Service[]; unreachableDevices: string[] }>;
   publishService(service: Service): Promise<void>;
   revokeService(name: string): Promise<void>;
   resolve(name: string): Promise<{ service: Service | undefined; paths: Path[] }>;
-  explainRoute(dst: string): Promise<RouteExplanation>;
+  explainRoute(dst: string, app?: string): Promise<RouteExplanation>;
   /** This node's paths (RoutingService.ListPaths, I4 P1). Empty peerId
    *  lists paths to every roster device except self; a set peerId lists
    *  only that device's paths. The response is local-view only (see
@@ -65,6 +69,14 @@ export interface Api {
    *  as 0 — render "未探测", never "0 ms". */
   listRelays(): Promise<RelayStatus[]>;
   listRules(): Promise<Rule[]>;
+  /** Adds or replaces one rule (RoutingService.SetRule, R150/I4).
+   *  Returns the new policy version. */
+  setRule(rule: Rule): Promise<bigint>;
+  /** Restores a previous policy version (R125). Returns the version
+   *  the daemon is on after the rollback. */
+  rollbackPolicy(version: bigint): Promise<bigint>;
+  /** Predicts a rule's impact without applying it (R110/I4). */
+  simulate(rule: Rule): Promise<{ affected: string[]; summary: string }>;
   /** Streams check events as they complete; resolves when the stream ends. */
   runChecks(
     includeRemote: boolean,

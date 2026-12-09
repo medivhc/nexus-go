@@ -384,7 +384,7 @@ func (c *ControlChannel) subscribeOnce(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("control-channel: no manager recorded: %w", err)
 	}
-	addrs := resolveManagerAddrs(c.Store, rec)
+	addrs := ResolveManagerAddrs(c.Store, rec)
 	if len(addrs) == 0 {
 		return false, fmt.Errorf("control-channel: manager %x has no addresses to dial", rec.Peer)
 	}

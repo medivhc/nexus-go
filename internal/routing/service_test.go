@@ -41,6 +41,17 @@ func (c *fakeStreamConn) AcceptStream(ctx context.Context) (relay.Stream, error)
 
 func (c *fakeStreamConn) PeerID() (core.PeerID, error) { return c.peer, nil }
 func (c *fakeStreamConn) Paths() []core.Path           { return c.paths }
+
+// Datagrams are not available on the single-pipe fake: the fake
+// carries exactly one stream, like a relayed connection (see
+// relayConn). Callers must get an explicit error, never silence.
+func (c *fakeStreamConn) SendDatagram([]byte) error {
+	return errors.New("fake conn: datagrams are not available on this fake connection")
+}
+
+func (c *fakeStreamConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return nil, errors.New("fake conn: datagrams are not available on this fake connection")
+}
 func (c *fakeStreamConn) Close() error {
 	c.closed = true
 	return c.stream.Close()
@@ -309,6 +320,19 @@ func (e *fakeTimeoutError) Error() string   { return "fake packet conn: read tim
 func (e *fakeTimeoutError) Timeout() bool   { return true }
 func (e *fakeTimeoutError) Temporary() bool { return true }
 
+// bindUDP binds a real UDP socket on 127.0.0.1:port and keeps it
+// open until the test ends. Publish probes for a bound socket
+// (legacy 15), so tests that publish a UDP service must hold one —
+// the dispatcher itself still uses its fake packet conn.
+func bindUDP(t *testing.T, port int) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("listen udp %d: %v", port, err)
+	}
+	t.Cleanup(func() { pc.Close() })
+}
+
 // TestDispatcherUDP drives the UDP pump end to end through the fake
 // packet conn: one framed packet in becomes one datagram out, and one
 // injected datagram becomes one framed packet back. Packet boundaries
@@ -317,6 +341,7 @@ func TestDispatcherUDP(t *testing.T) {
 	member := testDevice(t, "member-box", "10.144.144.7:4433")
 	s, self, _ := testStore(t, "svc-box", member)
 	e := NewEngine(s.Dir(), s, self, nil)
+	bindUDP(t, 9999)
 	if err := e.Publish(core.Service{Name: "echo.svc-box.internal", Device: "svc-box", Proto: "udp", Port: 9999}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -510,6 +535,7 @@ func TestDialServiceUDPCloseClosesConn(t *testing.T) {
 	}
 
 	targetEngine := NewEngine(targetStore.Dir(), targetStore, targetSelf, nil)
+	bindUDP(t, 9999)
 	if err := targetEngine.Publish(core.Service{Name: "echo.b-box.internal", Device: "b-box", Proto: "udp", Port: 9999}); err != nil {
 		t.Fatalf("Publish on target: %v", err)
 	}

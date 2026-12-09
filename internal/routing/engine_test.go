@@ -3,6 +3,8 @@ package routing
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"net/netip"
 	"strings"
 	"testing"
@@ -52,6 +54,49 @@ func testStore(t *testing.T, selfName string, others ...core.Device) (*identity.
 		}
 	}
 	return s, self, root
+}
+
+// listenTCP opens a loopback TCP listener on an ephemeral port and
+// returns its port; the listener stays open until the test ends.
+// Publish refuses a port nothing listens on (legacy 15), so tests
+// that publish must hold a listener open.
+func listenTCP(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// serveHTTP opens a loopback HTTP server on an ephemeral port and
+// returns its port; it answers 200 to GET /.
+func serveHTTP(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen http: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// unusedPort returns a port that nothing listens on right now (by
+// listening and closing immediately). It is only used to assert that
+// Publish refuses it; a tiny TOCTOU window is acceptable for that.
+func unusedPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
 }
 
 // testDevice builds a roster device with a fresh identity.
@@ -105,20 +150,33 @@ func TestPublishListRevokePersists(t *testing.T) {
 	s, self, _ := testStore(t, "xc-pc-linux")
 	e := NewEngine(s.Dir(), s, self, nil)
 
-	// Publish a service on a port nothing listens on: allowed, but
-	// health must be unknown (honest, not ok).
-	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+	// Publish refuses a port nothing listens on (legacy 15), and
+	// refuses the reserved hand-off port 18081 outright (B8).
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: unusedPort(t)}); err == nil {
+		t.Error("Publish on an unlistened port succeeded, want an error")
+	}
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18081}); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("Publish on reserved port 18081 = %v, want a reserved-port error", err)
+	}
+	if svcs, _ := e.ListServices(); len(svcs) != 0 {
+		t.Errorf("failed publishes left %d services behind", len(svcs))
+	}
+
+	// Publish a service on a listening port: health is ok, not
+	// unknown (the probe really dialled it).
+	port := listenTCP(t)
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: port}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	svcs, err := e.ListServices()
 	if err != nil {
 		t.Fatalf("ListServices: %v", err)
 	}
-	if len(svcs) != 1 || svcs[0].Name != "code-server.xc-pc-linux.internal" || svcs[0].Port != 18080 {
+	if len(svcs) != 1 || svcs[0].Name != "code-server.xc-pc-linux.internal" || svcs[0].Port != port {
 		t.Fatalf("ListServices = %+v, want the one published service", svcs)
 	}
-	if svcs[0].Health != core.HealthUnknown {
-		t.Errorf("health of unlistening port = %q, want unknown", svcs[0].Health)
+	if svcs[0].Health != core.HealthOK {
+		t.Errorf("health of a listening port = %q, want ok", svcs[0].Health)
 	}
 	// A fresh Engine over the same dir sees the same registry: the
 	// record is on disk, not in memory.
@@ -127,12 +185,14 @@ func TestPublishListRevokePersists(t *testing.T) {
 	if err != nil || len(svcs2) != 1 {
 		t.Fatalf("reload ListServices = %v, %v, want 1 service", svcs2, err)
 	}
-	// Re-publish replaces in place (same name, new port).
-	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "http", Port: 18081}); err != nil {
+	// Re-publish replaces in place (same name, new port). The http
+	// re-publish gets a real HTTP server so the GET / probe passes.
+	httpPort := serveHTTP(t)
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "http", Port: httpPort}); err != nil {
 		t.Fatalf("re-Publish: %v", err)
 	}
 	svcs, _ = e.ListServices()
-	if len(svcs) != 1 || svcs[0].Port != 18081 || svcs[0].Proto != "http" {
+	if len(svcs) != 1 || svcs[0].Port != httpPort || svcs[0].Proto != "http" {
 		t.Fatalf("after re-publish ListServices = %+v", svcs)
 	}
 	// Revoke removes it; a second revoke errors.
@@ -176,17 +236,18 @@ func TestResolve(t *testing.T) {
 	nu.Caps = core.CapabilitySet{"relay": "1"}
 	s, self, _ := testStore(t, "xc-pc-linux", nu)
 	e := NewEngine(s.Dir(), s, self, nil)
-	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+	// Local service: full record, port known, direct.
+	port := listenTCP(t)
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: port}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 
-	// Local service: full record, port known, direct.
 	res, err := e.Resolve("code-server.xc-pc-linux.internal")
 	if err != nil {
 		t.Fatalf("Resolve local: %v", err)
 	}
-	if res.Service.Port != 18080 || res.Via != "direct" {
-		t.Errorf("Resolve local = port %d via %s, want 18080 direct", res.Service.Port, res.Via)
+	if res.Service.Port != port || res.Via != "direct" {
+		t.Errorf("Resolve local = port %d via %s, want %d direct", res.Service.Port, res.Via, port)
 	}
 	if len(res.Paths) == 0 {
 		t.Error("Resolve local returned no paths")
@@ -247,7 +308,8 @@ func TestExplain(t *testing.T) {
 	e := NewEngine(s.Dir(), s, self, nil)
 	// The local service exists, so the local-service case explains
 	// direct; an unpublished local service explains blocked (B6).
-	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+	port := listenTCP(t)
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: port}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 

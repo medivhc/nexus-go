@@ -3,9 +3,9 @@ const NAV = [
   { hash: "#/devices", label: "设备", icon: "▣" },
   { hash: "#/services", label: "服务", icon: "▤" },
   { hash: "#/paths", label: "路径", icon: "↝" },
+  { hash: "#/rules", label: "规则", icon: "⚖" },
   // Not MVP (I3): shown, disabled, never a dead link to a missing page.
   { hash: "", label: "终端", icon: "▸", disabled: "不在 MVP（I3 不做）" },
-  { hash: "", label: "规则", icon: "⚖", disabled: "不在 MVP（I3 不做）" },
   { hash: "", label: "Vault", icon: "⚿", disabled: "不在 MVP（I3 不做）" },
 ];
 

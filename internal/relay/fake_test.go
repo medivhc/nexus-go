@@ -152,6 +152,7 @@ type fakeConn struct {
 	mu      sync.Mutex
 	streams map[Stream]struct{}
 	inCh    chan Stream
+	dgCh    chan []byte
 	done    chan struct{}
 	once    sync.Once
 }
@@ -162,6 +163,7 @@ func newFakeConn(local, peer core.PeerID) *fakeConn {
 		peer:    peer,
 		streams: map[Stream]struct{}{},
 		inCh:    make(chan Stream, 16),
+		dgCh:    make(chan []byte, 16),
 		done:    make(chan struct{}),
 	}
 }
@@ -235,6 +237,36 @@ func (c *fakeConn) AcceptStream(ctx context.Context) (Stream, error) {
 
 func (c *fakeConn) PeerID() (core.PeerID, error) { return c.peer, nil }
 
+// SendDatagram delivers one datagram to the paired fakeConn's
+// receive queue (a copy, so the sender cannot mutate it after
+// sending — the same guarantee a real QUIC datagram gives).
+func (c *fakeConn) SendDatagram(p []byte) error {
+	if c.remote == nil {
+		return errors.New("fake: no remote connection")
+	}
+	cp := append([]byte(nil), p...)
+	select {
+	case c.remote.dgCh <- cp:
+		return nil
+	case <-c.remote.done:
+		return errors.New("fake: remote connection closed")
+	case <-c.done:
+		return errors.New("fake: connection closed")
+	}
+}
+
+// ReceiveDatagram receives one datagram sent to this end.
+func (c *fakeConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	select {
+	case p := <-c.dgCh:
+		return p, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-c.done:
+		return nil, errors.New("fake: connection closed")
+	}
+}
+
 func (c *fakeConn) Paths() []core.Path {
 	return []core.Path{{ID: "direct", Via: core.PathDirect}}
 }
@@ -306,6 +338,7 @@ func (s *memStore) AddDevice(d core.Device, sig []byte) error {
 	for i, e := range s.roster {
 		if e.PeerID == d.PeerID {
 			s.roster[i] = d
+			s.version++
 			return nil
 		}
 	}

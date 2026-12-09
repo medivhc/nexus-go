@@ -36,6 +36,9 @@ const (
 	// DirectoryServiceListServicesProcedure is the fully-qualified name of the DirectoryService's
 	// ListServices RPC.
 	DirectoryServiceListServicesProcedure = "/nexus.v1.DirectoryService/ListServices"
+	// DirectoryServiceListAllServicesProcedure is the fully-qualified name of the DirectoryService's
+	// ListAllServices RPC.
+	DirectoryServiceListAllServicesProcedure = "/nexus.v1.DirectoryService/ListAllServices"
 	// DirectoryServicePublishServiceProcedure is the fully-qualified name of the DirectoryService's
 	// PublishService RPC.
 	DirectoryServicePublishServiceProcedure = "/nexus.v1.DirectoryService/PublishService"
@@ -51,6 +54,12 @@ const (
 type DirectoryServiceClient interface {
 	// ListServices returns all published services.
 	ListServices(context.Context, *connect.Request[v1.ListServicesRequest]) (*connect.Response[v1.ListServicesResponse], error)
+	// ListAllServices returns every published service in the network
+	// (P3, I4): the local registry plus a best-effort fan-out to roster
+	// members over the QUIC control plane. Members that cannot be
+	// reached are named in unreachable_devices instead of failing the
+	// call. ListServices keeps its local-only meaning.
+	ListAllServices(context.Context, *connect.Request[v1.ListAllServicesRequest]) (*connect.Response[v1.ListAllServicesResponse], error)
 	// PublishService publishes a local service (R37).
 	PublishService(context.Context, *connect.Request[v1.PublishServiceRequest]) (*connect.Response[v1.PublishServiceResponse], error)
 	// RevokeService withdraws a published service (R37).
@@ -76,6 +85,12 @@ func NewDirectoryServiceClient(httpClient connect.HTTPClient, baseURL string, op
 			connect.WithSchema(directoryServiceMethods.ByName("ListServices")),
 			connect.WithClientOptions(opts...),
 		),
+		listAllServices: connect.NewClient[v1.ListAllServicesRequest, v1.ListAllServicesResponse](
+			httpClient,
+			baseURL+DirectoryServiceListAllServicesProcedure,
+			connect.WithSchema(directoryServiceMethods.ByName("ListAllServices")),
+			connect.WithClientOptions(opts...),
+		),
 		publishService: connect.NewClient[v1.PublishServiceRequest, v1.PublishServiceResponse](
 			httpClient,
 			baseURL+DirectoryServicePublishServiceProcedure,
@@ -99,15 +114,21 @@ func NewDirectoryServiceClient(httpClient connect.HTTPClient, baseURL string, op
 
 // directoryServiceClient implements DirectoryServiceClient.
 type directoryServiceClient struct {
-	listServices   *connect.Client[v1.ListServicesRequest, v1.ListServicesResponse]
-	publishService *connect.Client[v1.PublishServiceRequest, v1.PublishServiceResponse]
-	revokeService  *connect.Client[v1.RevokeServiceRequest, v1.RevokeServiceResponse]
-	resolve        *connect.Client[v1.ResolveRequest, v1.ResolveResponse]
+	listServices    *connect.Client[v1.ListServicesRequest, v1.ListServicesResponse]
+	listAllServices *connect.Client[v1.ListAllServicesRequest, v1.ListAllServicesResponse]
+	publishService  *connect.Client[v1.PublishServiceRequest, v1.PublishServiceResponse]
+	revokeService   *connect.Client[v1.RevokeServiceRequest, v1.RevokeServiceResponse]
+	resolve         *connect.Client[v1.ResolveRequest, v1.ResolveResponse]
 }
 
 // ListServices calls nexus.v1.DirectoryService.ListServices.
 func (c *directoryServiceClient) ListServices(ctx context.Context, req *connect.Request[v1.ListServicesRequest]) (*connect.Response[v1.ListServicesResponse], error) {
 	return c.listServices.CallUnary(ctx, req)
+}
+
+// ListAllServices calls nexus.v1.DirectoryService.ListAllServices.
+func (c *directoryServiceClient) ListAllServices(ctx context.Context, req *connect.Request[v1.ListAllServicesRequest]) (*connect.Response[v1.ListAllServicesResponse], error) {
+	return c.listAllServices.CallUnary(ctx, req)
 }
 
 // PublishService calls nexus.v1.DirectoryService.PublishService.
@@ -129,6 +150,12 @@ func (c *directoryServiceClient) Resolve(ctx context.Context, req *connect.Reque
 type DirectoryServiceHandler interface {
 	// ListServices returns all published services.
 	ListServices(context.Context, *connect.Request[v1.ListServicesRequest]) (*connect.Response[v1.ListServicesResponse], error)
+	// ListAllServices returns every published service in the network
+	// (P3, I4): the local registry plus a best-effort fan-out to roster
+	// members over the QUIC control plane. Members that cannot be
+	// reached are named in unreachable_devices instead of failing the
+	// call. ListServices keeps its local-only meaning.
+	ListAllServices(context.Context, *connect.Request[v1.ListAllServicesRequest]) (*connect.Response[v1.ListAllServicesResponse], error)
 	// PublishService publishes a local service (R37).
 	PublishService(context.Context, *connect.Request[v1.PublishServiceRequest]) (*connect.Response[v1.PublishServiceResponse], error)
 	// RevokeService withdraws a published service (R37).
@@ -148,6 +175,12 @@ func NewDirectoryServiceHandler(svc DirectoryServiceHandler, opts ...connect.Han
 		DirectoryServiceListServicesProcedure,
 		svc.ListServices,
 		connect.WithSchema(directoryServiceMethods.ByName("ListServices")),
+		connect.WithHandlerOptions(opts...),
+	)
+	directoryServiceListAllServicesHandler := connect.NewUnaryHandler(
+		DirectoryServiceListAllServicesProcedure,
+		svc.ListAllServices,
+		connect.WithSchema(directoryServiceMethods.ByName("ListAllServices")),
 		connect.WithHandlerOptions(opts...),
 	)
 	directoryServicePublishServiceHandler := connect.NewUnaryHandler(
@@ -172,6 +205,8 @@ func NewDirectoryServiceHandler(svc DirectoryServiceHandler, opts ...connect.Han
 		switch r.URL.Path {
 		case DirectoryServiceListServicesProcedure:
 			directoryServiceListServicesHandler.ServeHTTP(w, r)
+		case DirectoryServiceListAllServicesProcedure:
+			directoryServiceListAllServicesHandler.ServeHTTP(w, r)
 		case DirectoryServicePublishServiceProcedure:
 			directoryServicePublishServiceHandler.ServeHTTP(w, r)
 		case DirectoryServiceRevokeServiceProcedure:
@@ -189,6 +224,10 @@ type UnimplementedDirectoryServiceHandler struct{}
 
 func (UnimplementedDirectoryServiceHandler) ListServices(context.Context, *connect.Request[v1.ListServicesRequest]) (*connect.Response[v1.ListServicesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.DirectoryService.ListServices is not implemented"))
+}
+
+func (UnimplementedDirectoryServiceHandler) ListAllServices(context.Context, *connect.Request[v1.ListAllServicesRequest]) (*connect.Response[v1.ListAllServicesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.DirectoryService.ListAllServices is not implemented"))
 }
 
 func (UnimplementedDirectoryServiceHandler) PublishService(context.Context, *connect.Request[v1.PublishServiceRequest]) (*connect.Response[v1.PublishServiceResponse], error) {

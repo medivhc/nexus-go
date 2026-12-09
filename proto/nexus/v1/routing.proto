@@ -20,6 +20,11 @@ service RoutingService {
   rpc ListPaths(ListPathsRequest) returns (ListPathsResponse);
   // ListRelays returns the relay pool with last probe results (I4, P2).
   rpc ListRelays(ListRelaysRequest) returns (ListRelaysResponse);
+  // RollbackPolicy restores a previous policy version (R125). The
+  // version is a SetRuleResponse version (or a version listed by the
+  // daemon's policy history); the response carries the version the
+  // daemon is on after the rollback.
+  rpc RollbackPolicy(RollbackPolicyRequest) returns (RollbackPolicyResponse);
 }
 
 // Rule: app x domain/CIDR cross rule with a four-layer priority (R150).
@@ -29,6 +34,20 @@ message Rule {
   string cidr = 3;
   RuleAction action = 4;
   int32 priority = 5;
+  // exact matches only this hostname, not its subdomains (R100).
+  bool exact = 6;
+  // via_target is the exit of a VIA rule (R107): socks5://host:port
+  // (upstream SOCKS5) or exit:<device> (a roster device exit; the
+  // exit-forward protocol is I5 — until then the engine selects it
+  // but the SOCKS5 layer refuses it, never drifting). Empty for
+  // non-VIA rules.
+  string via_target = 7;
+  // region is an opaque exit-region constraint name (R107); empty
+  // means no constraint.
+  string region = 8;
+  // fixed: when true the constraint must be met or the traffic is
+  // blocked — never drift to another exit (R107).
+  bool fixed = 9;
 }
 
 enum RuleAction {
@@ -54,6 +73,10 @@ message SetRuleResponse {
 
 message ExplainRouteRequest {
   string dst = 1;
+  // app is the calling application, when known (R150 layer 1): an
+  // app-scoped rule only matches when it names this app. Empty means
+  // "any app" (the pre-I4 behaviour).
+  string app = 2;
 }
 
 message ExplainRouteResponse {
@@ -97,4 +120,12 @@ message RelayStatus {
   int64 last_rtt_ms = 3; // last probe RTT, 0 = never probed
   int64 last_probe_unix = 4; // last probe time, 0 = never probed
   bool online = 5; // roster online bit (last known state, not a probe verdict)
+}
+
+message RollbackPolicyRequest {
+  uint64 version = 1;
+}
+
+message RollbackPolicyResponse {
+  uint64 version = 1;
 }

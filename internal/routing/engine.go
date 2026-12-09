@@ -1,25 +1,27 @@
-// Package routing implements M5 (routing and exit) for I2: the minimal
-// set defined in I2-TASK.md §2.
+// Package routing implements M5 (routing and exit) for I4: the full
+// rule engine (R150/R100/R107/R108/R110/R125) on top of the I2
+// minimal set (service publish/access, unified entry, .internal
+// interception, ExplainRoute).
 //
-// I2 scope (do not expand without the coordinator):
+// I4 additions (see rules.go for the engine core):
 //
-//   - Service publish / access by name: <service>.<device>.internal and
-//     <device>.internal (R37/R38/R39/R159). Published services are kept
-//     in ~/.nexus/services.json (file store, same style as I1's identity
-//     files; no SQLite).
-//   - Unified entry: mihomo embedded as a library (SPK-3), mixed-port
-//     SOCKS5 :1080 + HTTP :8080, bound to 127.0.0.1 only (R40). The
-//     .internal suffix is intercepted by M5's own resolver and handed to
-//     the internal SOCKS5 server; it is never sent to public DNS (R105).
-//   - Access by name: service streams (0x03) dial direct first, relay
-//     on failure, reusing the M1/M6 dial fallback shape.
-//   - ExplainRoute (R41) and ListRules (built-in default rule only:
-//     .internal -> direct). SetRule / Simulate are the I4 rule engine
-//     and honestly return Unimplemented in I2.
+//   - SetRule/Simulate are live: rules persist in rules.json with a
+//     version + history for Rollback (R125); four-layer priority
+//     (R150), --domain-exact and shadowing/dead-rule checks (R100).
+//   - Exit policy (R107/R108): registered exits + region/fixed
+//     constraints (unmet fixed constraints block, never drift);
+//     path scoring consumes measured RTT/loss (RecordMeasurement).
+//   - ListAllServices fans out to roster members over the QUIC
+//     control plane (RemoteServiceLister, wired by the daemon);
+//     Resolve asks the target for the real port instead of returning
+//     port 0 when the remote registry answers.
+//   - Revoked devices get a tombstone: Explain/Resolve say "revoked"
+//     for a name this daemon has seen before, not "not in the roster".
+//   - Publish probes TCP + application layer and refuses ports that
+//     are not listening; the reserved hand-off port 18081 (B8) can
+//     never be published.
 //
-// Explicitly NOT in I2 (I4): the rule engine (R150 four-layer priority,
-// --domain-exact, shadowing/dead-rule checks, full Simulate), TUN, full
-// exit policy (R42/R102/R107/R108), mihomo rule push/reload.
+// Explicitly NOT in I4 (deferred to I5): TUN (R43/R91).
 //
 // Trust model (SCOPE §2): inside the network there are no gates. The
 // only admission checks here are roster membership + revocation, which
@@ -48,14 +50,28 @@ import (
 	"github.com/medivhc/nexus-go/internal/transport"
 )
 
-// Rule is one routing rule (DESIGN M5). In I2 the engine only ever
-// holds the built-in default rule; SetRule is I4 and is refused.
+// Rule is one routing rule (DESIGN M5). Exact, ViaTarget, Region
+// and Fixed are the I4 fields (R100/R107); see rules.go for their
+// semantics and the proto proposal for why they do not cross the
+// RPC yet (P-R2).
 type Rule struct {
 	App      string
 	Domain   string
 	CIDR     string
 	Action   Action
 	Priority int
+	// Exact requires the hostname to equal Domain exactly
+	// (R100 --domain-exact); unset means suffix match.
+	Exact bool
+	// ViaTarget is the exit for ActionVia: "socks5://host:port"
+	// (upstream SOCKS5, implemented) or "exit:<device>" (via a
+	// roster device; needs the exit-forward protocol, I5).
+	ViaTarget string
+	// Region is an exit-region constraint label (R107).
+	Region string
+	// Fixed marks the constraint as fixed: unmet means block, never
+	// drift to another exit (R107).
+	Fixed bool
 }
 
 // Action is what a rule does with matching traffic.
@@ -145,11 +161,22 @@ func (d *relayDialer) DialViaAny(ctx context.Context, target core.PeerID) (relay
 	return d.pool.DialViaAny(ctx, target)
 }
 
-// Engine is the M5 routing engine (DESIGN M5, I2 minimal set). It owns
-// the published-service registry, name resolution, route explanation
-// and service dialing. It never touches the network itself except
-// through the injected Dialer and the local loopback dial to a
-// published service's port.
+// RemoteServiceLister asks one roster member for its published
+// services, over the QUIC control plane (control.DialRemoteConn).
+// The daemon supplies the real one; tests substitute a fake. It is
+// how ListAllServices and remote Resolve get the target's real
+// registry instead of guessing port 0 (遗留 13 / P3). A nil lister
+// means "local only": ListAllServices returns just local services
+// and Resolve keeps the I2 port-0 behaviour, both saying so.
+type RemoteServiceLister interface {
+	ListServices(ctx context.Context, peer core.PeerID) ([]core.Service, error)
+}
+
+// Engine is the M5 routing engine (DESIGN M5). It owns the
+// published-service registry, name resolution, route explanation,
+// the rule set and service dialing. It never touches the network
+// itself except through the injected Dialer and the local loopback
+// dial to a published service's port.
 type Engine struct {
 	// Dir is the state directory holding services.json.
 	Dir string
@@ -159,6 +186,13 @@ type Engine struct {
 	Self core.PeerID
 	// Dialer dials peers for service access (direct, relay fallback).
 	Dialer Dialer
+	// RemoteLister asks roster members for their published
+	// services (optional; nil means local-only).
+	RemoteLister RemoteServiceLister
+	// OnRulesChanged, when set by the daemon, runs after every rule
+	// or policy write with the new rule set in R150 order (the
+	// daemon uses it to reload the mihomo entry).
+	OnRulesChanged func(rules []Rule)
 	// Logger, if non-nil, receives one line per publish/revoke.
 	Logger interface {
 		Printf(format string, args ...any)
@@ -168,12 +202,19 @@ type Engine struct {
 	Observe observe.Observe
 
 	mu sync.Mutex
+
+	rulesMu sync.RWMutex
+
+	measureMu    sync.Mutex
+	measurements map[core.PeerID]measurement
+
+	tombMu sync.Mutex
 }
 
 // NewEngine builds an Engine. dir must already exist (the daemon
 // passes identity.DefaultDir after opening the store).
 func NewEngine(dir string, store identity.Store, self core.PeerID, d Dialer) *Engine {
-	return &Engine{Dir: dir, Store: store, Self: self, Dialer: d}
+	return &Engine{Dir: dir, Store: store, Self: self, Dialer: d, measurements: make(map[core.PeerID]measurement)}
 }
 
 func (e *Engine) logf(format string, args ...any) {
@@ -264,18 +305,31 @@ func (e *Engine) SelfName() string {
 }
 
 // deviceByName finds a roster device by its .internal name
-// (case-insensitive; names are stored lower-case).
+// (case-insensitive; names are stored lower-case). Every roster
+// read also snapshots the name set for the revoked-device
+// tombstones (see rules.go noteRoster).
 func (e *Engine) deviceByName(name string) (core.Device, bool) {
 	roster, err := e.Store.Roster()
 	if err != nil {
 		return core.Device{}, false
 	}
+	e.noteRoster(roster)
 	for _, d := range roster {
 		if strings.EqualFold(string(d.Name), name) {
 			return d, true
 		}
 	}
 	return core.Device{}, false
+}
+
+// unknownDeviceReason explains a .internal device name that is not
+// in the roster: a tombstone ("revoked") when this daemon has seen
+// the name before, plain "not in the roster" otherwise.
+func (e *Engine) unknownDeviceReason(name string) string {
+	if t, ok := e.lookupTombstone(name); ok {
+		return fmt.Sprintf("device %q was revoked (removed from the roster %s; peer %s)", name, time.Unix(t.RemovedUnix, 0).Format("2006-01-02 15:04:05"), t.Peer)
+	}
+	return fmt.Sprintf("device %q is not in the roster; .internal names only resolve inside the network", name)
 }
 
 // isMember reports whether peer is in the roster.
@@ -385,6 +439,39 @@ func (e *Engine) LookupService(name string) (core.Service, bool) {
 	return core.Service{}, false
 }
 
+// probeLocalService checks whether a service really answers on
+// 127.0.0.1:port, at TCP + application layer (遗留 15). It is what
+// Publish and ListServices health use — a bare TCP connect is not
+// enough, because the daemon's own hand-off listener would pass it.
+//
+//   - http: TCP connect, then GET / and read the status line. Any
+//     HTTP response counts (even 404): the app layer answered.
+//   - tcp: TCP connect. There is no application layer to speak
+//     without knowing the protocol, so a connect is the whole probe
+//     for tcp — the health is honest about that in the probe's
+//     caller (Publish still refuses a port nothing listens on).
+//   - udp: the socket must be bound on 127.0.0.1:port (read from
+//     /proc/net/udp on Linux; a UDP connect always "succeeds" and
+//     proves nothing).
+//
+// A port with no listener returns HealthUnknown. The reserved
+// hand-off port (18081, B8) is never a backend: it always probes
+// unknown, and Publish refuses it outright (see Publish).
+func probeLocalService(proto string, port int) core.Health {
+	if port == ReservedInternalPort {
+		return core.HealthUnknown
+	}
+	switch proto {
+	case "http":
+		return probeHTTP(port)
+	case "udp":
+		return probeUDPBound(port)
+	default: // tcp
+		h, _ := probeLocalPort(port)
+		return h
+	}
+}
+
 // probeLocalPort checks whether something answers on 127.0.0.1:port
 // (TCP). It only measures reachability; a published service that is
 // temporarily down is still published, just reported unhealthy. The
@@ -400,18 +487,93 @@ func probeLocalPort(port int) (core.Health, time.Duration) {
 	return core.HealthOK, time.Since(start)
 }
 
+// probeHTTP does a TCP connect + GET / and requires an HTTP status
+// line back within the budget.
+func probeHTTP(port int) core.Health {
+	d := net.Dialer{Timeout: 500 * time.Millisecond}
+	c, err := d.Dial("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
+	if err != nil {
+		return core.HealthUnknown
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := fmt.Fprintf(c, "GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"); err != nil {
+		return core.HealthUnknown
+	}
+	buf := make([]byte, 12)
+	n, err := c.Read(buf)
+	if err != nil || n < 5 || string(buf[:5]) != "HTTP/" {
+		return core.HealthUnknown
+	}
+	return core.HealthOK
+}
+
+// probeUDPBound reports HealthOK when a UDP socket is bound to
+// 127.0.0.1:port (Linux /proc/net/udp; on other platforms it
+// conservatively returns unknown — a UDP socket cannot be probed
+// by connecting).
+func probeUDPBound(port int) core.Health {
+	data, err := os.ReadFile("/proc/net/udp")
+	if err != nil {
+		return core.HealthUnknown
+	}
+	want := fmt.Sprintf("%04X", port)
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		// local_address is hex IP:hex port, e.g. 0100007F:1F90.
+		parts := strings.Split(f[1], ":")
+		if len(parts) != 2 {
+			continue
+		}
+		if parts[0] == "0100007F" && parts[1] == want {
+			return core.HealthOK
+		}
+	}
+	return core.HealthUnknown
+}
+
+// RefreshHealth re-probes every locally published service and
+// persists the fresh health. It is used by ListAllServices so a
+// remote reader gets current health, not the publish-time value.
+func (e *Engine) RefreshHealth() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	svcs, err := e.loadServices()
+	if err != nil {
+		return err
+	}
+	for i := range svcs {
+		svcs[i].Health = probeLocalService(svcs[i].Proto, svcs[i].Port)
+	}
+	return e.saveServices(svcs)
+}
+
 // Publish records a local service (R37). Only this device's own
 // services may be published here: svc.Device must be this device's
 // roster name, and svc.Name must be <service>.<device>.internal.
-// Publishing a port that is not currently listening is allowed but
-// recorded with health "unknown" — the daemon is not the service, and
-// a service that starts later must not need a re-publish.
+//
+// The port must actually be listening (遗留 15): Publish probes
+// TCP + application layer (http gets a real GET /, udp must have a
+// bound socket) and refuses a port nothing answers on, instead of
+// publishing it as "unknown" and letting remote callers discover
+// the failure. A service that is temporarily down must be
+// re-published when it comes back up; the daemon is not the
+// service, and a stale name that resolves to nothing is worse than
+// a refused publish. The reserved hand-off port 18081 (B8) is
+// refused outright: it is the daemon's own listener, never a
+// backend.
 func (e *Engine) Publish(svc core.Service) error {
 	if svc.Proto != "tcp" && svc.Proto != "udp" && svc.Proto != "http" {
 		return fmt.Errorf("routing: publish: proto must be tcp, udp or http, got %q", svc.Proto)
 	}
 	if svc.Port < 1 || svc.Port > 65535 {
 		return fmt.Errorf("routing: publish: port %d out of range", svc.Port)
+	}
+	if svc.Port == ReservedInternalPort {
+		return fmt.Errorf("routing: publish: port %d is reserved for the daemon's internal hand-off listener (B8) and can never be a published service", ReservedInternalPort)
 	}
 	parsed, ok := ParseInternalName(svc.Name)
 	if !ok {
@@ -432,8 +594,13 @@ func (e *Engine) Publish(svc core.Service) error {
 	}
 	svc.Name = parsed.Full
 	svc.Device = core.NodeID(selfName)
-	health, latency := probeLocalPort(svc.Port)
-	svc.Health = health
+	probeStart := time.Now()
+	svc.Health = probeLocalService(svc.Proto, svc.Port)
+	latency := time.Since(probeStart)
+	health := svc.Health
+	if svc.Health != core.HealthOK {
+		return fmt.Errorf("routing: publish: nothing is listening on 127.0.0.1:%d (%s); start the service first, then publish it", svc.Port, svc.Proto)
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -496,20 +663,28 @@ func (e *Engine) RevokeService(name string) error {
 // pathsFor builds the candidate paths to a device: one direct path
 // per roster address, then one relay path per relay-capable roster
 // member (excluding self and the target). Scores come from
-// transport.ScorePath (R108 inputs); RTTs are 0 (unmeasured) in I2 —
-// the engine does not probe for Resolve, it reports candidates.
+// transport.ScorePath (R108 inputs); RTT/Loss come from the latest
+// measurement for the peer when one exists (RecordMeasurement,
+// fed by ExplainProbed), else the handshake seed of 0 (unmeasured).
 func (e *Engine) pathsFor(dev core.Device) []core.Path {
 	var out []core.Path
+	rtt, loss := time.Duration(0), 0.0
+	if m, ok := e.measurementFor(dev.PeerID); ok {
+		rtt, loss = m.RTT, m.Loss
+	}
 	for _, a := range dev.Addrs {
 		p := core.Path{
-			ID:  "direct:" + a.String(),
-			Via: core.PathDirect,
+			ID:   "direct:" + a.String(),
+			Via:  core.PathDirect,
+			RTT:  rtt,
+			Loss: loss,
 		}
 		p.Score = transport.ScorePath(p)
 		out = append(out, p)
 	}
 	roster, err := e.Store.Roster()
 	if err == nil {
+		e.noteRoster(roster)
 		for _, d := range roster {
 			if d.PeerID == e.Self || d.PeerID == dev.PeerID {
 				continue
@@ -521,6 +696,8 @@ func (e *Engine) pathsFor(dev core.Device) []core.Path {
 				ID:    "relay:" + hex.EncodeToString(d.PeerID[:4]),
 				Via:   core.PathRelay,
 				Relay: d.PeerID,
+				RTT:   rtt,
+				Loss:  loss,
 			}
 			p.Score = transport.ScorePath(p)
 			out = append(out, p)
@@ -529,23 +706,81 @@ func (e *Engine) pathsFor(dev core.Device) []core.Path {
 	return out
 }
 
+// ListAllServices returns every published service in the network:
+// local services plus each roster member's registry, asked over the
+// QUIC control plane (遗留 13 / P3). Members that do not answer
+// within the budget are listed in unreachable (by device name) and
+// do not fail the call — "far away and silent" is not "has no
+// services". With no RemoteLister (tests, or a daemon built without
+// one) only local services are returned, and unreachable names
+// every other roster device, so the caller can tell the difference.
+// Remote health is the target's last probe, refreshed by the target
+// on publish; this daemon does not re-probe remote ports.
+func (e *Engine) ListAllServices(ctx context.Context) (services []core.Service, unreachable []string, err error) {
+	local, err := e.ListServices()
+	if err != nil {
+		return nil, nil, err
+	}
+	services = append(services, local...)
+	roster, err := e.Store.Roster()
+	if err != nil {
+		return services, nil, err
+	}
+	e.noteRoster(roster)
+	if e.RemoteLister == nil {
+		for _, d := range roster {
+			if d.PeerID != e.Self {
+				unreachable = append(unreachable, string(d.Name))
+			}
+		}
+		sort.Strings(unreachable)
+		return services, unreachable, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for _, d := range roster {
+		if d.PeerID == e.Self {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			unreachable = append(unreachable, string(d.Name))
+			continue
+		}
+		devCtx, devCancel := context.WithTimeout(ctx, 5*time.Second)
+		remote, rerr := e.RemoteLister.ListServices(devCtx, d.PeerID)
+		devCancel()
+		if rerr != nil {
+			unreachable = append(unreachable, string(d.Name))
+			continue
+		}
+		services = append(services, remote...)
+	}
+	sort.Slice(services, func(i, j int) bool { return services[i].Name < services[j].Name })
+	sort.Strings(unreachable)
+	return services, unreachable, nil
+}
+
 // Resolve finds a service by name (R38/R39). The lookup is pure
 // roster + local registry: no DNS is ever consulted, so a .internal
 // name can never leak to a public resolver (R105).
 //
 //   - Local device + service part: the service must be published
 //     locally; its port is known.
-//   - Remote device: the daemon cannot know the remote daemon's
-//     registry (service gossip is not in I2), so Resolve returns the
-//     device and its paths with port 0; the port is resolved at the
-//     target when the service stream opens (DialService sends the
-//     requested port, the target checks it against its own published
-//     services). The Reason says so.
+//   - Remote device: the target's registry is asked over the QUIC
+//     control plane (RemoteLister, 3s budget). When it answers, the
+//     real port/proto/health come back — the I2 port-0 return is
+//     gone. When it does not answer (or no lister is wired), the
+//     port stays 0 and the Reason says the port is resolved at the
+//     target when the service stream opens.
 //   - Bare <device>.internal (R159): resolves to the device itself
 //     (port 0, empty service name).
 //
 // Resolve resolves an .internal name against the roster (never public
 // DNS, R105/R106) and records the lookup as an M12 DNS event.
+//
+//   - Unknown device: the error names the tombstone when this daemon
+//     has seen the name before ("was revoked"), not "not in the
+//     roster" (遗留 13).
 func (e *Engine) Resolve(name string) (Resolved, error) {
 	start := time.Now()
 	res, err := e.resolve(name)
@@ -579,7 +814,7 @@ func (e *Engine) resolve(name string) (Resolved, error) {
 	}
 	dev, ok := e.deviceByName(parsed.Device)
 	if !ok {
-		return Resolved{}, fmt.Errorf("routing: device %q is not in the roster", parsed.Device)
+		return Resolved{}, fmt.Errorf("routing: %s", e.unknownDeviceReason(parsed.Device))
 	}
 	if e.isRevoked(dev.PeerID) {
 		return Resolved{}, fmt.Errorf("routing: device %q is revoked", parsed.Device)
@@ -614,35 +849,44 @@ func (e *Engine) resolve(name string) (Resolved, error) {
 			Reason:  "published on this device",
 		}, nil
 	}
+	if e.RemoteLister != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if remote, err := e.RemoteLister.ListServices(ctx, dev.PeerID); err == nil {
+			for _, svc := range remote {
+				if strings.EqualFold(svc.Name, parsed.Full) {
+					return Resolved{
+						Service: svc,
+						Device:  dev,
+						Paths:   paths,
+						Via:     via,
+						Reason:  "published on the remote device (port read from its registry)",
+					}, nil
+				}
+			}
+			return Resolved{}, fmt.Errorf("routing: service %q is not published on device %q (remote registry answers, no such service)", parsed.Full, parsed.Device)
+		}
+	}
 	return Resolved{
 		Service: core.Service{Name: parsed.Full, Device: dev.Name, Proto: "tcp", Health: core.HealthUnknown},
 		Device:  dev,
 		Paths:   paths,
 		Via:     via,
-		Reason:  "remote device: port is resolved at the target when the service stream opens (no service gossip in I2)",
+		Reason:  "remote device: port is resolved at the target when the service stream opens (remote registry did not answer)",
 	}, nil
 }
 
 // --- route explanation ---
 
-// ListRules returns the rules in priority order. In I2 that is only
-// the built-in default rule (.internal -> direct); user rules are the
-// I4 rule engine.
+// ListRules returns the rules in R150 match order (most specific
+// first): the stored user rules, then the built-in default rule
+// (.internal -> direct) last.
 func (e *Engine) ListRules() []Rule {
-	return []Rule{DefaultRule}
-}
-
-// SetRule applies one rule change. V1 seam for the I4 rule engine
-// (m5 track): the store does not exist yet, so every call is refused
-// with Unimplemented — the control handler delegates here and maps
-// the error to CodeUnimplemented, so the refusal behaviour is
-// identical to I2. When the m5 track implements the store, the
-// successful path must call e.recordRuleChange(rule, "add"/"update",
-// actor) before returning nil: only a successful application is
-// recorded, never an attempt. The live rule-change event in V1 is
-// the entry applying its rule set at Start (see Entry.Start).
-func (e *Engine) SetRule(rule Rule) error {
-	return errors.New("routing: SetRule is not implemented in I2; the rule engine (R150) lands in I4")
+	rules, err := e.Rules()
+	if err != nil {
+		return []Rule{DefaultRule}
+	}
+	return append(rules, DefaultRule)
 }
 
 // recordRuleChange emits one M12 rule-change event for an applied
@@ -672,26 +916,6 @@ func ruleSummary(rule Rule) string {
 		rule.App, rule.Domain, rule.CIDR, rule.Action, rule.Priority)
 }
 
-// Explain says where a destination goes and why (R41), from the roster
-// and the candidate paths only — it never dials. Via is direct, relay
-// or blocked (transit is I4). RTT is always 0 here; a measured RTT
-// comes from ExplainProbed, which dials the destination device.
-// Explain says where a destination goes and why (R41), and records
-// the decision as an M12 route-decision event (G05).
-func (e *Engine) Explain(dst string) (RouteExplanation, error) {
-	start := time.Now()
-	ex, err := e.explain(dst)
-	if err == nil {
-		e.observe().RouteDecision(observe.RouteDecision{
-			At: time.Now(), Destination: dst,
-			MatchedRule: defaultRuleID, Action: routeAction(ex.Via),
-			Via: ex.Via, Reason: ex.Reason,
-			DurationMs: time.Since(start).Milliseconds(),
-		})
-	}
-	return ex, err
-}
-
 // defaultRuleID names the single built-in rule ListRules returns in
 // I2; user rules (I4) will carry their own ids.
 const defaultRuleID = "default (.internal -> direct)"
@@ -708,17 +932,43 @@ func routeAction(via string) string {
 	return via
 }
 
-func (e *Engine) explain(dst string) (RouteExplanation, error) {
+// Explain says where a destination goes and why (R41), from the
+// roster and the candidate paths only — it never dials. Via is
+// direct, relay, via or blocked (transit is I4). RTT is always 0
+// here; a measured RTT comes from ExplainProbed, which dials the
+// destination device. The decision is recorded as an M12
+// route-decision event (G05).
+//
+// Rule order: a matching user rule decides first (and names itself
+// in the reason, so `route explain` says which rule fired and why);
+// otherwise the .internal/roster logic below applies, then the exit
+// policy for public destinations.
+func (e *Engine) Explain(dst string) (RouteExplanation, error) {
+	ex, err := e.ExplainWithApp("", dst)
+	if err == nil {
+		e.recordDecision(dst, ex, 0)
+	}
+	return ex, err
+}
+
+// ExplainWithApp is Explain with the calling app known (R150 layer
+// 1-2 need it; the RPC carries it in ExplainRouteRequest.app).
+func (e *Engine) ExplainWithApp(app, dst string) (RouteExplanation, error) {
 	dst = strings.TrimSpace(dst)
 	if dst == "" {
 		return RouteExplanation{}, errors.New("routing: empty destination")
+	}
+	if rules, err := e.Rules(); err == nil {
+		if r, ok := MatchRule(rules, app, dst); ok {
+			return e.explainRule(dst, r), nil
+		}
 	}
 	if parsed, ok := ParseInternalName(dst); ok {
 		dev, found := e.deviceByName(parsed.Device)
 		if !found {
 			return RouteExplanation{
 				Destination: dst, Via: "blocked",
-				Reason: fmt.Sprintf("device %q is not in the roster; .internal names only resolve inside the network", parsed.Device),
+				Reason: e.unknownDeviceReason(parsed.Device),
 			}, nil
 		}
 		if e.isRevoked(dev.PeerID) {
@@ -753,7 +1003,7 @@ func (e *Engine) explain(dst string) (RouteExplanation, error) {
 		if len(dev.Addrs) > 0 {
 			return RouteExplanation{
 				Destination: dst, Via: "direct",
-				Reason: fmt.Sprintf("roster member %q with %d direct address(es); service dial tries direct first and falls back to a relay on failure (whether the service exists is checked at the target when the service stream opens — no service gossip in I2)", parsed.Device, len(dev.Addrs)),
+				Reason: fmt.Sprintf("roster member %q with %d direct address(es); service dial tries direct first and falls back to a relay on failure (whether the service exists is checked at the target when the service stream opens)", parsed.Device, len(dev.Addrs)),
 			}, nil
 		}
 		// No direct addresses: relay is the only way in.
@@ -774,18 +1024,58 @@ func (e *Engine) explain(dst string) (RouteExplanation, error) {
 			Reason: fmt.Sprintf("roster member %q has no direct addresses and no relay candidate is available", parsed.Device),
 		}, nil
 	}
-	if _, err := netip.ParseAddr(dst); err == nil {
+	if ip, err := netip.ParseAddr(dst); err == nil {
+		_ = ip
 		return RouteExplanation{
 			Destination: dst, Via: "direct",
-			Reason: "IP literal: default direct exit (I2 has no exit policy yet; the address is used as given)",
+			Reason: "IP literal: default direct exit (no rule matched; the address is used as given)",
 		}, nil
 	}
-	// A public name: I2's only exit is direct (mihomo MATCH,DIRECT).
-	// Note this is not an .internal name, so no roster lookup applies.
+	// A public name: the exit policy decides (R107/R108). With no
+	// policy the exit is direct (mihomo MATCH,DIRECT).
+	exits, policy, _ := e.Policy()
+	exit, err := SelectExit(exits, policy)
+	if err != nil {
+		return RouteExplanation{
+			Destination: dst, Via: "blocked",
+			Reason: fmt.Sprintf("public name: %v", err),
+		}, nil
+	}
+	if exit.Name != "" {
+		return RouteExplanation{
+			Destination: dst, Via: "via",
+			Reason: fmt.Sprintf("public name: exit policy selects exit %q (device %s, region %q)", exit.Name, exit.Peer, exit.Region),
+		}, nil
+	}
 	return RouteExplanation{
 		Destination: dst, Via: "direct",
-		Reason: "public name: default direct exit (I2 has no exit policy yet; .internal names never leave the network)",
+		Reason: "public name: default direct exit (no rule matched; .internal names never leave the network)",
 	}, nil
+}
+
+// explainRule renders the explanation for a destination decided by
+// a user rule, naming the rule that fired (R41: "why" includes the
+// rule, not just the verdict).
+func (e *Engine) explainRule(dst string, r Rule) RouteExplanation {
+	ruleDesc := fmt.Sprintf("rule layer %d app=%q domain=%q cidr=%q action=%s priority=%d", r.Layer(), r.App, r.Domain, r.CIDR, r.Action, r.Priority)
+	if r.Exact {
+		ruleDesc += " (exact domain)"
+	}
+	switch r.Action {
+	case ActionBlock:
+		return RouteExplanation{Destination: dst, Via: "blocked", Reason: "blocked by " + ruleDesc}
+	case ActionVia:
+		target := r.ViaTarget
+		if strings.HasPrefix(target, "exit:") {
+			// A device exit needs the exit-forward protocol (I5):
+			// never silently go direct, never pretend the via
+			// happened — block with the reason.
+			return RouteExplanation{Destination: dst, Via: "blocked", Reason: fmt.Sprintf("rule wants exit %q, but device exits need the exit-forward protocol (not in I4); blocking instead of drifting: %s", target, ruleDesc)}
+		}
+		return RouteExplanation{Destination: dst, Via: "via", Reason: fmt.Sprintf("via upstream %s per %s", target, ruleDesc)}
+	default:
+		return RouteExplanation{Destination: dst, Via: "direct", Reason: "direct per " + ruleDesc}
+	}
 }
 
 // ProbeTimeout bounds one ExplainProbed dial: the same budget as a
@@ -811,7 +1101,14 @@ const ProbeTimeout = 3 * time.Second
 //     Explain stays the pure, dial-free function for callers that
 //     only need the routing decision.
 func (e *Engine) ExplainProbed(ctx context.Context, dst string) (RouteExplanation, error) {
-	ex, err := e.explain(dst)
+	return e.ExplainProbedWithApp(ctx, "", dst)
+}
+
+// ExplainProbedWithApp is ExplainProbed with the calling app known
+// (R150 layer 1): the probe dials the same device the app-scoped
+// explanation names.
+func (e *Engine) ExplainProbedWithApp(ctx context.Context, app, dst string) (RouteExplanation, error) {
+	ex, err := e.ExplainWithApp(app, dst)
 	if err != nil || e.Dialer == nil {
 		if err == nil {
 			e.recordDecision(dst, ex, 0)
@@ -848,6 +1145,7 @@ func (e *Engine) ExplainProbed(ctx context.Context, dst string) (RouteExplanatio
 		return ex, nil
 	}
 	ex.RTT = time.Since(start)
+	e.RecordMeasurement(dev.PeerID, ex.RTT, 0)
 	conn.Close()
 	e.recordDecision(dst, ex, ex.RTT)
 	return ex, nil

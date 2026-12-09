@@ -118,6 +118,7 @@ type Server struct {
 	identify  *IdentifyHandler
 	subscribe *SubscribeHandler
 	subs      *SubscriberRegistry
+	announce  *AddrAnnounceHandler
 	forward   *Forwarder
 	once      sync.Once
 
@@ -142,6 +143,7 @@ func (s *Server) init() {
 		s.identify = &IdentifyHandler{Store: s.Store, Logger: s.Logger}
 		s.subs = NewSubscriberRegistry()
 		s.subscribe = &SubscribeHandler{Store: s.Store, Subs: s.subs, Logger: s.Logger}
+		s.announce = &AddrAnnounceHandler{Store: s.Store, Logger: s.Logger}
 		if s.Rendezvous == nil {
 			s.Rendezvous = NewRendezvousRegistry()
 		}
@@ -435,9 +437,10 @@ func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, str
 // roster-sync (0x02) to the RosterSyncHandler, roster-notice (0x03) to
 // the notice callback, identify (0x04) to the IdentifyHandler,
 // subscribe (0x05) to the SubscribeHandler, NAT probe (0x06) to the
-// NAT probe handler, rendezvous (0x07) to the rendezvous handler, and
-// reachability advert (0x08) to the reachability handler. The op byte
-// is read here, so the join handler's own layout (Handshake first) is
+// NAT probe handler, rendezvous (0x07) to the rendezvous handler,
+// reachability advert (0x08) to the reachability handler, and address
+// announce (0x09) to the AddrAnnounceHandler. The op byte is read
+// here, so the join handler's own layout (Handshake first) is
 // unchanged, and the relayed control endpoint routes through this same
 // function with the originator peer.
 //
@@ -474,6 +477,8 @@ func (s *Server) handleControlOpConn(ctx context.Context, conn Conn, peer core.P
 		return s.handleRendezvous(peer, stream)
 	case controlOpReachability:
 		return s.handleReachability(peer, stream)
+	case controlOpAnnounceAddrs:
+		return s.announce.HandleAs(ctx, peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)

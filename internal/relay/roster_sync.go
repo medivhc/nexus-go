@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -57,6 +58,14 @@ import (
 //	                      client acks each with an 8-byte frame.
 //	                      Persistent bidirectional control channel
 //	                      (see control_channel.go).
+//	op 0x09 announce-addrs member -> one frame: PeerID + addresses +
+//	                      device signature (see announce.go); manager
+//	                      -> status frame: ok + 8-byte big-endian new
+//	                      roster version, or error + reason. A member
+//	                      re-advertises the port its daemon actually
+//	                      listens on; the manager re-signs the entry
+//	                      with the root key. Renumbered from 0x04 at
+//	                      I4 integration: 0x04 was already identify.
 //
 // The pull response carries the revocation list alongside the roster
 // because JoinResponse has no revoked field: without it a member could
@@ -366,9 +375,10 @@ func dialManagerForSync(ctx context.Context, tr Transport, pool *PoolImpl, peer 
 	return relayConn, nil
 }
 
-// openSyncStream opens a 0x01 stream and writes the sync op byte. The
-// caller writes the request frame and reads the status frame.
-func openSyncStream(conn Conn) (Stream, error) {
+// openControlStream opens a 0x01 stream and writes the kind byte and
+// one op byte. The caller writes the request frame and reads the
+// status frame.
+func openControlStream(conn Conn, op byte) (Stream, error) {
 	stream, err := conn.OpenStream(transport.StreamControl)
 	if err != nil {
 		return nil, fmt.Errorf("roster-sync: open control stream: %w", err)
@@ -377,11 +387,17 @@ func openSyncStream(conn Conn) (Stream, error) {
 		stream.Close()
 		return nil, fmt.Errorf("roster-sync: write stream kind: %w", err)
 	}
-	if err := writeControlOp(stream, controlOpRosterSync); err != nil {
+	if err := writeControlOp(stream, op); err != nil {
 		stream.Close()
 		return nil, fmt.Errorf("roster-sync: write control op: %w", err)
 	}
 	return stream, nil
+}
+
+// openSyncStream opens a 0x01 stream and writes the sync op byte. The
+// caller writes the request frame and reads the status frame.
+func openSyncStream(conn Conn) (Stream, error) {
+	return openControlStream(conn, controlOpRosterSync)
 }
 
 // FetchManagerVersion asks the manager for its roster version (the
@@ -520,19 +536,38 @@ type SyncResult struct {
 	UnsignedResponse bool
 }
 
-// resolveManagerAddrs returns the manager's current addresses: the
+// ResolveManagerAddrs returns the manager's dial candidates: the
 // local roster's entry for the manager first (it tracks the manager
-// re-joining with new addresses), the persisted record's addresses as
-// fallback.
-func resolveManagerAddrs(store identity.Store, rec identity.ManagerRecord) []netip.AddrPort {
+// re-joining with new addresses), then the persisted record's
+// addresses — including the --via address that demonstrably worked
+// at join time. Both lists are merged (deduped), never shadowed: a
+// stale roster entry must not hide the one address that is known to
+// work, or a member could never reach the manager to announce its
+// own new addresses (the :4433/:14533 deadlock — the roster lied
+// about the manager AND the member's recorded fallback held the
+// same lie, because managerAddrsFor preferred the roster).
+func ResolveManagerAddrs(store identity.Store, rec identity.ManagerRecord) []netip.AddrPort {
+	seen := map[netip.AddrPort]bool{}
+	var out []netip.AddrPort
+	add := func(a netip.AddrPort) {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
 	if roster, err := store.Roster(); err == nil {
 		for _, d := range roster {
-			if d.PeerID == rec.Peer && len(d.Addrs) > 0 {
-				return append([]netip.AddrPort(nil), d.Addrs...)
+			if d.PeerID == rec.Peer {
+				for _, a := range d.Addrs {
+					add(a)
+				}
 			}
 		}
 	}
-	return append([]netip.AddrPort(nil), rec.Addrs...)
+	for _, a := range rec.Addrs {
+		add(a)
+	}
+	return out
 }
 
 // RefreshOnce performs one roster refresh against the manager recorded
@@ -554,7 +589,7 @@ func RefreshOnce(ctx context.Context, tr Transport, store identity.Store, pool *
 	if err != nil {
 		return SyncResult{}, fmt.Errorf("roster-sync: no manager recorded: %w", err)
 	}
-	addrs := resolveManagerAddrs(store, rec)
+	addrs := ResolveManagerAddrs(store, rec)
 	if len(addrs) == 0 {
 		return SyncResult{}, fmt.Errorf("roster-sync: manager %x has no addresses to dial", rec.Peer)
 	}
@@ -650,6 +685,15 @@ type Syncer struct {
 	// OnStatus, when set, is called after every attempt with the new
 	// status (the daemon persists it to sync.json).
 	OnStatus func(SyncStatus)
+	// AdvertiseAddrs, when set, is the addresses this daemon listens
+	// on (its --listen port). After a successful pull, the syncer
+	// compares them with the roster's entry for this device and, when
+	// they differ, announces them to the manager (op 0x09) so a
+	// changed listen port converges without a re-join — the retry
+	// for a daemon-start announce that found the manager down.
+	// SelfKey signs the announcement; without it no announce is sent.
+	AdvertiseAddrs []netip.AddrPort
+	SelfKey        ed25519.PrivateKey
 
 	mu        sync.Mutex
 	status    SyncStatus
@@ -767,6 +811,52 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 	}
 	if err == nil && len(res.NewlyRevoked) > 0 && s.OnRevoked != nil {
 		s.OnRevoked(res.NewlyRevoked)
+	}
+	if err == nil {
+		s.maybeAnnounce(ctx)
+	}
+}
+
+// maybeAnnounce re-advertises this device's listen addresses to the
+// manager when the freshly pulled roster still shows different ones
+// for this device (see Syncer.AdvertiseAddrs). Best-effort: a
+// failure is logged and retried after the next successful pull, and
+// the manager device never announces (its own entry is fixed by
+// RefreshOwnEntry at daemon start).
+func (s *Syncer) maybeAnnounce(ctx context.Context) {
+	if len(s.AdvertiseAddrs) == 0 || s.SelfKey == nil {
+		return
+	}
+	if _, err := s.Store.Root(); err == nil {
+		return // this device is the manager: nothing to announce
+	}
+	roster, err := s.Store.Roster()
+	if err != nil {
+		return
+	}
+	for _, d := range roster {
+		if d.PeerID != s.Self {
+			continue
+		}
+		if addrsEqual(d.Addrs, s.AdvertiseAddrs) {
+			return
+		}
+		ms, ok := s.Store.(ManagerSource)
+		if !ok {
+			return
+		}
+		rec, err := ms.Manager()
+		if err != nil {
+			return
+		}
+		version, err := AnnounceAddrs(ctx, s.Transport, s.Pool, rec.Peer, ResolveManagerAddrs(s.Store, rec), s.AdvertiseAddrs, s.Self, s.SelfKey)
+		if err != nil {
+			s.logf("announce-addrs failed (keeping last known roster): %v", err)
+			return
+		}
+		s.logf("announce-addrs: manager updated roster to version %d", version)
+		s.Trigger() // pull the corrected roster promptly
+		return
 	}
 }
 

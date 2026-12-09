@@ -22,41 +22,66 @@ import (
 //
 // 18081 is a RESERVED internal port: it is the hand-off between
 // mihomo and this daemon's own SOCKS5 server, not a user service
-// port. Do not publish a service on 18081, and do not run another
-// backend on it — the daemon binds it at startup, so anything else
-// there fails with "address already in use", and the publish health
-// probe (a bare TCP connect) would mistake the hand-off listener for
-// a live backend. (B8; telling the probe apart from a real backend
-// is I4 polish — a TCP connect cannot say what protocol serves a
-// port.)
+// port. Do not publish a service on 18081 (Publish refuses it),
+// and do not run another backend on it — the daemon binds it at
+// startup, so anything else there fails with "address already in
+// use", and the publish health probe (TCP + application layer)
+// would mistake the hand-off listener for a live backend. (B8; the
+// probe now refuses 18081 outright — see engine.go
+// probeLocalService — and EntryConfig.Validate refuses any entry
+// port that collides with it.)
 //
-// No external controller in I2: nothing in the daemon or the CLI
-// talks to mihomo over HTTP, and the controller is the half of the
-// hub.Parse startup that races mihomo's own log.SetLevel against
-// the controller server's first log line (a data race inside
-// mihomo v1.19.34, caught by -race). If a future iteration wants
-// the controller for doctor/diagnosis, re-add it then — and re-run
-// -race over the entry tests.
+// external-controller (I4, 遗留 14): the controller is back in the
+// entry config (default 127.0.0.1:9090), so doctor/diagnosis can
+// talk to mihomo over HTTP. It was removed in I2 because it is one
+// half of the upstream -race in mihomo v1.19.34 (see race_test.go);
+// it is back because the controller is needed for live diagnosis,
+// and the -race skip on the Entry tests stays in place — the race
+// is upstream and unfixable from here (v1.19.34 is the latest
+// release; see the I4 verdict in race_test.go).
 //
-// Rules: .internal -> the nexus-internal SOCKS5 upstream (this
-// daemon's own SOCKS5 server, which resolves against the roster and
-// never touches DNS); everything else -> DIRECT. The `no-resolve`
-// qualifier on the .internal rule tells mihomo not to resolve the
-// name for rule matching at all — the domain is passed through to
-// the SOCKS5 upstream unresolved, which is what makes the
-// never-leaks-to-public-DNS property hold at the mihomo layer too
-// (the resolver-level test proves it; see entry_test.go).
+// Rules (I4, R142): user rules are rendered into the mihomo config
+// and re-applied with hub.Parse on every SetRule (Entry.Reload,
+// driven by Engine.OnRulesChanged). The render maps:
 //
-// Reload (I4): SetRule in I2 is Unimplemented, so the entry renders
-// its config once at Start. The hub.Parse reload path SPK-3 verified
-// (re-Parse with new YAML) is what I4's rule push will use; nothing
-// in I2 calls it.
+//	domain suffix -> DOMAIN-SUFFIX,<domain>,<target>,no-resolve
+//	exact domain  -> DOMAIN,<domain>,<target>,no-resolve
+//	CIDR          -> IP-CIDR,<cidr>,<target>,no-resolve
+//	direct        -> DIRECT
+//	block         -> REJECT
+//	via (socks5 upstream) -> nexus-via (a SOCKS5 proxy group at
+//	  the rule's ViaTarget; the daemon's SOCKS5 layer dials it)
+//	via (exit:<device>)   -> REJECT with a comment: a device exit
+//	  needs the exit-forward protocol (I5) and must never
+//	  silently go direct.
+//
+// .internal still goes to nexus-internal (the daemon's own SOCKS5
+// server, which resolves against the roster and never touches
+// DNS); everything else falls through to MATCH,DIRECT.
+//
+// Reload (I4): SetRule in I2 was Unimplemented, so the entry
+// rendered its config once at Start. The hub.Parse reload path
+// SPK-3 verified (re-Parse with new YAML) is what rule push uses;
+// the entry keeps its current rules and re-renders on Reload.
 
 // EntryConfig tunes the unified entry. Zero values mean the defaults.
 type EntryConfig struct {
 	MixedPort     int // SOCKS5+HTTP mixed port, default 1080
 	HTTPPort      int // HTTP proxy port, default 8080
 	InternalSOCKS int // M5 internal SOCKS5 hand-off port, default 18081
+	// InternalDNS is the port of the daemon's own .internal DNS
+	// authority (internal_dns.go). 0 means "not started": the
+	// nameserver-policy line is omitted. Entry.Start always starts
+	// the authority and fills this in before rendering.
+	InternalDNS int
+	// ExternalController is the mihomo external-controller listen
+	// address ("" disables it). Default 127.0.0.1:9090.
+	ExternalController string
+	// UpstreamSOCKS5 is the optional upstream SOCKS5 proxy used for
+	// public UDP via SOCKS5 UDP ASSOCIATE (R111) and for via rules
+	// whose target is a socks5:// URL. "" means "no upstream":
+	// public UDP goes out directly (R102).
+	UpstreamSOCKS5 string
 	// DNS lists the upstream nameservers mihomo uses for public
 	// names. .internal names never reach them (see above).
 	DNS []string
@@ -65,11 +90,47 @@ type EntryConfig struct {
 // DefaultEntryConfig returns the I2 entry ports.
 func DefaultEntryConfig() EntryConfig {
 	return EntryConfig{
-		MixedPort:     1080,
-		HTTPPort:      8080,
-		InternalSOCKS: 18081,
-		DNS:           []string{"223.5.5.5"},
+		MixedPort:          1080,
+		HTTPPort:           8080,
+		InternalSOCKS:      18081,
+		ExternalController: "127.0.0.1:9090",
+		DNS:                []string{"223.5.5.5"},
 	}
+}
+
+// Validate rejects entry configs that cannot work: ports out of
+// range, two entry ports colliding, or any user-facing port sitting
+// on the reserved hand-off port 18081 (B8 — the daemon's own
+// listener would be shadowed and the publish probe would lie).
+// It runs before Start binds anything, so a bad config fails fast
+// with the port named instead of half-starting.
+func (c EntryConfig) Validate() error {
+	cfg := c.withDefaults()
+	for name, port := range map[string]int{"mixed-port": cfg.MixedPort, "http-port": cfg.HTTPPort, "internal-socks": cfg.InternalSOCKS} {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("routing: entry %s port %d out of range", name, port)
+		}
+	}
+	if cfg.MixedPort == cfg.HTTPPort {
+		return fmt.Errorf("routing: entry mixed-port and http-port collide on %d", cfg.MixedPort)
+	}
+	if cfg.MixedPort == cfg.InternalSOCKS || cfg.HTTPPort == cfg.InternalSOCKS {
+		return fmt.Errorf("routing: entry port collides with the reserved internal hand-off port %d (B8)", cfg.InternalSOCKS)
+	}
+	if cfg.MixedPort == ReservedInternalPort || cfg.HTTPPort == ReservedInternalPort {
+		return fmt.Errorf("routing: entry port %d is the reserved internal hand-off port (B8)", ReservedInternalPort)
+	}
+	if cfg.ExternalController != "" {
+		if _, _, err := net.SplitHostPort(cfg.ExternalController); err != nil {
+			return fmt.Errorf("routing: bad external-controller address %q: %w", cfg.ExternalController, err)
+		}
+	}
+	if cfg.UpstreamSOCKS5 != "" {
+		if _, _, err := net.SplitHostPort(cfg.UpstreamSOCKS5); err != nil {
+			return fmt.Errorf("routing: bad upstream SOCKS5 address %q: %w", cfg.UpstreamSOCKS5, err)
+		}
+	}
+	return nil
 }
 
 func (c EntryConfig) withDefaults() EntryConfig {
@@ -83,6 +144,12 @@ func (c EntryConfig) withDefaults() EntryConfig {
 	if c.InternalSOCKS != 0 {
 		d.InternalSOCKS = c.InternalSOCKS
 	}
+	if c.ExternalController != "" {
+		d.ExternalController = c.ExternalController
+	}
+	if c.UpstreamSOCKS5 != "" {
+		d.UpstreamSOCKS5 = c.UpstreamSOCKS5
+	}
 	if len(c.DNS) > 0 {
 		d.DNS = c.DNS
 	}
@@ -91,8 +158,10 @@ func (c EntryConfig) withDefaults() EntryConfig {
 
 // renderEntryYAML renders the mihomo config for the entry. It is a
 // pure function so tests can assert on it (bind-address, rules,
-// ports) without starting mihomo.
-func renderEntryYAML(cfg EntryConfig) string {
+// ports) without starting mihomo. rules are the user rules in R150
+// order; the .internal rule is always first (it must win over any
+// user suffix that could otherwise swallow .internal names).
+func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "mode: rule\n")
 	fmt.Fprintf(&b, "log-level: warning\n")
@@ -100,6 +169,9 @@ func renderEntryYAML(cfg EntryConfig) string {
 	fmt.Fprintf(&b, "bind-address: 127.0.0.1\n")
 	fmt.Fprintf(&b, "mixed-port: %d\n", cfg.MixedPort)
 	fmt.Fprintf(&b, "port: %d\n", cfg.HTTPPort)
+	if cfg.ExternalController != "" {
+		fmt.Fprintf(&b, "external-controller: %s\n", cfg.ExternalController)
+	}
 	fmt.Fprintf(&b, "dns:\n")
 	fmt.Fprintf(&b, "  enable: true\n")
 	fmt.Fprintf(&b, "  ipv6: false\n")
@@ -107,15 +179,101 @@ func renderEntryYAML(cfg EntryConfig) string {
 	for _, ns := range cfg.DNS {
 		fmt.Fprintf(&b, "    - %s\n", ns)
 	}
+	// The .internal authority (internal_dns.go): mihomo's UDP path
+	// resolves every domain target to an IP before the datagram
+	// reaches a proxy, so .internal names need a local answer —
+	// public DNS has none. The policy sends only +.internal to
+	// the daemon's own server; everything else uses the
+	// configured nameservers above.
+	if cfg.InternalDNS != 0 {
+		fmt.Fprintf(&b, "  nameserver-policy:\n")
+		fmt.Fprintf(&b, "    \"+.internal\": \"127.0.0.1:%d\"\n", cfg.InternalDNS)
+	}
+	// Via rules that point at a socks5 upstream need one proxy
+	// group per distinct upstream; collect them first so the
+	// proxies section is complete before the rules reference it.
+	viaProxies := map[string]string{} // upstream -> group name
+	viaNames := []string{}
+	for _, r := range rules {
+		if r.Action != ActionVia || !strings.HasPrefix(r.ViaTarget, "socks5://") {
+			continue
+		}
+		up := strings.TrimPrefix(r.ViaTarget, "socks5://")
+		if _, ok := viaProxies[up]; !ok {
+			name := fmt.Sprintf("nexus-via-%d", len(viaNames)+1)
+			viaProxies[up] = name
+			viaNames = append(viaNames, up)
+		}
+	}
 	fmt.Fprintf(&b, "proxies:\n")
 	fmt.Fprintf(&b, "  - name: nexus-internal\n")
 	fmt.Fprintf(&b, "    type: socks5\n")
 	fmt.Fprintf(&b, "    server: 127.0.0.1\n")
 	fmt.Fprintf(&b, "    port: %d\n", cfg.InternalSOCKS)
+	// udp: true is load-bearing, not cosmetic: mihomo's rule
+	// matcher skips a proxy for UDP traffic when its
+	// SupportUDP() is false ("<name> UDP is not supported"),
+	// so without this line the DOMAIN-SUFFIX,internal rule
+	// silently falls through to MATCH,DIRECT for every UDP
+	// packet — and DIRECT then fails resolving .internal
+	// ("couldn't find ip") because the name is not in public
+	// DNS. Live-caught 2026-12-09: UDP .internal via the
+	// mixed port timed out while TCP worked and UDP via the
+	// internal SOCKS directly echoed fine.
+	fmt.Fprintf(&b, "    udp: true\n")
+	for _, up := range viaNames {
+		host, port, _ := net.SplitHostPort(up)
+		fmt.Fprintf(&b, "  - name: %s\n", viaProxies[up])
+		fmt.Fprintf(&b, "    type: socks5\n")
+		fmt.Fprintf(&b, "    server: %s\n", host)
+		fmt.Fprintf(&b, "    port: %s\n", port)
+		// Same SupportUDP gate as nexus-internal: a via rule
+		// over UDP must be able to match its proxy.
+		fmt.Fprintf(&b, "    udp: true\n")
+	}
 	fmt.Fprintf(&b, "rules:\n")
 	fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,internal,nexus-internal,no-resolve\n")
+	for _, r := range rules {
+		target := mihomoTarget(r, viaProxies)
+		if r.Domain != "" {
+			kind := "DOMAIN-SUFFIX"
+			if r.Exact {
+				kind = "DOMAIN"
+			}
+			fmt.Fprintf(&b, "  - %s,%s,%s,no-resolve\n", kind, r.Domain, target)
+		}
+		if r.CIDR != "" {
+			fmt.Fprintf(&b, "  - IP-CIDR,%s,%s,no-resolve\n", r.CIDR, target)
+		}
+		if r.Domain == "" && r.CIDR == "" {
+			// App-only rule: mihomo has no app selector, so it
+			// cannot be expressed here. It is still enforced
+			// by the engine (Explain / SOCKS5 layer); the
+			// render notes it so the gap is visible, not silent.
+			fmt.Fprintf(&b, "  # app-only rule app=%q action=%s is enforced by the engine, not by mihomo (no app selector)\n", r.App, r.Action)
+		}
+	}
 	fmt.Fprintf(&b, "  - MATCH,DIRECT\n")
 	return b.String()
+}
+
+// mihomoTarget maps a rule action to a mihomo rule target. A device
+// exit (exit:<device>) maps to REJECT: without the exit-forward
+// protocol the traffic must not silently go DIRECT (R107).
+func mihomoTarget(r Rule, viaProxies map[string]string) string {
+	switch r.Action {
+	case ActionBlock:
+		return "REJECT"
+	case ActionVia:
+		if strings.HasPrefix(r.ViaTarget, "socks5://") {
+			if name, ok := viaProxies[strings.TrimPrefix(r.ViaTarget, "socks5://")]; ok {
+				return name
+			}
+		}
+		return "REJECT"
+	default:
+		return "DIRECT"
+	}
 }
 
 // Entry is the unified entry: mihomo (mixed-port + HTTP proxy) in
@@ -124,9 +282,16 @@ type Entry struct {
 	engine *Engine
 	cfg    EntryConfig
 	socks  *socks5Server
+	// dns is the .internal DNS authority (internal_dns.go): it
+	// answers the +.internal nameserver-policy mihomo is rendered
+	// with, so UDP targets resolve to an address the SOCKS5 layer
+	// can reverse back to the service name.
+	dns *internalDNS
 	// started tracks whether hub.Parse has applied a config, so Stop
 	// only calls executor.Shutdown when there is something to stop.
 	started bool
+	// rules is the last rendered user rule set (R150 order).
+	rules []Rule
 }
 
 // NewEntry builds an Entry over engine. cfg zero values become the
@@ -143,23 +308,43 @@ func (en *Entry) Config() EntryConfig { return en.cfg }
 // it as soon as its rules apply), then applies the mihomo config.
 // The internal SOCKS5 listener binds 127.0.0.1 only.
 //
-// A partial bind is a failure, not a success (B7): hub.Parse
+// A partial bind is a failure, not a success (B7, 遗留 22): hub.Parse
 // returns nil even when one of mihomo's listeners cannot bind (the
 // bind error only appears in mihomo's log), so Start verifies both
 // ports actually accept TCP after Parse and returns an error naming
 // any port that never comes up. The daemon keeps running QUIC on a
 // Start error, but its log then says the entry failed instead of
-// claiming it is listening.
+// claiming it is listening — and daemon.json records entry_ok=false
+// so `nexus doctor` and the console can see it.
 func (en *Entry) Start() error {
+	if err := en.cfg.Validate(); err != nil {
+		return err
+	}
+	if en.engine != nil {
+		if rules, err := en.engine.Rules(); err == nil {
+			en.rules = rules
+		}
+	}
+	// The .internal DNS authority first: mihomo is rendered with
+	// a nameserver-policy pointing at it, and the internal SOCKS5
+	// server reverses its allocations back to service names.
+	// Without it UDP .internal has no answer (see internal_dns.go).
+	dnsSrv, err := newInternalDNS()
+	if err != nil {
+		return fmt.Errorf("routing: internal DNS: %w", err)
+	}
+	en.dns = dnsSrv
+	en.cfg.InternalDNS = dnsSrv.Port()
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", en.cfg.InternalSOCKS))
 	if err != nil {
+		dnsSrv.Close()
 		return fmt.Errorf("routing: internal SOCKS5 listen 127.0.0.1:%d: %w", en.cfg.InternalSOCKS, err)
 	}
-	en.socks = &socks5Server{engine: en.engine, listener: ln}
+	en.socks = &socks5Server{engine: en.engine, listener: ln, upstream: en.cfg.UpstreamSOCKS5, resolveIP: dnsSrv.Lookup}
 	go en.socks.serve()
 
 	route.SetEmbedMode(true)
-	yaml := renderEntryYAML(en.cfg)
+	yaml := renderEntryYAML(en.cfg, en.rules)
 	// Pre-flight bind check (B7): hub.Parse swallows mihomo's bind
 	// errors, and a post-Parse TCP probe cannot tell a squatter's
 	// listener from mihomo's — any process that accepts TCP makes
@@ -173,10 +358,12 @@ func (en *Entry) Start() error {
 	// residual risk, not covered.
 	if bad := en.preflightPorts(); len(bad) > 0 {
 		ln.Close()
+		dnsSrv.Close()
 		return fmt.Errorf("routing: unified entry port(s) %v on 127.0.0.1 already in use; entry is down, QUIC service access still works", bad)
 	}
 	if err := hub.Parse([]byte(yaml)); err != nil {
 		ln.Close()
+		dnsSrv.Close()
 		return fmt.Errorf("routing: mihomo hub.Parse: %w", err)
 	}
 	// Verify the listeners hub.Parse was asked for: a port taken by
@@ -185,6 +372,7 @@ func (en *Entry) Start() error {
 	if bad := en.unboundPorts(); len(bad) > 0 {
 		executor.Shutdown()
 		ln.Close()
+		dnsSrv.Close()
 		return fmt.Errorf("routing: unified entry failed to bind port(s) %v on 127.0.0.1 (already in use?); entry is down, QUIC service access still works", bad)
 	}
 	en.started = true
@@ -240,12 +428,43 @@ func (en *Entry) unboundPorts() []int {
 	return bad
 }
 
+// Reload re-renders the mihomo config with a new rule set and
+// re-applies it (R142 rule push). It is what Engine.OnRulesChanged
+// calls after every SetRule/ApplyPolicyBundle/Rollback, so a rule
+// takes effect without a daemon restart. On an unstarted Entry it
+// only records the rules for the next Start. A failed reload keeps
+// the previous mihomo config running (hub.Parse either applies the
+// new config or errors) and reports the error — the caller logs it
+// loudly instead of claiming the new rules are live.
+func (en *Entry) Reload(rules []Rule) error {
+	en.rules = append([]Rule(nil), rules...)
+	if !en.started {
+		return nil
+	}
+	route.SetEmbedMode(true)
+	if err := hub.Parse([]byte(renderEntryYAML(en.cfg, en.rules))); err != nil {
+		return fmt.Errorf("routing: mihomo reload: %w", err)
+	}
+	if bad := en.unboundPorts(); len(bad) > 0 {
+		return fmt.Errorf("routing: mihomo reload left port(s) %v unbound on 127.0.0.1", bad)
+	}
+	return nil
+}
+
+// Rules returns the last rendered user rule set (R150 order).
+func (en *Entry) Rules() []Rule { return append([]Rule(nil), en.rules...) }
+
 // Stop shuts the entry down: mihomo first, then the internal SOCKS5
-// listener. It is safe to call on an unstarted Entry.
+// listener and the .internal DNS authority. It is safe to call on an
+// unstarted Entry.
 func (en *Entry) Stop() error {
 	if en.started {
 		executor.Shutdown()
 		en.started = false
+	}
+	if en.dns != nil {
+		en.dns.Close()
+		en.dns = nil
 	}
 	if en.socks != nil && en.socks.listener != nil {
 		return en.socks.listener.Close()

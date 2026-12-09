@@ -20,12 +20,13 @@ func init() {
 	Register("unpublish", cmdUnpublish)
 }
 
-const servicesUsage = `usage: nexus services
+const servicesUsage = `usage: nexus services [--all]
 
 List the services published on this device: name, protocol, port and
-health. The daemon only knows its own published services in I2 —
-there is no network-wide service discovery yet (R123), so services
-published on other devices are listed by those devices, not here.
+health. With --all, list every published service in the network
+(P3): services on other devices are fetched over the QUIC control
+plane, and devices that cannot be reached are named instead of
+failing the call.
 `
 
 const publishUsage = `usage: nexus publish <name> <port> [--proto tcp|udp|http]
@@ -39,9 +40,10 @@ network can reach it by name: <name>.<this-device>.internal.
   --proto   tcp (default), udp or http
 
 Only services listening on this device may be published here (R37).
-The daemon checks the name belongs to this device; a port that is not
-listening yet is still published, but listed with health "unknown"
-until it answers.
+The daemon probes the port first (TCP + application layer: http gets
+a real GET /) and refuses a port nothing answers on — start the
+service, then publish it. Port 18081 is reserved for the daemon's
+internal hand-off listener (B8) and can never be published.
 `
 
 const unpublishUsage = `usage: nexus unpublish <name>
@@ -63,19 +65,38 @@ func cmdServices(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFlags(flags); err != nil {
+	if err := checkFlags(flags, "all"); err != nil {
 		return err
 	}
 	if len(pos) != 0 {
-		return fmt.Errorf("usage: nexus services")
+		return fmt.Errorf("usage: nexus services [--all]")
 	}
 	c, err := control.DialLocal()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := c.Directory
+	if _, all := flags["all"]; all {
+		resp, err := client.ListAllServices(ctx, connect.NewRequest(&nexusv1.ListAllServicesRequest{}))
+		if err != nil {
+			return fmt.Errorf("list all services: %w", err)
+		}
+		svcs := resp.Msg.GetServices()
+		if len(svcs) == 0 {
+			fmt.Println("no services published anywhere in the network")
+		} else {
+			fmt.Printf("%-42s %-16s %-6s %-6s %s\n", "NAME", "DEVICE", "PROTO", "PORT", "HEALTH")
+			for _, s := range svcs {
+				fmt.Printf("%-42s %-16s %-6s %-6d %s\n", s.GetName(), s.GetDevice(), s.GetProto(), s.GetPort(), healthLabel(s.GetHealth()))
+			}
+		}
+		for _, d := range resp.Msg.GetUnreachableDevices() {
+			fmt.Printf("unreachable: %s (its services are not listed)\n", d)
+		}
+		return nil
+	}
 	resp, err := client.ListServices(ctx, connect.NewRequest(&nexusv1.ListServicesRequest{}))
 	if err != nil {
 		return fmt.Errorf("list services: %w", err)
