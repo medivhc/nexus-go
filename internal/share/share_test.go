@@ -1,0 +1,471 @@
+package share
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStoreLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, "dev-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// File target must exist.
+	root := t.TempDir()
+	sh, token, err := st.Create(KindFile, root, 3600, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token == "" || !strings.HasPrefix(token, "sh_") {
+		t.Fatalf("bad token %q", token)
+	}
+	if !sh.ReadOnly {
+		t.Fatal("shares are read-only by default")
+	}
+	if got := sh.Status(time.Now()); got != StatusActive {
+		t.Fatalf("status = %s, want active", got)
+	}
+	// Resolve is free and does not consume.
+	if _, err := st.Resolve(token); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if _, err := st.Resolve("sh_00000000000000000000000000000000"); !isNotFound(err) {
+		t.Fatalf("unknown token: err = %v, want ErrNotFound", err)
+	}
+	// One use per Use call; the second exhausts max_uses=2.
+	if _, err := st.Use(sh.ID); err != nil {
+		t.Fatalf("use 1: %v", err)
+	}
+	if _, err := st.Use(sh.ID); err != nil {
+		t.Fatalf("use 2: %v", err)
+	}
+	if _, err := st.Use(sh.ID); !isNotFound(err) {
+		t.Fatalf("use 3: err = %v, want ErrNotFound (exhausted)", err)
+	}
+	if _, err := st.Resolve(token); !isNotFound(err) {
+		t.Fatalf("resolve exhausted: err = %v, want ErrNotFound", err)
+	}
+	if got := sh.Status(time.Now()); got != StatusExhausted {
+		t.Fatalf("status = %s, want exhausted", got)
+	}
+	// Persistence: a fresh store over the same dir sees the share.
+	st2, err := NewStore(dir, "dev-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := st2.Get(sh.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Uses != 2 || got.Status(time.Now()) != StatusExhausted {
+		t.Fatalf("reloaded: uses=%d status=%s", got.Uses, got.Status(time.Now()))
+	}
+	// Revoke: resolve fails, revoke twice fails.
+	if err := st2.Revoke(sh.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if err := st2.Revoke(sh.ID); err == nil {
+		t.Fatal("double revoke must fail")
+	}
+	if _, err := st2.Resolve(token); !isNotFound(err) {
+		t.Fatalf("resolve revoked: err = %v, want ErrNotFound", err)
+	}
+}
+
+func isNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unknown or unusable")
+}
+
+func TestStoreExpiry(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, "dev-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, token, err := st.Create(KindTCP, "vnc", 3600, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force expiry by moving the stored deadline into the past.
+	sh.ExpiresAt = time.Now().Add(-time.Second)
+	if got := sh.Status(time.Now()); got != StatusExpired {
+		t.Fatalf("status = %s, want expired", got)
+	}
+	if _, err := st.Resolve(token); !isNotFound(err) {
+		t.Fatalf("resolve expired: err = %v, want ErrNotFound", err)
+	}
+	if _, err := st.Use(sh.ID); !isNotFound(err) {
+		t.Fatalf("use expired: err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestStoreValidation(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, "dev-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ kind, target string }{
+		{"bogus", "x"},
+		{KindFile, "relative/path"},
+		{KindFile, "/nonexistent/path/xyz"},
+		{KindTCP, "has space"},
+		{KindTerminal, "noslash"},
+		{KindTerminal, "/onlysession"},
+	}
+	for _, c := range cases {
+		if _, _, err := st.Create(c.kind, c.target, 0, 0, false); err == nil {
+			t.Errorf("Create(%q, %q) must fail", c.kind, c.target)
+		}
+	}
+	if _, _, err := st.Create(KindTerminal, "dev-a/sess-1", 0, 0, true); err != nil {
+		t.Fatalf("terminal create: %v", err)
+	}
+}
+
+func TestGuideTiers(t *testing.T) {
+	sh := &Share{Kind: KindTCP, Target: "vnc", Device: "dev-a", ReadOnly: true}
+	g := Guide(sh, "sh_abc")
+	if !strings.Contains(g.BrowserPath, "sh_abc") || !strings.Contains(g.BrowserPath, "/#/share/") {
+		t.Fatalf("browser path = %q", g.BrowserPath)
+	}
+	if g.ConnectCommand != "nexus connect --share sh_abc" {
+		t.Fatalf("connect command = %q", g.ConnectCommand)
+	}
+	if !strings.Contains(g.NativeHint, "15900") || !strings.Contains(strings.ToLower(g.NativeHint), "read-only") {
+		t.Fatalf("VNC native hint = %q", g.NativeHint)
+	}
+}
+
+// --- RFB filter ---
+
+// fakeVNCServer drives one side of a handshake against the filter:
+// it returns the server bytes for each step, and records what the
+// filter forwarded.
+func TestRFBFilterHandshakeAndDrop(t *testing.T) {
+	f := NewRFBFilter()
+	// Client version.
+	out, err := f.Client([]byte("RFB 003.008\n"))
+	if err != nil || string(out) != "RFB 003.008\n" {
+		t.Fatalf("version: out=%q err=%v", out, err)
+	}
+	// Server security list: 1 type, None.
+	out, err = f.Server([]byte{0x01, 0x01})
+	if err != nil || !bytes.Equal(out, []byte{0x01, 0x01}) {
+		t.Fatalf("seclist: out=%x err=%v", out, err)
+	}
+	// Client selects None.
+	out, err = f.Client([]byte{0x01})
+	if err != nil || !bytes.Equal(out, []byte{0x01}) {
+		t.Fatalf("select: out=%x err=%v", out, err)
+	}
+	// Server SecurityResult OK.
+	out, err = f.Server([]byte{0x00, 0x00, 0x00, 0x00})
+	if err != nil || !bytes.Equal(out, []byte{0x00, 0x00, 0x00, 0x00}) {
+		t.Fatalf("secresult: out=%x err=%v", out, err)
+	}
+	// ClientInit (shared).
+	out, err = f.Client([]byte{0x01})
+	if err != nil || !bytes.Equal(out, []byte{0x01}) {
+		t.Fatalf("clientinit: out=%x err=%v", out, err)
+	}
+	// ServerInit: 24 fixed + 4-byte name len + name.
+	init := make([]byte, 28)
+	binary.BigEndian.PutUint32(init[24:28], 4)
+	init = append(init, []byte("test")...)
+	out, err = f.Server(init)
+	if err != nil || !bytes.Equal(out, init) {
+		t.Fatalf("serverinit: out len=%d err=%v", len(out), err)
+	}
+	// Typed messages in one chunk: SetPixelFormat (20) + SetEncodings
+	// (4+4) + FramebufferUpdateRequest (10) + KeyEvent (8, DROP) +
+	// PointerEvent (6, DROP) + ClientCutText (8+5, DROP).
+	var msgs []byte
+	msgs = append(msgs, make([]byte, 20)...) // type 0
+	enc := []byte{0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}
+	msgs = append(msgs, enc...)
+	fbur := []byte{0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	msgs = append(msgs, fbur...)
+	key := []byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61}
+	msgs = append(msgs, key...)
+	ptr := []byte{0x05, 0x01, 0x00, 0x10, 0x00, 0x20}
+	msgs = append(msgs, ptr...)
+	cut := []byte{0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05}
+	cut = append(cut, []byte("hello")...)
+	msgs = append(msgs, cut...)
+	out, err = f.Client(msgs)
+	if err != nil {
+		t.Fatalf("typed: %v", err)
+	}
+	want := append(append([]byte{}, make([]byte, 20)...), enc...)
+	want = append(want, fbur...)
+	if !bytes.Equal(out, want) {
+		t.Fatalf("typed forwarded = %d bytes, want %d (allowed only)", len(out), len(want))
+	}
+	// Server bytes in typed state pass through.
+	out, err = f.Server([]byte{0x00, 0x01, 0x02, 0x03})
+	if err != nil || !bytes.Equal(out, []byte{0x00, 0x01, 0x02, 0x03}) {
+		t.Fatalf("server typed: out=%x err=%v", out, err)
+	}
+}
+
+// TestRFBFilterServerSpeaksFirst (I5 C1 live catch, 2026-12-10): a
+// real VNC server sends its version banner on connect, before the
+// client sends its version — and the client waits for the banner
+// before sending its version. A filter that holds server bytes
+// until the client version arrives deadlocks the handshake: the
+// banner must flow at once, even in the initial state.
+func TestRFBFilterServerSpeaksFirst(t *testing.T) {
+	f := NewRFBFilter()
+	// The server's banner arrives first, before any client bytes.
+	out, err := f.Server([]byte("RFB 003.008\n"))
+	if err != nil || string(out) != "RFB 003.008\n" {
+		t.Fatalf("server banner held: out=%q err=%v (deadlocks a real client)", out, err)
+	}
+	// Now the client's version flows, and the handshake proceeds.
+	out, err = f.Client([]byte("RFB 003.008\n"))
+	if err != nil || string(out) != "RFB 003.008\n" {
+		t.Fatalf("client version: out=%q err=%v", out, err)
+	}
+	out, err = f.Server([]byte{0x01, 0x02})
+	if err != nil || !bytes.Equal(out, []byte{0x01, 0x02}) {
+		t.Fatalf("seclist: out=%x err=%v", out, err)
+	}
+	// VNC-Auth selected: the challenge flows, the response flows,
+	// the result flows — the whole auth handshake, server-first.
+	out, err = f.Client([]byte{0x02})
+	if err != nil || !bytes.Equal(out, []byte{0x02}) {
+		t.Fatalf("select auth: out=%x err=%v", out, err)
+	}
+	challenge := make([]byte, 16)
+	out, err = f.Server(challenge)
+	if err != nil || !bytes.Equal(out, challenge) {
+		t.Fatalf("challenge: out len=%d err=%v", len(out), err)
+	}
+	response := make([]byte, 16)
+	out, err = f.Client(response)
+	if err != nil || !bytes.Equal(out, response) {
+		t.Fatalf("response: out len=%d err=%v", len(out), err)
+	}
+	out, err = f.Server([]byte{0x00, 0x00, 0x00, 0x00})
+	if err != nil || !bytes.Equal(out, []byte{0x00, 0x00, 0x00, 0x00}) {
+		t.Fatalf("secresult: out=%x err=%v", out, err)
+	}
+}
+
+func TestRFBFilterSplitChunks(t *testing.T) {
+	f := NewRFBFilter()
+	// Feed the whole handshake + one KeyEvent one byte at a time;
+	// the result must match the unfragmented run.
+	var clientStream []byte
+	clientStream = append(clientStream, []byte("RFB 003.008\n")...)
+	clientStream = append(clientStream, 0x01)                                                      // select None
+	clientStream = append(clientStream, 0x01)                                                      // ClientInit
+	clientStream = append(clientStream, make([]byte, 20)...)                                       // SetPixelFormat
+	clientStream = append(clientStream, []byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61}...) // KeyEvent (drop)
+	serverStream := []byte{0x01, 0x01}
+	serverStream = append(serverStream, []byte{0x00, 0x00, 0x00, 0x00}...)
+	init := make([]byte, 28)
+	binary.BigEndian.PutUint32(init[24:28], 4)
+	serverStream = append(serverStream, init...)
+	serverStream = append(serverStream, []byte("test")...)
+	// Interleave: client version first, then server list, etc. Feed
+	// byte-by-byte in lockstep order: version | seclist | select |
+	// secresult | clientinit | serverinit | typed.
+	steps := []struct {
+		dir  string
+		data []byte
+	}{
+		{"c", []byte("RFB 003.008\n")},
+		{"s", []byte{0x01, 0x01}},
+		{"c", []byte{0x01}},
+		{"s", []byte{0x00, 0x00, 0x00, 0x00}},
+		{"c", []byte{0x01}},
+		{"s", serverStream[6:]}, // serverinit (skip the already-fed 6 bytes)
+		{"c", append(append([]byte{}, make([]byte, 20)...), []byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61}...)},
+	}
+	var gotClient []byte
+	for _, st := range steps {
+		for _, b := range st.data {
+			var out []byte
+			var err error
+			if st.dir == "c" {
+				out, err = f.Client([]byte{b})
+			} else {
+				out, err = f.Server([]byte{b})
+			}
+			if err != nil {
+				t.Fatalf("feed %s %x: %v", st.dir, b, err)
+			}
+			if st.dir == "c" {
+				gotClient = append(gotClient, out...)
+			}
+		}
+	}
+	_ = clientStream
+	want := append(append([]byte{}, []byte("RFB 003.008\n")...), 0x01, 0x01)
+	want = append(want, make([]byte, 20)...)
+	if !bytes.Equal(gotClient, want) {
+		t.Fatalf("split-chunk client forwarded = %d bytes, want %d", len(gotClient), len(want))
+	}
+}
+
+func TestRFBFilterUnsupportedSecurity(t *testing.T) {
+	f := NewRFBFilter()
+	if _, err := f.Client([]byte("RFB 003.008\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Server([]byte{0x01, 0x13}); err != nil { // one type: 19 VeNCrypt
+		t.Fatal(err)
+	}
+	if _, err := f.Client([]byte{0x13}); err == nil {
+		t.Fatal("unknown security type must fail closed")
+	}
+}
+
+func TestRFBFilterVNCAuth(t *testing.T) {
+	f := NewRFBFilter()
+	if _, err := f.Client([]byte("RFB 003.008\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Server([]byte{0x01, 0x02}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Client([]byte{0x02}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Server(make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Client(make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Server([]byte{0x00, 0x00, 0x00, 0x00}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Client([]byte{0x00}); err != nil {
+		t.Fatal(err)
+	}
+	init := make([]byte, 28)
+	if _, err := f.Server(init); err != nil {
+		t.Fatal(err)
+	}
+	// Now typed: a PointerEvent must be dropped.
+	out, err := f.Client([]byte{0x05, 0x00, 0x00, 0x01, 0x00, 0x02})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("pointer event forwarded %d bytes, want 0", len(out))
+	}
+}
+
+// --- desktop discovery ---
+
+func TestDiscoverDesktopNone(t *testing.T) {
+	// No VNC/RDP server runs in the sandbox test env: empty result.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if got := DiscoverDesktop(ctx); len(got) != 0 {
+		t.Fatalf("discover = %+v, want empty", got)
+	}
+}
+
+func TestDiscoverDesktopFakeVNC(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:5900")
+	if err != nil {
+		t.Skipf("5900 busy: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			fmt.Fprint(c, "RFB 003.008\n")
+			// Hold the connection briefly so the probe can read.
+			time.Sleep(100 * time.Millisecond)
+			c.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got := DiscoverDesktop(ctx)
+	found := false
+	for _, s := range got {
+		if s.Kind == "vnc" && s.Port == 5900 && s.Banner == "RFB 003.008" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("discover = %+v, want a vnc entry with banner RFB 003.008", got)
+	}
+}
+
+// --- file jail ---
+
+func TestResolveRel(t *testing.T) {
+	root := t.TempDir()
+	if _, err := ResolveRel(root, "../escape"); err == nil {
+		t.Fatal(".. escape must fail")
+	}
+	if _, err := ResolveRel(root, "/abs"); err == nil {
+		t.Fatal("absolute path must fail")
+	}
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ResolveRel(root, "sub/../sub")
+	if err != nil || p != sub {
+		t.Fatalf("ResolveRel(sub/../sub) = %q, %v", p, err)
+	}
+	// Symlink escape.
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveRel(root, "link/x"); err == nil {
+		t.Fatal("symlink escape must fail")
+	}
+	// Symlink to inside is fine.
+	inside := filepath.Join(root, "real")
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, filepath.Join(root, "ok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveRel(root, "ok"); err != nil {
+		t.Fatalf("symlink inside: %v", err)
+	}
+}
+
+func TestReadChunk(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f.bin")
+	data := bytes.Repeat([]byte("abcd"), 1000)
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, total, err := ReadChunk(p, 10, 8)
+	if err != nil || total != 4000 || !bytes.Equal(got, data[10:18]) {
+		t.Fatalf("chunk = %q total=%d err=%v", got, total, err)
+	}
+	if _, _, err := ReadChunk(filepath.Join(dir), 0, 10); err == nil {
+		t.Fatal("directory read must fail")
+	}
+	if _, _, err := ReadChunk(p, 99999, 10); err == nil {
+		t.Fatal("out-of-range offset must fail")
+	}
+}

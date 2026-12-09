@@ -1,5 +1,5 @@
 // Smoke test: render the real App in jsdom against the MockApi and assert
-// all six pages show their design-screen content without console errors.
+// all eight routes show their design-screen content without console errors.
 // Run: `npm run smoke` (bundles this file with esbuild, runs it in node).
 // Not part of `npm run build`; it lives outside src/ so it never ships.
 import { JSDOM } from "jsdom";
@@ -24,6 +24,8 @@ function installGlobals(w: Window & Record<string, unknown>) {
   setGlobal("Node", w.Node);
   setGlobal("Event", w.Event);
   setGlobal("CustomEvent", w.CustomEvent);
+  // noVNC reads MutationObserver at module load (core/util/events.js).
+  setGlobal("MutationObserver", w.MutationObserver);
   setGlobal("getComputedStyle", (w.getComputedStyle as typeof getComputedStyle).bind(w));
   setGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(cb, 0));
   setGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
@@ -66,6 +68,9 @@ async function main(): Promise<void> {
     "NU-SH-1217",
     "code-server",
     "一键体检",
+    // Questions card (I5 C1, m8 push): the mock's pending question.
+    "待回答的问题",
+    "是否把这次构建部署到测试节点？",
   ]);
 
   window.location.hash = "#/devices";
@@ -97,6 +102,36 @@ async function main(): Promise<void> {
     "异常",
     "按名字连接",
     "多端口服务组",
+    // Remote desktop section (I5 C1, R77/R78).
+    "远程桌面",
+    "发现本机桌面服务",
+  ]);
+
+  // Share page (I5 C1, R73/R160/R161): the mock resolves any sh_
+  // token. Only the page chrome and the tier text are asserted —
+  // the file listing loads async from the same mock.
+  window.location.hash = "#/share/sh_demo00000000000000000000000000";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  expectContains("share", [
+    "分享",
+    "tcp 分享",
+    "访客方式",
+    "在浏览器里查看桌面",
+    "nexus connect --share",
+  ]);
+
+  // Desktop page (I5 C1, R78): jsdom has no live VNC server, so
+  // the viewer ends disconnected — assert the page chrome renders
+  // (title, service, read-only chip) instead of connecting.
+  window.location.hash =
+    "#/desktop?share=sh_demo00000000000000000000000000&service=vnc.xc-pc-linux.internal";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  expectContains("desktop", [
+    "远程桌面",
+    "vnc.xc-pc-linux.internal",
+    "只读查看",
   ]);
 
   window.location.hash = "#/paths";
@@ -157,12 +192,20 @@ async function main(): Promise<void> {
   }
 
   const reactErrors = consoleErrors.filter(
-    (m) => !m.includes("Warning:") && !m.includes("not wrapped in act"),
+    (m) =>
+      !m.includes("Warning:") &&
+      !m.includes("not wrapped in act") &&
+      // jsdom artifacts, not app errors: the smoke origin is plain
+      // http (noVNC wants a secure context; the real console runs
+      // on loopback, which is one), and jsdom has no canvas 2d
+      // context (the Desktop page only draws when frames arrive).
+      !m.includes("requires a secure context") &&
+      !m.includes("HTMLCanvasElement's getContext()"),
   );
   if (reactErrors.length > 0) {
     throw new Error(`console errors:\n${reactErrors.join("\n")}`);
   }
-  console.log("SMOKE OK: 6 pages + empty scenario, no console errors");
+  console.log("SMOKE OK: 8 routes + empty scenario, no console errors");
   process.exit(0);
 
 }

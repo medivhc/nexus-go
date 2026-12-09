@@ -381,3 +381,81 @@ func TestAgentServiceAnswerQuestionErrors(t *testing.T) {
 // Ensure the fake satisfies the agent's ExecRunner.
 var _ agent.ExecRunner = (*fakeAgentExec)(nil)
 var _ = core.Service{}
+
+// TestAgentWatchQuestions covers the m8 push at the RPC layer (I5
+// C1): a subscriber hears an asked question live, and a
+// NotifyQuestion from another device arrives as a notice.
+func TestAgentWatchQuestions(t *testing.T) {
+	client, _, qs := testAgentServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	// Ask first: the WatchQuestions client call blocks until the
+	// server sends its first event, so the question must already be
+	// on its way before the call is made.
+	go func() {
+		_, _ = qs.Ask(context.Background(), "task-x", "Ship it?", agent.QuestionConfirm, nil)
+	}()
+	stream, err := client.WatchQuestions(ctx, connect.NewRequest(&nexusv1.WatchQuestionsRequest{}))
+	if err != nil {
+		t.Fatalf("WatchQuestions: %v", err)
+	}
+	var asked *nexusv1.WatchQuestionsResponse
+	deadline := time.Now().Add(10 * time.Second)
+	for asked == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("subscriber never heard the question")
+		}
+		if !stream.Receive() {
+			t.Fatalf("watch stream ended: %v", stream.Err())
+		}
+		if stream.Msg().GetEvent() == "asked" {
+			asked = stream.Msg()
+		}
+	}
+	if asked.GetQuestion().GetQuestion() != "Ship it?" {
+		t.Fatalf("asked = %+v", asked)
+	}
+	// A notice from another device arrives as "notice".
+	if _, err := client.NotifyQuestion(ctx, connect.NewRequest(&nexusv1.NotifyQuestionRequest{
+		Question: &nexusv1.QuestionInfo{
+			Id: "q-remote1", Question: "From elsewhere?", Kind: "text",
+			Status: "pending", CreatedAtUnix: time.Now().Unix(), OriginDevice: "nu-sh-1217",
+		},
+	})); err != nil {
+		t.Fatalf("NotifyQuestion: %v", err)
+	}
+	var notice *nexusv1.WatchQuestionsResponse
+	deadline = time.Now().Add(10 * time.Second)
+	for notice == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("subscriber never heard the notice")
+		}
+		if !stream.Receive() {
+			t.Fatalf("watch stream ended: %v", stream.Err())
+		}
+		if stream.Msg().GetEvent() == "notice" {
+			notice = stream.Msg()
+		}
+	}
+	if !notice.GetQuestion().GetRemote() || notice.GetQuestion().GetOriginDevice() != "nu-sh-1217" {
+		t.Fatalf("notice = %+v", notice)
+	}
+	// ListQuestions shows both (the local one pending, the notice).
+	list, err := client.ListQuestions(ctx, connect.NewRequest(&nexusv1.ListQuestionsRequest{}))
+	if err != nil {
+		t.Fatalf("ListQuestions: %v", err)
+	}
+	if len(list.Msg.Questions) != 2 {
+		t.Fatalf("ListQuestions = %d, want 2", len(list.Msg.Questions))
+	}
+	// A bad-kind notice is refused.
+	if _, err := client.NotifyQuestion(ctx, connect.NewRequest(&nexusv1.NotifyQuestionRequest{
+		Question: &nexusv1.QuestionInfo{Id: "q-bad", Question: "?", Kind: "weird", OriginDevice: "nu-sh-1217"},
+	})); err == nil {
+		t.Fatal("NotifyQuestion with a bad kind must fail")
+	}
+	// Answer the local question; the waiter unblocks.
+	if _, err := qs.Answer(asked.GetQuestion().GetId(), "yes"); err != nil {
+		t.Fatal(err)
+	}
+}

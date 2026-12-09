@@ -8,6 +8,8 @@ import { Services } from "./pages/Services.js";
 import { Paths } from "./pages/Paths.js";
 import { Rules } from "./pages/Rules.js";
 import { Vault } from "./pages/Vault.js";
+import { Desktop } from "./pages/Desktop.js";
+import { SharePage } from "./pages/Share.js";
 import { Chip } from "./components/ui.js";
 
 const TITLES: Record<string, string> = {
@@ -17,11 +19,18 @@ const TITLES: Record<string, string> = {
   "#/paths": "路径",
   "#/rules": "规则",
   "#/vault": "Vault",
+  "#/desktop": "远程桌面",
+  "#/share": "分享",
 };
 
 function routeFromHash(): string {
   const h = window.location.hash || "#/";
-  return TITLES[h] ? h : "#/";
+  if (TITLES[h]) return h;
+  // Desktop and Share are opened from a service or a share link,
+  // never from the sidebar — match by prefix, keep the query.
+  if (h.startsWith("#/desktop")) return "#/desktop";
+  if (h.startsWith("#/share/")) return "#/share";
+  return "#/";
 }
 
 /** Page-level error boundary: a crashing page shows its own fallback and
@@ -98,6 +107,8 @@ export function App() {
             {route === "#/paths" && <Paths />}
             {route === "#/rules" && <Rules />}
             {route === "#/vault" && <Vault />}
+            {route === "#/desktop" && <Desktop />}
+            {route === "#/share" && <SharePage />}
           </PageGuard>
           <footer className="mt-8 text-center text-xs text-slate-600">
             Nexus Go v0.1.0 · 管理控制台（M10）· 数据只走 M3 Connect API

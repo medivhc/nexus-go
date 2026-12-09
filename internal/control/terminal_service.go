@@ -69,11 +69,31 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 	if first.SessionId == "" {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach needs a session_id"))
 	}
-	sub, err := s.m.Attach(ctx, first.SessionId, 0)
+	// Device (I5 C1, R73 terminal shares): empty means this device;
+	// a remote device attaches through the Manager's remote ref
+	// (re-dial on drop, same as `nexus run <device>`).
+	var sub *terminal.Subscription
+	if first.Device == "" || core.NodeID(first.Device) == s.m.SelfName {
+		sub, err = s.m.Attach(ctx, first.SessionId, 0)
+	} else {
+		sub, err = s.m.AttachRemote(ctx, core.NodeID(first.Device), first.SessionId, 0)
+	}
 	if err != nil {
 		return mapTerminalError(err)
 	}
 	defer sub.Close()
+	// Read-only (I5 C1, R73): a guest watches but never types. The
+	// input pump below skips stdin/resize entirely, and the
+	// subscription itself refuses input too, so no path can deliver
+	// a keystroke into the session.
+	if first.ReadOnly {
+		sub.SendInput = func([]byte) error {
+			return fmt.Errorf("terminal: read-only attach (share guest): input is dropped")
+		}
+		sub.Resize = func(int, int) error {
+			return fmt.Errorf("terminal: read-only attach (share guest): resize is dropped")
+		}
+	}
 
 	// Input pump: stdin/resize frames from the client to the session.
 	// It ends when the client closes the stream; the handler does
@@ -97,6 +117,12 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 			msg, err := stream.Receive()
 			if err != nil {
 				return
+			}
+			// Read-only attaches drop input at the door: stdin
+			// and resize frames are read and discarded, never
+			// delivered (the subscription refuses them too).
+			if first.ReadOnly {
+				continue
 			}
 			if len(msg.Stdin) > 0 {
 				if err := sub.SendInput(msg.Stdin); err != nil {

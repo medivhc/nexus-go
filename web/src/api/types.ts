@@ -17,6 +17,13 @@ import type {
   RelayStatus,
   Rule,
 } from "../gen/nexus/v1/routing_pb.js";
+import type { QuestionInfo } from "../gen/nexus/v1/agent_pb.js";
+import type {
+  DesktopServer,
+  ResolveShareResponse,
+  Share,
+  ShareFileEntry,
+} from "../gen/nexus/v1/share_pb.js";
 
 export interface RouteExplanation {
   destination: string;
@@ -93,6 +100,39 @@ export interface Api {
     onEvent: (event: CheckEvent) => void,
   ): Promise<void>;
   getReport(): Promise<DoctorReport>;
+  /** Pending questions on this daemon: the owner's own plus remote
+   *  notices pushed from other devices (I5 C1, m8 push). A remote
+   *  notice is answered on its origin device, never here. */
+  listQuestions(): Promise<QuestionInfo[]>;
+  /** Streams question events as they arrive (asked | notice |
+   *  answered); replays pending first, then live. Resolves when
+   *  the stream ends. The console and `nexus agent watch` share
+   *  this push — neither polls. */
+  watchQuestions(
+    onEvent: (event: string, question: QuestionInfo) => void,
+  ): Promise<void>;
+  /** Answers a question; device names the origin for a remote
+   *  notice (empty = this device). Returns the normalized answer. */
+  answerQuestion(id: string, answer: string, device?: string): Promise<string>;
+  /** Temporary shares (I5 C1, R73/R160/R161). createShare returns
+   *  the share and the token — shown once, never stored beside it. */
+  createShare(
+    kind: string,
+    target: string,
+    ttlSeconds: bigint,
+    maxUses: bigint,
+    readWrite: boolean,
+  ): Promise<{ share: Share | undefined; token: string }>;
+  listShares(): Promise<Share[]>;
+  revokeShare(id: string): Promise<void>;
+  /** Resolves a token (free — resolving spends no use) and returns
+   *  the share plus the three guest tiers. */
+  resolveShare(token: string): Promise<ResolveShareResponse>;
+  /** Probes this machine for a local VNC/RDP server (R77). */
+  discoverDesktop(): Promise<DesktopServer[]>;
+  /** Lists one directory of a file share (free — listing spends
+   *  no use). relPath is "" for the share root. */
+  listShareFiles(token: string, relPath: string): Promise<ShareFileEntry[]>;
 }
 
 export type ApiMode = "mock" | "live";

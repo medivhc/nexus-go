@@ -238,6 +238,16 @@ func closeSession(client nexusv1connect.TerminalServiceClient, id string, kill b
 // daemon closes the stream. Stdin EOF only stops input (see the
 // handler); the attach then waits for the session to exit.
 func attachLoop(client nexusv1connect.TerminalServiceClient, id string) error {
+	return attachLoopFirst(client, &nexusv1.AttachRequest{SessionId: id})
+}
+
+// attachLoopFirst is attachLoop with a caller-built first message:
+// `nexus connect --share` attaches to a session on another device
+// (Device set) as a read-only guest (ReadOnly set), and the server
+// drops the guest's keystrokes — the stdin pump still runs, but
+// its bytes never reach the session.
+func attachLoopFirst(client nexusv1connect.TerminalServiceClient, first *nexusv1.AttachRequest) error {
+	id := first.GetSessionId()
 	stdinFD := int(os.Stdin.Fd())
 	isTTY := term.IsTerminal(stdinFD)
 	cols, rows := 80, 24
@@ -267,7 +277,10 @@ func attachLoop(client nexusv1connect.TerminalServiceClient, id string) error {
 		defer sendMu.Unlock()
 		return stream.Send(m)
 	}
-	if err := send(&nexusv1.AttachRequest{SessionId: id, Cols: int32(cols), Rows: int32(rows)}); err != nil {
+	if err := send(func() *nexusv1.AttachRequest {
+		first.Cols, first.Rows = int32(cols), int32(rows)
+		return first
+	}()); err != nil {
 		return err
 	}
 

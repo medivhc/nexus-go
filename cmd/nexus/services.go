@@ -21,13 +21,70 @@ func init() {
 }
 
 const servicesUsage = `usage: nexus services [--all]
+   or: nexus services discover
 
 List the services published on this device: name, protocol, port and
 health. With --all, list every published service in the network
 (P3): services on other devices are fetched over the QUIC control
 plane, and devices that cannot be reached are named instead of
 failing the call.
+
+discover probes this machine for a local VNC/RDP server (R77): if
+one is listening it is listed with its banner, ready to publish
+with nexus publish; if none is, it says so honestly — Nexus never
+installs or configures a desktop server for you.
 `
+
+// cmdServicesDiscover probes this machine for a VNC/RDP server
+// (I5 C1, R77) and prints what it found, with the publish command
+// for each unpublished server.
+func cmdServicesDiscover(args []string) error {
+	if hasHelp(args) {
+		fmt.Print(servicesUsage)
+		return nil
+	}
+	pos, flags, err := parseMixedArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := checkFlags(flags); err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: nexus services discover")
+	}
+	c, err := control.DialLocal()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := c.Share.DiscoverDesktop(ctx, connect.NewRequest(&nexusv1.DiscoverDesktopRequest{}))
+	if err != nil {
+		return fmt.Errorf("discover desktop: %w", err)
+	}
+	servers := resp.Msg.GetServers()
+	if len(servers) == 0 {
+		fmt.Println("no VNC or RDP server listening on this device (nothing to publish)")
+		fmt.Println("start a VNC/RDP server first, then run `nexus services discover` again")
+		return nil
+	}
+	fmt.Printf("%-6s %-6s %-16s %-10s %s\n", "KIND", "PORT", "BANNER", "PUBLISHED", "SERVICE")
+	for _, s := range servers {
+		published := "no"
+		if s.GetPublished() {
+			published = "yes"
+		}
+		fmt.Printf("%-6s %-6d %-16s %-10s %s\n", s.GetKind(), s.GetPort(), s.GetBanner(), published, s.GetServiceName())
+	}
+	for _, s := range servers {
+		if !s.GetPublished() {
+			fmt.Printf("publish it: nexus publish %s %d\n", s.GetKind(), s.GetPort())
+			fmt.Printf("then share it: nexus share create --kind tcp --target %s\n", s.GetKind())
+		}
+	}
+	return nil
+}
 
 const publishUsage = `usage: nexus publish <name> <port> [--proto tcp|udp|http]
 
@@ -60,6 +117,12 @@ func cmdServices(args []string) error {
 	if hasHelp(args) {
 		fmt.Print(servicesUsage)
 		return nil
+	}
+	// `nexus services discover` probes this machine for a local
+	// VNC/RDP server and reports it (I5 C1, R77): publish what it
+	// finds, or say honestly that there is nothing to publish.
+	if len(args) > 0 && args[0] == "discover" {
+		return cmdServicesDiscover(args[1:])
 	}
 	pos, flags, err := parseMixedArgs(args)
 	if err != nil {

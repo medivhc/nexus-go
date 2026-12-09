@@ -37,6 +37,11 @@ type Server struct {
 	// ListenLoopback). The QUIC bridge never serves it: remote peers
 	// must not get the console. See loopbackHandler for the auth rule.
 	consoleHandler http.Handler
+	// guestHandler, when non-nil, serves the share/VNC guest surface
+	// (/share/*, /vnc/*) on the loopback listener (I5 C1). It is
+	// consulted before the console handler: a guest path is never a
+	// static file. See SetGuestHandler.
+	guestHandler http.Handler
 }
 
 // New returns a Server with an empty mux. Register the services before
@@ -87,6 +92,12 @@ func (s *Server) RegisterAgent(h nexusv1connect.AgentServiceHandler) {
 	s.mux.Handle(pattern, handler)
 }
 
+// RegisterShare mounts a ShareService handler (I5 C1).
+func (s *Server) RegisterShare(h nexusv1connect.ShareServiceHandler) {
+	pattern, handler := nexusv1connect.NewShareServiceHandler(h)
+	s.mux.Handle(pattern, handler)
+}
+
 // SetLoopbackToken sets the R158 token the loopback listener requires.
 // Call it before ListenLoopback; the daemon generates a fresh token on
 // every start and writes it to ~/.nexus/control-token. An empty token
@@ -96,6 +107,28 @@ func (s *Server) SetLoopbackToken(token string) {
 	s.mu.Lock()
 	s.loopbackToken = token
 	s.mu.Unlock()
+}
+
+// SetGuestHandler mounts the share/VNC guest HTTP surface (I5 C1)
+// on the loopback listener. Call it before ListenLoopback; a nil
+// handler means no guest surface (tests, headless daemons). Guest
+// paths (/share/*, /vnc/*) are served by it without the loopback
+// token check — the share token in the URL is the capability, and
+// the VNC owner path checks the token itself. The QUIC bridge never
+// serves it: remote peers reach shares through the ShareService
+// RPCs, not through this daemon's loopback HTTP.
+func (s *Server) SetGuestHandler(h http.Handler) {
+	s.mu.Lock()
+	s.guestHandler = h
+	s.mu.Unlock()
+}
+
+// isGuestPath reports whether p is a guest-surface path (/share/*
+// or /vnc/*). Anything else on the loopback listener is console
+// static content or a Connect API path.
+func isGuestPath(p string) bool {
+	return len(p) > len("/share/") && p[:len("/share/")] == "/share/" ||
+		len(p) > len("/vnc/") && p[:len("/vnc/")] == "/vnc/"
 }
 
 // SetConsoleHandler mounts the M10 web console's static files on the
@@ -134,7 +167,15 @@ func (s *Server) loopbackHandler() http.Handler {
 		s.mu.Lock()
 		want := s.loopbackToken
 		console := s.consoleHandler
+		guest := s.guestHandler
 		s.mu.Unlock()
+		// Guest surface first: a guest path is never a static file,
+		// and the guest handler does its own auth (share token, or
+		// the loopback token on the VNC owner path).
+		if guest != nil && isGuestPath(r.URL.Path) {
+			guest.ServeHTTP(w, r)
+			return
+		}
 		if console != nil && !isConnectAPIPath(r.URL.Path) {
 			console.ServeHTTP(w, r)
 			return

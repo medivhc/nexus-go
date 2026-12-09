@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Service } from "../gen/nexus/v1/common_pb.js";
+import type { DesktopServer } from "../gen/nexus/v1/share_pb.js";
 import { useApi } from "../api/context.js";
 import {
   CardTitle,
@@ -27,6 +28,33 @@ export function Services() {
   const servicesLoad = useLoad(() => api.listAllServices(), [api]);
   const services = servicesLoad.data?.services ?? [];
   const unreachable = servicesLoad.data?.unreachableDevices ?? [];
+  // Remote desktop (R77/R78, I5 C1): discover this machine's
+  // VNC/RDP servers on demand; published VNC/RDP services open
+  // in the browser viewer (owner mode, via the loopback token the
+  // console itself was opened with).
+  const [servers, setServers] = useState<DesktopServer[] | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverError, setDiscoverError] = useState("");
+  const loopbackToken =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("token") ?? ""
+      : "";
+  const discover = async () => {
+    setDiscovering(true);
+    setDiscoverError("");
+    try {
+      setServers(await api.discoverDesktop());
+    } catch (e) {
+      setDiscoverError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDiscovering(false);
+    }
+  };
+  const desktopServices = services.filter(
+    (s) =>
+      s.proto === "tcp" &&
+      (s.name.split(".")[0] === "vnc" || s.name.split(".")[0] === "rdp"),
+  );
   // Revoke only applies to services published on this device: the
   // daemon refuses a remote revoke, so the button is hidden for
   // services the local registry does not hold.
@@ -76,6 +104,73 @@ export function Services() {
         />
         <PrimaryButton onClick={() => setPublishOpen(true)}>＋ 发布服务</PrimaryButton>
       </div>
+      {/* Remote desktop (R77/R78, I5 C1): discover this machine's
+          VNC/RDP servers, and open published ones in the browser
+          viewer. Discovery never installs a server — it only
+          reports what is already listening. */}
+      <GlassCard>
+        <div className="flex flex-wrap items-center gap-3 px-5 py-4">
+          <span className="text-[15px] font-semibold text-slate-100">远程桌面</span>
+          <span className="text-sm text-slate-400">
+            发现本机 VNC / RDP 服务并发布，在浏览器里查看画面（经 Nexus，不建明文桥）。
+          </span>
+          <span className="flex-1" />
+          <GhostButton onClick={discover} disabled={discovering}>
+            {discovering ? "发现中…" : "发现本机桌面服务"}
+          </GhostButton>
+        </div>
+        {discoverError && (
+          <p className="px-5 pb-3 text-sm text-red-300">发现失败：{discoverError}</p>
+        )}
+        {servers !== null && (
+          <div className="px-5 pb-4">
+            {servers.length === 0 ? (
+              <p className="text-sm text-slate-400">
+                本机没有在监听的 VNC 或 RDP 服务——先启动一个桌面服务器，再点“发现”。
+              </p>
+            ) : (
+              <ul className="divide-y divide-white/5">
+                {servers.map((srv) => (
+                  <li key={`${srv.kind}:${srv.port}`} className="flex items-center gap-4 py-2.5">
+                    <Chip tone="blue">{srv.kind.toUpperCase()}</Chip>
+                    <span className="font-mono text-sm text-slate-200">:{srv.port}</span>
+                    <span className="font-mono text-xs text-slate-400">{srv.banner || "无 banner"}</span>
+                    <span className="flex-1" />
+                    {srv.published ? (
+                      <span className="text-sm text-emerald-300">已发布{srv.serviceName ? ` · ${srv.serviceName}` : ""}</span>
+                    ) : (
+                      <span className="font-mono text-xs text-slate-400">
+                        发布：nexus publish {srv.kind} {srv.port}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+        {desktopServices.length > 0 && (
+          <div className="px-5 pb-4">
+            <ul className="divide-y divide-white/5">
+              {desktopServices.map((s) => (
+                <li key={s.name} className="flex items-center gap-4 py-2.5">
+                  <StatusDot tone={healthTone(s.health)} label="" />
+                  <span className="text-[15px] text-slate-100">{s.name.split(".")[0]}</span>
+                  <span className="flex-1 font-mono text-sm text-slate-300">
+                    {s.name}:{s.port}
+                  </span>
+                  <a
+                    className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/10"
+                    href={`#/desktop?service=${encodeURIComponent(s.name)}${loopbackToken ? `&token=${encodeURIComponent(loopbackToken)}` : ""}`}
+                  >
+                    在浏览器中打开
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </GlassCard>
       {/* 全网服务：本机 + 远端扇出（P3）；离线设备的服务缺席，见下行提示。 */}
       {unreachable.length > 0 && (
         <p className="text-xs text-amber-300">

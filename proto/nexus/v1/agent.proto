@@ -24,6 +24,29 @@ service AgentService {
   // answering dials this RPC over the QUIC control plane; the
   // dial-out is a follow-up, not part of this method.
   rpc AnswerQuestion(AnswerQuestionRequest) returns (AnswerQuestionResponse);
+  // ListQuestions lists pending questions on this daemon (R139, I5
+  // C1): the owner's own questions plus remote notices this daemon
+  // has received. The CLI's file listing stays as the fallback when
+  // the daemon is down.
+  rpc ListQuestions(ListQuestionsRequest) returns (ListQuestionsResponse);
+  // WatchQuestions streams question events as they happen (R139, I5
+  // C1): on subscribe it replays every currently pending question,
+  // then pushes each new question (asked), each remote notice
+  // (notice), and each answer (answered) immediately — subscribers
+  // never poll. This is the push/event-stream mechanism C2 consumes
+  // read-only for the console; no second channel exists.
+  rpc WatchQuestions(WatchQuestionsRequest) returns (stream WatchQuestionsResponse);
+  // NotifyQuestion delivers a question asked on another device to
+  // this daemon (R139, I5 C1, m8 push). It is the daemon-to-daemon
+  // form of the roster-notice dial-out pattern (doc.go ask_human):
+  // the asking daemon dials each roster member best-effort, and the
+  // receiving daemon fans the notice out to its own WatchQuestions
+  // subscribers and logs it. The notice carries no authority — the
+  // question still lives on the asking daemon, and answering it
+  // dials AnswerQuestion there. Admission is roster membership,
+  // enforced by the QUIC control-plane dispatcher before this RPC
+  // is served.
+  rpc NotifyQuestion(NotifyQuestionRequest) returns (NotifyQuestionResponse);
 }
 
 message Task {
@@ -82,8 +105,49 @@ message AskHumanResponse {
 message AnswerQuestionRequest {
   string question_id = 1;
   string answer = 2;
+  // I5 C1: the device that asked, for answering a remote notice
+  // (ListQuestions shows it as origin_device). Empty means "this
+  // device"; a remote device is dialled over the control plane and
+  // the answer lands where the waiter is listening.
+  string device = 3;
 }
 
 message AnswerQuestionResponse {
   string normalized_answer = 1; // e.g. confirm "y" -> "yes"
 }
+
+// QuestionInfo is one pending (or answered) question, as listed or
+// streamed (R139, I5 C1). origin_device is the device that asked;
+// remote is true when this daemon only holds a notice of a question
+// owned by another daemon (answering dials AnswerQuestion there).
+message QuestionInfo {
+  string id = 1;
+  string task_id = 2;
+  string question = 3;
+  string kind = 4; // confirm | single | multi | text
+  repeated string options = 5;
+  string status = 6; // pending | answered
+  string answer = 7;
+  int64 created_at_unix = 8;
+  string origin_device = 9;
+  bool remote = 10;
+}
+
+message ListQuestionsRequest {}
+
+message ListQuestionsResponse {
+  repeated QuestionInfo questions = 1;
+}
+
+message WatchQuestionsRequest {}
+
+message WatchQuestionsResponse {
+  QuestionInfo question = 1;
+  string event = 2; // asked | answered | notice
+}
+
+message NotifyQuestionRequest {
+  QuestionInfo question = 1;
+}
+
+message NotifyQuestionResponse {}
