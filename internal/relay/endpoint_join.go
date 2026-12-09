@@ -6,7 +6,9 @@ import (
 	"io"
 	"time"
 
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
+	"google.golang.org/protobuf/proto"
 )
 
 // controlRelayEndpoint terminates relay streams addressed to this node
@@ -79,7 +81,24 @@ func (e *controlRelayEndpoint) ServeRelay(ctx context.Context, from core.PeerID,
 	}
 	switch kind {
 	case 0x01:
-		return e.server.handleControlOp(ctx, from, s)
+		// Control over relay (I4, legacy 18): route through the same
+		// dispatcher as a direct 0x01 stream. dispatchControl peeks
+		// the op byte: an HTTP method start goes to ControlHTTP with
+		// the byte pushed back, so a Connect exchange rides the
+		// relayed stream — the payload is framed RelayFrames on the
+		// wire, but the endpoint hands the dispatcher the deframed
+		// byte stream, which is exactly what the HTTP server reads.
+		// Admission is dispatchControl's: HTTP is members-only, join
+		// stays open to non-members (code-gated). Previously this
+		// called handleControlOp directly, which rejected the HTTP
+		// method byte as an unknown op — HTTP-over-QUIC was
+		// direct-only.
+		return e.server.dispatchControl(ctx, nil, from, s)
+	case 0x05:
+		// Peer Transit (R132): a relayed stream whose next hop is
+		// another relay. The payload after the kind byte is one
+		// establishment frame naming the final target; forward it.
+		return e.serveRelayedTransit(ctx, from, s)
 	case 0x03:
 		// M5 (I2): relayed service stream. Membership of `from`
 		// is checked inside serveRelayedService (the Phase 1
@@ -146,3 +165,34 @@ var (
 	_ Endpoint = (*controlRelayEndpoint)(nil)
 	_ Stream   = (*relayEndpointStream)(nil)
 )
+
+// serveRelayedTransit forwards a relayed transit stream (R132, kind
+// 0x05): read the establishment frame naming the final target, then
+// hand the stream to the forwarder, which dials the target, acks the
+// requester, and pumps frames. The requester (`from`, the originator
+// resolved by the first hop) must be a roster member — transit is not
+// a join path, so the join-marker exemption does not apply here — and
+// the target must be one too (checked again by the forwarder).
+func (e *controlRelayEndpoint) serveRelayedTransit(ctx context.Context, from core.PeerID, s Stream) error {
+	e.server.init()
+	if !isRosterMember(e.server.Store, from) {
+		e.logf("relayed transit stream from non-member %x: refusing", from)
+		return fmt.Errorf("relay: relayed transit stream from non-member %x", from)
+	}
+	setReadDeadline(s, time.Now().Add(joinReadTimeout))
+	first, err := ReadRawFrame(s)
+	clearReadDeadline(s)
+	if err != nil {
+		return fmt.Errorf("relay: transit read establishment frame: %w", err)
+	}
+	var fr nexusv1.RelayFrame
+	if err := proto.Unmarshal(first, &fr); err != nil {
+		return fmt.Errorf("relay: transit bad establishment frame: %w", err)
+	}
+	if len(fr.GetTargetPeerId()) != 32 {
+		return fmt.Errorf("relay: transit target_peer_id is not 32 bytes")
+	}
+	var target core.PeerID
+	copy(target[:], fr.GetTargetPeerId())
+	return e.server.forward.forward(ctx, s, from, target, first)
+}

@@ -12,7 +12,11 @@ import type {
   Service,
 } from "../gen/nexus/v1/common_pb.js";
 import type { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
-import type { Rule } from "../gen/nexus/v1/routing_pb.js";
+import type {
+  ListPathsResponse,
+  RelayStatus,
+  Rule,
+} from "../gen/nexus/v1/routing_pb.js";
 
 export interface RouteExplanation {
   destination: string;
@@ -49,6 +53,17 @@ export interface Api {
   revokeService(name: string): Promise<void>;
   resolve(name: string): Promise<{ service: Service | undefined; paths: Path[] }>;
   explainRoute(dst: string): Promise<RouteExplanation>;
+  /** This node's paths (RoutingService.ListPaths, I4 P1). Empty peerId
+   *  lists paths to every roster device except self; a set peerId lists
+   *  only that device's paths. The response is local-view only (see
+   *  ListPathsResponse.localViewOnly): cross-pairs are never returned,
+   *  and a missing row means "not measured from here", never "down". */
+  listPaths(peerId?: Uint8Array<ArrayBuffer>): Promise<ListPathsResponse>;
+  /** Relay pool with last probe results (RoutingService.ListRelays,
+   *  I4 P2). online is the roster's last known state, not a probe
+   *  verdict; an unprobed relay reports lastRttMs and lastProbeUnix
+   *  as 0 — render "未探测", never "0 ms". */
+  listRelays(): Promise<RelayStatus[]>;
   listRules(): Promise<Rule[]>;
   /** Streams check events as they complete; resolves when the stream ends. */
   runChecks(

@@ -106,6 +106,12 @@ type Server struct {
 	// streams) and may run long: an attach lives as long as the
 	// client stays attached.
 	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
+	// Rendezvous is the hole-punch coordination registry (R130, op
+	// 0x07). Nil means a fresh registry is created by init().
+	Rendezvous *RendezvousRegistry
+	// Reachability is the reachability-advert store (R133, op 0x08).
+	// Nil means a fresh store is created by init().
+	Reachability *ReachabilityStore
 
 	join      *JoinHandler
 	sync      *RosterSyncHandler
@@ -136,6 +142,12 @@ func (s *Server) init() {
 		s.identify = &IdentifyHandler{Store: s.Store, Logger: s.Logger}
 		s.subs = NewSubscriberRegistry()
 		s.subscribe = &SubscribeHandler{Store: s.Store, Subs: s.subs, Logger: s.Logger}
+		if s.Rendezvous == nil {
+			s.Rendezvous = NewRendezvousRegistry()
+		}
+		if s.Reachability == nil {
+			s.Reachability = NewReachabilityStore()
+		}
 		s.conns = map[core.PeerID]map[Conn]struct{}{}
 		// Local delivery for relay streams addressed to this node. An
 		// explicit Endpoint (tests, M4/M5 later) wins; otherwise the
@@ -302,7 +314,7 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 			s.logf("control stream: unauthenticated peer: %v", err)
 			return
 		}
-		if err := s.dispatchControl(ctx, peer, stream); err != nil {
+		if err := s.dispatchControl(ctx, conn, peer, stream); err != nil {
 			s.logf("control stream: %v", err)
 		}
 	case transport.StreamService:
@@ -373,7 +385,7 @@ func isAdmittedMember(store identity.Store, peer core.PeerID) bool {
 // and roster-sync (0x02) reads its request frame first, then checks
 // membership, because a refusal frame must follow the client's
 // already-written request on a synchronous transport.
-func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream Stream) error {
+func (s *Server) dispatchControl(ctx context.Context, conn Conn, peer core.PeerID, stream Stream) error {
 	s.init()
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	b, err := ReadKind(stream)
@@ -399,7 +411,7 @@ func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream S
 		s.ControlHTTP(ps)
 		return nil
 	}
-	return s.handleControlOp(ctx, peer, ps)
+	return s.handleControlOpConn(ctx, conn, peer, ps)
 }
 
 // handleTerminalStream routes one 0x02 terminal stream to the M4
@@ -422,11 +434,22 @@ func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, str
 // roster_sync.go for the op table): join (0x01) to the JoinHandler,
 // roster-sync (0x02) to the RosterSyncHandler, roster-notice (0x03) to
 // the notice callback, identify (0x04) to the IdentifyHandler,
-// subscribe (0x05) to the SubscribeHandler. The op byte is read here,
-// so the join handler's own layout (Handshake first) is unchanged,
-// and the relayed control endpoint routes through this same function
-// with the originator peer.
+// subscribe (0x05) to the SubscribeHandler, NAT probe (0x06) to the
+// NAT probe handler, rendezvous (0x07) to the rendezvous handler, and
+// reachability advert (0x08) to the reachability handler. The op byte
+// is read here, so the join handler's own layout (Handshake first) is
+// unchanged, and the relayed control endpoint routes through this same
+// function with the originator peer.
+//
+// conn is nil on the relayed path (the endpoint has no direct
+// connection to the requester): ops that need the transport-level
+// connection — the NAT probe, which reports the observed address —
+// refuse there instead of inventing an address.
 func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream Stream) error {
+	return s.handleControlOpConn(ctx, nil, peer, stream)
+}
+
+func (s *Server) handleControlOpConn(ctx context.Context, conn Conn, peer core.PeerID, stream Stream) error {
 	s.init()
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	op, err := ReadKind(stream)
@@ -445,6 +468,12 @@ func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream S
 		return s.identify.Handle(ctx, stream)
 	case controlOpSubscribe:
 		return s.subscribe.HandleAs(ctx, peer, stream)
+	case controlOpNATProbe:
+		return s.handleNATProbe(conn, peer, stream)
+	case controlOpRendezvous:
+		return s.handleRendezvous(peer, stream)
+	case controlOpReachability:
+		return s.handleReachability(peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)

@@ -93,4 +93,26 @@
 //     connections (Server.TerminatePeers).
 //   - SPK-1: quic-go v0.54.0 has no native multipath; relay paths are
 //     Path.Via=relay over application-level aggregation (DESIGN D1).
+//
+// I4 (m6-multipath) additions, all inside this package unless noted:
+//
+//   - Connection migration (legacy 10): transport.Migrator — AddPath /
+//     Probe / Switch inside internal/transport (migrate.go); the frozen
+//     Conn/Path interfaces do not move.
+//   - M6 full (legacy 16): NAT probing + rendezvous (nat.go, ops 0x04 /
+//     0x05), LAN discovery with same-subnet gating (lan.go), Peer
+//     Transit multi-hop (pool.DialTransit + endpoint kind 0x05),
+//     root-signed connection config (connconfig.go, R126), reachability
+//     adverts (reachability.go, op 0x08, R133).
+//   - P1/P2 (legacy 17): probe cache in Pool (Probe/ProbeCached/
+//     RelayStatus) + ListPaths/ListRelays (paths.go, local view only).
+//     The proto RPCs are proposed, not implemented — see
+//     m6-multipath-proto-proposal.md, awaiting coordinator approval.
+//   - HTTP-over-QUIC via relay (legacy 18): the relayed control endpoint
+//     routes 0x01 through dispatchControl, so Connect/HTTP rides the
+//     relayed stream like a direct one.
+//   - Fault injection (I4-TASK §4): fault_test.go (relay death, roster
+//     change, clock jump) + Aggregate failover after primary removal
+//     (transport/aggregate_test.go); real-machine evidence is in the
+//     track report.
 package relay

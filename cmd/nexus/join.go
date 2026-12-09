@@ -467,7 +467,7 @@ func localAddrs(port int) []string {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		if skipDockerBridgeInterface(iface.Name) {
+		if skipContainerInterface(iface) {
 			continue
 		}
 		addrs, err := iface.Addrs()
@@ -498,12 +498,39 @@ func localAddrs(port int) []string {
 	return out
 }
 
-// skipDockerBridgeInterface reports whether an interface name belongs to
-// a docker bridge network: the default bridge (docker0), user-defined
-// bridges (br-<id>), and veth pairs (veth<id>). Peers dialing those
-// addresses reach the local docker network, not this daemon.
-func skipDockerBridgeInterface(name string) bool {
-	return name == "docker0" || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "veth")
+// sysfsNetRoot is the sysfs directory listing network interfaces
+// (Linux). Tests point it at a fake tree; production leaves it at
+// /sys/class/net.
+var sysfsNetRoot = "/sys/class/net"
+
+// skipContainerInterface reports whether iface is a container/bridge
+// interface whose addresses must never be advertised: peers dialing
+// them reach the local docker network, not this daemon.
+//
+// I4 (legacy 25): this used to match interface NAMES (docker0,
+// br-*, veth*) — a name is not a property, and it missed every
+// bridge that docker did not name that way (a user bridge called
+// "br0", a podman bridge, a renamed veth). It now matches interface
+// ATTRIBUTES, read from sysfs (Linux):
+//
+//   - the interface IS a bridge: /sys/class/net/<name>/bridge exists
+//     (docker0, br-<id>, br0, any bridge);
+//   - the interface is ENSLAVED to a bridge: /sys/class/net/<name>/master
+//     exists (veth pairs attached to docker0/br-*, macvlan slaves).
+//
+// A name is never consulted: an interface called "vethXYZ" with no
+// bridge/master attribute is a real interface and is kept, and a
+// bridge called "eth0" is skipped. On non-Linux systems (no sysfs)
+// the function returns false — the down/loopback flag filter above
+// still applies — rather than guessing from names.
+func skipContainerInterface(iface net.Interface) bool {
+	if _, err := os.Stat(sysfsNetRoot + "/" + iface.Name + "/bridge"); err == nil {
+		return true
+	}
+	if _, err := os.Stat(sysfsNetRoot + "/" + iface.Name + "/master"); err == nil {
+		return true
+	}
+	return false
 }
 
 // parseAddrStrings parses candidate address strings, skipping bad ones.

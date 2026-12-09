@@ -94,6 +94,28 @@ const (
 	// controlOpSubscribe is the op byte for a persistent control
 	// channel subscription (I4, legacy 6; see control_channel.go).
 	controlOpSubscribe byte = 0x05
+	// controlOpNATProbe is the op byte for a NAT probe (R130): the
+	// client sends nothing after the op byte; the server answers with
+	// a status frame whose body is the remote address it observed for
+	// this connection. Direct-only: over a relay the observed address
+	// would be the relay's, so the relayed endpoint refuses it.
+	// Renumbered from 0x04 at I4 integration: 0x04/0x05 were already
+	// taken by identify/subscribe (I4, legacy 6).
+	controlOpNATProbe byte = 0x06
+	// controlOpRendezvous is the op byte for hole-punch coordination
+	// (R130): the client sends one RelayFrame carrying a JSON
+	// rendezvousRequest (its own candidates + the peer it wants);
+	// the server registers the requester and answers with a status
+	// frame carrying a JSON rendezvousResponse (the target's
+	// registered candidates, possibly empty).
+	// Renumbered from 0x05 at I4 integration (see NAT probe).
+	controlOpRendezvous byte = 0x07
+	// controlOpReachability is the op byte for a reachability advert
+	// (R133): the client sends one RelayFrame carrying a JSON
+	// ReachabilityAdvert; the server records it and acks with an
+	// empty ok status frame.
+	// Renumbered from 0x06 at I4 integration (see NAT probe).
+	controlOpReachability byte = 0x08
 )
 
 // syncReqKind distinguishes the two roster-sync requests.

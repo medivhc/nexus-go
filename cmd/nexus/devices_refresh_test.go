@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,28 +12,60 @@ import (
 	"github.com/medivhc/nexus-go/internal/relay"
 )
 
-// TestSkipDockerBridgeInterface: docker bridge names are skipped, real
-// interfaces are kept (I1: racknerd advertised its own docker addresses
-// and peers hit CRYPTO_ERROR wrong peer dialing them).
-func TestSkipDockerBridgeInterface(t *testing.T) {
+// TestSkipContainerInterface: exclusion is by interface ATTRIBUTE
+// (sysfs bridge/master), never by name (I4 legacy 25: the old
+// name match missed any bridge docker did not name docker0/br-*/veth*,
+// and skipped real interfaces that happened to share a prefix).
+// A fake sysfs tree drives the cases: a bridge dir, a master symlink,
+// and plain interfaces with neither.
+func TestSkipContainerInterface(t *testing.T) {
+	root := t.TempDir()
+	mk := func(name string, attrs ...string) {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range attrs {
+			if a == "master" {
+				// A symlink, as sysfs presents it.
+				if err := os.Symlink(filepath.Join(root, "docker0"), filepath.Join(dir, "master")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Mkdir(filepath.Join(dir, a), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	mk("docker0", "bridge")
+	mk("br-abc123", "bridge")
+	mk("br0", "bridge")      // a plain bridge: skipped by attribute, though the old name match kept it
+	mk("mybridge", "bridge") // any name: the attribute decides
+	mk("vethXYZ", "master")  // enslaved veth
+	mk("veth0", "master")
+	mk("eth0")
+	mk("veth99")  // named like a veth but NOT enslaved: a real interface, kept
+	mk("br-fake") // named like a bridge but no bridge attribute: kept
+	mk("en0")
+	old := sysfsNetRoot
+	sysfsNetRoot = root
+	t.Cleanup(func() { sysfsNetRoot = old })
 	cases := map[string]bool{
-		"docker0":  true,
-		"br-abc":   true,
-		"br-1234":  true,
-		"vethXYZ":  true,
-		"veth0":    true,
-		"eth0":     false,
-		"en0":      false,
-		"tun0":     false,
-		"br0":      false, // a plain bridge, not a docker br-<id>
-		"wlan0":    false,
-		"docker1":  false,
-		"veth":     true, // prefix match: any veth pair
-		"ethernet": false,
+		"docker0":   true,
+		"br-abc123": true,
+		"br0":       true,
+		"mybridge":  true,
+		"vethXYZ":   true,
+		"veth0":     true,
+		"eth0":      false,
+		"veth99":    false,
+		"br-fake":   false,
+		"en0":       false,
 	}
 	for name, want := range cases {
-		if got := skipDockerBridgeInterface(name); got != want {
-			t.Errorf("skipDockerBridgeInterface(%q) = %v, want %v", name, got, want)
+		if got := skipContainerInterface(net.Interface{Name: name}); got != want {
+			t.Errorf("skipContainerInterface(%q) = %v, want %v", name, got, want)
 		}
 	}
 }

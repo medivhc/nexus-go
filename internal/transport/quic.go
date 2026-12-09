@@ -919,6 +919,10 @@ type quicConn struct {
 	peerVersion    string
 	peerDeviceName string
 
+	// mu guards extraTransports: egresses acquired through Migrate.
+	mu              sync.Mutex
+	extraTransports []migrationTransport
+
 	statsMu sync.Mutex
 	rtt     time.Duration // latest measured RTT (handshake sample first)
 	loss    float64       // [0,1]
@@ -1055,12 +1059,22 @@ func (c *quicConn) ConnectionState() quic.ConnectionState {
 	return c.qc.ConnectionState()
 }
 
-// Close closes the QUIC connection. Idempotent.
+// Close closes the QUIC connection and any egress transports acquired
+// through Migrate. Idempotent.
 func (c *quicConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	return c.qc.CloseWithError(0, "transport: closed")
+	err := c.qc.CloseWithError(0, "transport: closed")
+	c.mu.Lock()
+	extras := c.extraTransports
+	c.extraTransports = nil
+	c.mu.Unlock()
+	for _, e := range extras {
+		_ = e.qt.Close()
+		_ = e.pc.Close()
+	}
+	return err
 }
 
 // LocalAddr is the connection's local UDP address.

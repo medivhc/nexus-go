@@ -410,6 +410,17 @@ func (s *memStore) RosterVersion() (uint64, error) {
 	return s.version, nil
 }
 
+// RootPublic returns the root public key (the memStore analogue of
+// FileStore.RootPublic, for tests that verify root-signed configs).
+func (s *memStore) RootPublic() (ed25519.PublicKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasRoot {
+		return nil, errors.New("memStore: no root public key")
+	}
+	return s.root.Public, nil
+}
+
 // ImportJoin persists a Join result: root public key + roster + version.
 func (s *memStore) ImportJoin(entry *identity.RosterEntry) {
 	s.mu.Lock()
