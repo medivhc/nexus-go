@@ -2,13 +2,11 @@ package routing
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 // internalDNS is a minimal authoritative DNS server for the
@@ -52,9 +50,10 @@ const internalDNSTTL = 60
 
 // internalDNSBindAttempts bounds the bind retry in newInternalDNS.
 // One attempt is the normal path (a fresh UDP :0 port whose TCP number
-// is free); retries only happen when the TCP number is already held,
-// which is rare per attempt but real under socket churn (see below).
-const internalDNSBindAttempts = 5
+// is free); retries only happen when the TCP number is already held
+// or falls in an excluded range, which is rare per attempt but real
+// under socket churn (see below).
+const internalDNSBindAttempts = 8
 
 // newInternalDNS starts the .internal DNS authority on one ephemeral
 // port shared by UDP and TCP.
@@ -70,10 +69,16 @@ const internalDNSBindAttempts = 5
 // A single attempt therefore flakes Entry.Start with
 // "bind: address already in use" about once per fifty Starts —
 // exactly the failure the coordinator caught in merged -count=10
-// runs (127.0.0.1:50780). So a TCP EADDRINUSE closes the UDP socket
-// and retries with a fresh ephemeral port; any other error returns
-// immediately. The first-attempt success path is byte-identical to
-// the old behaviour (same ports, same listeners, same error strings).
+// runs (127.0.0.1:50780). On Windows the same shape fails with
+// WSAEACCES instead ("forbidden by its access permissions") when
+// the drawn port falls in an excluded range — three occurrences on
+// SH-YF (ports 63381, 55031, 59243) — and the pre-C4 predicate
+// (errors.Is EADDRINUSE) never matched the raw Winsock errno there
+// at all (see bind_retryable_windows.go). So a retryable TCP
+// failure closes the UDP socket and retries with a fresh ephemeral
+// port; any other error returns immediately. The first-attempt
+// success path is byte-identical to the old behaviour (same ports,
+// same listeners, same error strings).
 func newInternalDNS() (*internalDNS, error) {
 	var lastErr error
 	for attempt := 0; attempt < internalDNSBindAttempts; attempt++ {
@@ -82,10 +87,10 @@ func newInternalDNS() (*internalDNS, error) {
 			return d, nil
 		}
 		lastErr = err
-		if !errors.Is(err, syscall.EADDRINUSE) {
+		if !isBindRetryable(err) {
 			return nil, err
 		}
-		// EADDRINUSE: drop the UDP socket and try a fresh
+		// Retryable: drop the UDP socket and try a fresh
 		// ephemeral port (the TCP number of the next draw is
 		// independent of this one).
 	}

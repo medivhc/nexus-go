@@ -24,6 +24,21 @@ import (
 	"github.com/medivhc/nexus-go/internal/core"
 )
 
+// MeshPrefix is the EasyTier mesh subnet: the addresses peers are
+// actually reachable at. Roster advertisement prefers it (see
+// localAddrs), and dial scoring treats same-/24 as best (see
+// SortAddrsForJoiner).
+var MeshPrefix = netip.MustParsePrefix("10.144.144.0/24")
+
+// BenchmarkPrefix is 198.18.0.0/15 (CGNAT benchmarking space): never
+// a peer-reachable dial address. Two things live there that must
+// never be advertised or dialed: the .internal DNS allocation range
+// (internalDNSRange, same prefix) and local TUN-gateway addresses
+// such as Clash's 198.18.0.1 on SH-YF (minor 5: the roster carried
+// 198.18.0.1:4433, which no peer can reach). Both the advertise leg
+// (localAddrs) and the dial leg (SortAddrsForJoiner) drop it.
+var BenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
 // IsLANAddr reports whether ip is a LAN address: RFC1918 private,
 // unique-local, or link-local. Public and mesh addresses are not LAN.
 func IsLANAddr(ip netip.Addr) bool {

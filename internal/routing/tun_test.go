@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/platform/tun"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
@@ -547,5 +548,68 @@ func TestManagerOversize(t *testing.T) {
 	case f := <-conn.sent:
 		t.Fatalf("oversize datagram sent: %d bytes", len(f))
 	default:
+	}
+}
+
+// countingStore wraps a Store and counts roster reads, so the
+// admission cache can be proven to be consulted (n-2, I5 wave B
+// review: m-1 had code-level coverage plus TestManagerHandleDatagram
+// only, with no assertion that the cache is ever read).
+type countingStore struct {
+	identity.Store
+	rosterReads  int
+	revokedReads int
+}
+
+func (s *countingStore) Roster() ([]core.Device, error) {
+	s.rosterReads++
+	return s.Store.Roster()
+}
+
+func (s *countingStore) IsRevoked(peer core.PeerID) bool {
+	s.revokedReads++
+	return s.Store.(interface{ IsRevoked(core.PeerID) bool }).IsRevoked(peer)
+}
+
+// TestIsAdmittedCachesStoreReads (n-2): the first isAdmitted call
+// for a peer reads the roster once (membership + revocation); later
+// calls within the TTL read nothing. A stranger costs one more
+// roster read (membership) but no revocation read (short-circuit).
+func TestIsAdmittedCachesStoreReads(t *testing.T) {
+	nu := testDevice(t, "nu-sh-1217", "10.144.144.66:4433")
+	raw, self, _ := testStore(t, "xc-pc-linux", nu)
+	cs := &countingStore{Store: raw}
+	e := NewEngine(t.TempDir(), cs, self, &fakeMeshDialer{})
+	m := NewTUNManager(e, TUNConfig{})
+	dev := newFakeTUNDevice(TUNInterfaceName, netip.PrefixFrom(TUNAddressFor(self), TUNNetwork.Bits()))
+	m.open = func(tun.Config) (tun.Device, error) { return dev, nil }
+	if err := m.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { m.Stop() })
+
+	if !m.isAdmitted(nu.PeerID) {
+		t.Fatalf("isAdmitted(member) = false")
+	}
+	if cs.rosterReads != 1 || cs.revokedReads != 1 {
+		t.Fatalf("after 1st call: rosterReads=%d revokedReads=%d, want 1/1", cs.rosterReads, cs.revokedReads)
+	}
+	for i := 0; i < 5; i++ {
+		if !m.isAdmitted(nu.PeerID) {
+			t.Fatalf("isAdmitted(member) #%d = false", i+2)
+		}
+	}
+	if cs.rosterReads != 1 || cs.revokedReads != 1 {
+		t.Fatalf("after 6 calls: rosterReads=%d revokedReads=%d, want still 1/1 (cache)", cs.rosterReads, cs.revokedReads)
+	}
+	var stranger core.PeerID
+	for i := range stranger {
+		stranger[i] = 0xAA
+	}
+	if m.isAdmitted(stranger) {
+		t.Fatalf("isAdmitted(stranger) = true")
+	}
+	if cs.rosterReads != 2 || cs.revokedReads != 1 {
+		t.Fatalf("after stranger: rosterReads=%d revokedReads=%d, want 2/1", cs.rosterReads, cs.revokedReads)
 	}
 }
