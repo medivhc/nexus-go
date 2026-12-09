@@ -101,6 +101,10 @@ export function Paths() {
 
   return (
     <div className="space-y-4">
+      <p className="text-sm text-slate-400">
+        网络参数（统一入口端口、监听地址、TUN、中继池与服务组总览）在
+        <a href="#/network" className="ml-1 text-sky-300 hover:underline">网络参数页 →</a>
+      </p>
       {/* 路由解释 */}
       <GlassCard>
         <CardTitle right={<span className="text-xs text-slate-400">输入目标服务名或节点名以模拟路径决策</span>}>

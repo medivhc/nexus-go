@@ -1,12 +1,11 @@
-const NAV = [
+const NAV: { hash: string; label: string; icon: string; disabled?: string }[] = [
   { hash: "#/", label: "总览", icon: "▦" },
   { hash: "#/devices", label: "设备", icon: "▣" },
   { hash: "#/services", label: "服务", icon: "▤" },
   { hash: "#/paths", label: "路径", icon: "↝" },
   { hash: "#/rules", label: "规则", icon: "⚖" },
   { hash: "#/vault", label: "Vault", icon: "⚿" },
-  // Not MVP (I3): shown, disabled, never a dead link to a missing page.
-  { hash: "", label: "终端", icon: "▸", disabled: "不在 MVP（I3 不做）" },
+  { hash: "#/terminal", label: "终端", icon: "▸" },
 ];
 
 export function Sidebar({ route }: { route: string }) {

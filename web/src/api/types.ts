@@ -42,6 +42,75 @@ export interface InviteResult {
   managerAddrs: string[];
 }
 
+/** One terminal attach session: the caller pushes stdin, the
+ *  server replays scrollback first, then live output (R06/R30).
+ *  close() detaches only — the session keeps running (R05/R66). */
+export interface TerminalAttach {
+  /** Send stdin bytes (already encoded). */
+  send(data: Uint8Array<ArrayBuffer>): void;
+  /** Resize the session's pty. */
+  resize(cols: number, rows: number): void;
+  /** Detach from the session (it keeps running). */
+  close(): void;
+}
+
+export interface TerminalCallbacks {
+  /** Output chunk (stdout/stderr are merged in display order;
+   *  stream names the lane). */
+  onData(data: Uint8Array<ArrayBuffer>, stream: string): void;
+  /** The attach stream ended normally (session process exited). */
+  onEnd(): void;
+  /** The attach stream broke (network/daemon): the caller may
+   *  re-attach — the session persists (R34). */
+  onError(error: Error): void;
+}
+
+/** One registered passkey (R29): public parts only. */
+export interface PasskeyInfo {
+  id: string;
+  name: string;
+  alg: number;
+  signCount: number;
+  createdUnix: bigint;
+}
+
+/** The current browser session (R28/R32). */
+export interface WebSessionInfo {
+  valid: boolean;
+  via: string;
+  createdUnix: bigint;
+  expiresUnix: bigint;
+}
+
+/** Daemon-side network parameters (R157): the values no M3 RPC
+ *  exposes. Rules/relays/paths come from RoutingService. */
+export interface NetworkInfo {
+  version: string;
+  startedAtUnix: bigint;
+  listenAddr: string;
+  controlAddr: string;
+  entryOk: boolean;
+  entryError: string;
+  socks5Port: number;
+  httpPort: number;
+  internalPort: number;
+  upstreamSocks5: string;
+  tunName: string;
+  tunAddr: string;
+  tunOk: boolean | null;
+  tunError: string;
+}
+
+/** One locally published service with its R159 group. */
+export interface GroupedService {
+  name: string;
+  device: string;
+  proto: string;
+  port: number;
+  health: string;
+  group: string;
+}
+
 export interface Api {
   listDevices(): Promise<{ devices: Device[]; rosterVersion: bigint }>;
   join(code: string, deviceName: string): Promise<{ devices: Device[] }>;
@@ -93,6 +162,39 @@ export interface Api {
     onEvent: (event: CheckEvent) => void,
   ): Promise<void>;
   getReport(): Promise<DoctorReport>;
+
+  // --- Web node (I5-C2, R28–R34/R69/R71/R156/R157/R159) ---
+  // All of these go through the daemon's plain-HTTP /web/* plane
+  // (no proto change); the mock implements them in-memory.
+  /** Open a persistent terminal session on a device (R30). */
+  openSession(device: string, command: string): Promise<string>;
+  /** End a session (kill=true terminates its process group). */
+  closeSession(sessionId: string, kill: boolean): Promise<void>;
+  /** Attach to a session; returns the live attach handle. */
+  attachSession(
+    sessionId: string,
+    callbacks: TerminalCallbacks,
+  ): TerminalAttach;
+  /** Current browser session (null when logged out / mock). */
+  webSession(): Promise<WebSessionInfo | null>;
+  /** End the browser session (R32: closing the page leaves). */
+  revokeWebSession(): Promise<void>;
+  /** Passkeys (R29). registerPasskey runs the browser WebAuthn
+   *  ceremony; loginWithPasskey asserts one and mints a session. */
+  listPasskeys(): Promise<PasskeyInfo[]>;
+  registerPasskey(label: string): Promise<PasskeyInfo>;
+  revokePasskey(id: string): Promise<void>;
+  loginWithPasskey(): Promise<WebSessionInfo>;
+  /** Daemon-side network parameters (R157). */
+  networkInfo(): Promise<NetworkInfo>;
+  /** Local services with R159 groups. */
+  listGroupedServices(): Promise<GroupedService[]>;
+  /** Publish with a group (empty group = ungrouped). */
+  publishGroupedService(service: Service, group: string): Promise<void>;
+  /** URL that opens a published service through the daemon's
+   *  proxy in a new tab (R69/R71); null when the console cannot
+   *  build one (mock mode). */
+  serviceProxyUrl(name: string, path?: string): string | null;
 }
 
 export type ApiMode = "mock" | "live";

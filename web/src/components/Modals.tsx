@@ -149,6 +149,7 @@ export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; 
   const [device, setDevice] = useState("");
   const [proto, setProto] = useState("http");
   const [port, setPort] = useState("8080");
+  const [group, setGroup] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const submit = async () => {
@@ -159,14 +160,19 @@ export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; 
       if (!name.trim() || !device.trim() || !Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
         throw new Error("服务名、所在设备与 1–65535 端口必填");
       }
-      await api.publishService(
-        new Service({
-          name: `${name.trim()}.${device.trim().toLowerCase()}.internal`,
-          device: device.trim(),
-          proto,
-          port: portNum,
-        }),
-      );
+      const svc = new Service({
+        name: `${name.trim()}.${device.trim().toLowerCase()}.internal`,
+        device: device.trim(),
+        proto,
+        port: portNum,
+      });
+      // R159: a group goes through /web/services (the frozen proto
+      // Service has no group field); ungrouped keeps the RPC path.
+      if (group.trim()) {
+        await api.publishGroupedService(svc, group.trim().toLowerCase());
+      } else {
+        await api.publishService(svc);
+      }
       onDone();
       onClose();
     } catch (e) {
@@ -200,6 +206,14 @@ export function PublishServiceModal({ onClose, onDone }: { onClose: () => void; 
         </div>
       </div>
       {error && <p className="mb-3 text-sm text-red-300">{error}</p>}
+      <Field label="服务组（可选，R159）">
+        <input
+          className={inputClass}
+          value={group}
+          onChange={(e) => setGroup(e.target.value)}
+          placeholder="如 dev-stack：同一应用的多个端口归为一组"
+        />
+      </Field>
       <p className="mb-4 text-xs text-slate-400">
         发布后地址为 &lt;服务&gt;.&lt;设备&gt;.internal:&lt;端口&gt;，网内任意设备均可按名字访问。
       </p>

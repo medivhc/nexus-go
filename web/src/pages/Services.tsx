@@ -54,7 +54,31 @@ export function Services() {
     return out;
   }, [filtered]);
 
+  // R159 groups (local registry only — the frozen proto Service
+  // has no group field, so groups come from /web/services).
+  const groupedLoad = useLoad(() => api.listGroupedServices(), [api]);
+  const portGroups = useMemo(() => {
+    const map = new Map<string, { name: string; ports: string[] }>();
+    for (const s of groupedLoad.data ?? []) {
+      if (!s.group) continue;
+      const g = map.get(s.group) ?? { name: s.group, ports: [] };
+      g.ports.push(
+        `${s.name.split(".")[0]}:${s.port}（${s.proto.toUpperCase()}）`,
+      );
+      map.set(s.group, g);
+    }
+    return [...map.values()];
+  }, [groupedLoad.data]);
+
+  // R69/R71: open the service through the daemon's proxy in a new
+  // tab (per-service memory-only cookie). Without a proxy URL
+  // (mock mode) fall back to copying the .internal address.
   const openService = async (s: Service) => {
+    const url = api.serviceProxyUrl(s.name);
+    if (url) {
+      window.open(url, "_blank", "noopener");
+      return;
+    }
     const addr = `${s.name}:${s.port}`;
     try {
       await navigator.clipboard.writeText(addr);
@@ -115,7 +139,7 @@ export function Services() {
                   <Chip tone="blue">{s.proto.toUpperCase()}</Chip>
                   <StatusDot tone={healthTone(s.health)} label={healthLabel(s.health)} />
                   <span className="flex gap-2">
-                    <GhostButton onClick={() => openService(s)} title="复制 .internal 地址，在网内设备上访问">
+                    <GhostButton onClick={() => openService(s)} title="在新标签页经 Nexus 打开（代理直达；Mock 下复制地址）">
                       打开
                     </GhostButton>
                     {localNames.has(s.name) && (
@@ -129,18 +153,27 @@ export function Services() {
         ))
       )}
 
-      {/* Static explainer cards from the design screen. */}
-      <GlassCard>
-        <div className="flex items-center gap-4 px-5 py-4">
-          <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-lg text-sky-300">
-            ▤
-          </span>
-          <span className="flex-1 text-[15px] text-slate-100">多端口服务组</span>
-          <span className="rounded-xl bg-black/40 px-4 py-2 font-mono text-sm text-slate-300">
-            dev-stack · 端口：3000（HTTP）、8080（API）、5432（TCP）
-          </span>
-        </div>
-      </GlassCard>
+      {/* R159: live port groups (replaces the design screen's
+          static dev-stack card — the mock serves the same group). */}
+      {groupedLoad.error ? (
+        <GlassCard className="p-4">
+          <ErrorBox message={groupedLoad.error} onRetry={groupedLoad.retry} />
+        </GlassCard>
+      ) : (
+        portGroups.map((g) => (
+          <GlassCard key={g.name}>
+            <div className="flex items-center gap-4 px-5 py-4">
+              <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-lg text-sky-300">
+                ▤
+              </span>
+              <span className="flex-1 text-[15px] text-slate-100">多端口服务组 · {g.name}</span>
+              <span className="rounded-xl bg-black/40 px-4 py-2 font-mono text-sm text-slate-300">
+                {g.ports.join("、")}
+              </span>
+            </div>
+          </GlassCard>
+        ))
+      )}
       <GlassCard>
         <div className="flex items-center gap-4 px-5 py-4">
           <span className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-400/10 text-lg text-emerald-300">

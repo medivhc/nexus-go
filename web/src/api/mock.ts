@@ -30,8 +30,14 @@ import {
 import type {
   Api,
   DoctorReport,
+  GroupedService,
   InviteResult,
+  NetworkInfo,
+  PasskeyInfo,
   RouteExplanation,
+  TerminalAttach,
+  TerminalCallbacks,
+  WebSessionInfo,
 } from "./types.js";
 
 function peerId(seed: string): Uint8Array<ArrayBuffer> {
@@ -634,5 +640,164 @@ export class MockApi implements Api {
           ? "暂无诊断报告"
           : `${passed} 项通过、${warned} 项提示、${failed} 项失败`,
     };
+  }
+
+  // --- Web node (I5-C2, mock) ---
+  // The mock terminal is a canned shell: it prints a banner, echoes
+  // each line back as the command's "output", and never touches a
+  // real daemon. Sessions live only in this page's memory, like the
+  // real ones live in the daemon.
+
+  private mockSessions = new Map<string, { device: string; command: string }>();
+  private mockSessionSeq = 0;
+  private mockPasskeys: PasskeyInfo[] = [
+    {
+      id: "mock-passkey-1",
+      name: "MacBook Pro 触控 ID",
+      alg: -7,
+      signCount: 12,
+      createdUnix: BigInt(Math.floor(Date.now() / 1000) - 86400 * 30),
+    },
+  ];
+  private mockGroups = new Map<string, string>([
+    ["code-server.xc-pc-linux.internal", "dev-stack"],
+    ["PostgreSQL.xc-pc-linux.internal", "dev-stack"],
+  ]);
+
+  async openSession(device: string, command: string): Promise<string> {
+    await this.lag();
+    this.mockSessionSeq += 1;
+    const id = `mock-session-${this.mockSessionSeq}`;
+    this.mockSessions.set(id, { device, command });
+    return id;
+  }
+
+  async closeSession(sessionId: string, _kill: boolean): Promise<void> {
+    await this.lag();
+    this.mockSessions.delete(sessionId);
+  }
+
+  attachSession(
+    sessionId: string,
+    cb: TerminalCallbacks,
+  ): TerminalAttach {
+    const enc = new TextEncoder();
+    const info = this.mockSessions.get(sessionId);
+    let closed = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const emit = (text: string, delay: number) => {
+      timers.push(
+        setTimeout(() => {
+          if (!closed) cb.onData(enc.encode(text), "stdout");
+        }, delay),
+      );
+    };
+    emit(
+      `Nexus Go 网页终端（Mock 演示）\r\n会话 ${sessionId} · ${info?.device ?? "?"} · ${info?.command || "shell"}\r\n$ `,
+      150,
+    );
+    return {
+      send: (data: Uint8Array<ArrayBuffer>) => {
+        if (closed) return;
+        const text = new TextDecoder().decode(data).replace(/\r?\n$/, "");
+        if (!text) return;
+        emit(`${text}\r\n（mock：命令未真实执行，仅回显）\r\n$ `, 120);
+      },
+      resize: () => {},
+      close: () => {
+        closed = true;
+        for (const t of timers) clearTimeout(t);
+      },
+    };
+  }
+
+  async webSession(): Promise<WebSessionInfo | null> {
+    await this.lag();
+    // Mock mode is the design-screen demo: it pretends a browser
+    // session is live so the Browser page renders its logged-in
+    // state. There is no real daemon behind it.
+    return {
+      valid: true,
+      via: "mock",
+      createdUnix: BigInt(Math.floor(Date.now() / 1000) - 3600),
+      expiresUnix: BigInt(Math.floor(Date.now() / 1000) + 11 * 3600),
+    };
+  }
+
+  async revokeWebSession(): Promise<void> {
+    await this.lag();
+  }
+
+  async listPasskeys(): Promise<PasskeyInfo[]> {
+    await this.lag();
+    return [...this.mockPasskeys];
+  }
+
+  async registerPasskey(label: string): Promise<PasskeyInfo> {
+    await this.lag();
+    const info: PasskeyInfo = {
+      id: `mock-passkey-${Date.now()}`,
+      name: label || "通行密钥",
+      alg: -7,
+      signCount: 0,
+      createdUnix: BigInt(Math.floor(Date.now() / 1000)),
+    };
+    this.mockPasskeys.push(info);
+    return info;
+  }
+
+  async revokePasskey(id: string): Promise<void> {
+    await this.lag();
+    this.mockPasskeys = this.mockPasskeys.filter((p) => p.id !== id);
+  }
+
+  async loginWithPasskey(): Promise<WebSessionInfo> {
+    await this.lag();
+    const s = await this.webSession();
+    if (!s) throw new Error("mock 会话不可用");
+    return s;
+  }
+
+  async networkInfo(): Promise<NetworkInfo> {
+    await this.lag();
+    return {
+      version: "0.1.0",
+      startedAtUnix: BigInt(Math.floor(Date.now() / 1000) - 7200),
+      listenAddr: "127.0.0.1:4433",
+      controlAddr: "127.0.0.1:45061",
+      entryOk: true,
+      entryError: "",
+      socks5Port: 1080,
+      httpPort: 8080,
+      internalPort: 18081,
+      upstreamSocks5: "",
+      tunName: "",
+      tunAddr: "",
+      tunOk: null,
+      tunError: "TUN 未启用（mock 演示）",
+    };
+  }
+
+  async listGroupedServices(): Promise<GroupedService[]> {
+    await this.lag();
+    return this.services.map((s) => ({
+      name: s.name,
+      device: s.device,
+      proto: s.proto,
+      port: s.port,
+      health: String(s.health),
+      group: this.mockGroups.get(s.name) ?? "",
+    }));
+  }
+
+  async publishGroupedService(service: Service, group: string): Promise<void> {
+    await this.publishService(service);
+    this.mockGroups.set(service.name, group);
+  }
+
+  serviceProxyUrl(_name: string, _path = "/"): string | null {
+    // Mock mode has no daemon to proxy through: the Services page
+    // falls back to copying the .internal address.
+    return null;
   }
 }

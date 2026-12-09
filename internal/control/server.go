@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,13 @@ type Server struct {
 	// ListenLoopback). The QUIC bridge never serves it: remote peers
 	// must not get the console. See loopbackHandler for the auth rule.
 	consoleHandler http.Handler
+	// webNode, when non-nil, serves the I5-C2 web-node plane
+	// (internal/webnode: /web/* sessions/passkeys/groups/network
+	// and /svc/* service proxy). Loopback-only, like the console:
+	// the QUIC bridge never serves it. webSession validates a web
+	// session token for the M3 API paths below.
+	webNode    http.Handler
+	webSession func(string) bool
 }
 
 // New returns a Server with an empty mux. Register the services before
@@ -98,6 +106,21 @@ func (s *Server) SetLoopbackToken(token string) {
 	s.mu.Unlock()
 }
 
+// SetWebNodeHandler mounts the I5-C2 web-node plane (internal/webnode)
+// on the loopback listener, at /web/* and /svc/*. Call it before
+// ListenLoopback. validateSession, when non-nil, lets a live web
+// session token authenticate the M3 Connect API paths exactly like
+// the R158 loopback token (the browser console exchanges the
+// loopback token for a session once, then uses the session). A nil
+// handler means no web plane (tests, headless daemons); a nil
+// validator means web sessions do not authenticate the API.
+func (s *Server) SetWebNodeHandler(h http.Handler, validateSession func(string) bool) {
+	s.mu.Lock()
+	s.webNode = h
+	s.webSession = validateSession
+	s.mu.Unlock()
+}
+
 // SetConsoleHandler mounts the M10 web console's static files on the
 // loopback listener (I3 integration). Call it before ListenLoopback;
 // a nil handler means no console (tests, headless daemons). The
@@ -134,12 +157,24 @@ func (s *Server) loopbackHandler() http.Handler {
 		s.mu.Lock()
 		want := s.loopbackToken
 		console := s.consoleHandler
+		webNode := s.webNode
+		webSession := s.webSession
 		s.mu.Unlock()
+		// Web-node plane (I5-C2): loopback-only, own auth (session
+		// or loopback token, checked inside the handler). It runs
+		// before the console so /web/* and /svc/* are never treated
+		// as static files.
+		if webNode != nil && (r.URL.Path == "/web" || strings.HasPrefix(r.URL.Path, "/web/") ||
+			r.URL.Path == "/svc" || strings.HasPrefix(r.URL.Path, "/svc/")) {
+			webNode.ServeHTTP(w, r)
+			return
+		}
 		if console != nil && !isConnectAPIPath(r.URL.Path) {
 			console.ServeHTTP(w, r)
 			return
 		}
-		if want != "" && !ValidLoopbackToken(want, r.Header.Get(LoopbackTokenHeader)) {
+		if want != "" && !ValidLoopbackToken(want, r.Header.Get(LoopbackTokenHeader)) &&
+			!(webSession != nil && webSession(r.Header.Get("X-Nexus-Web-Session"))) {
 			http.Error(w, "missing or invalid loopback token", http.StatusUnauthorized)
 			return
 		}
