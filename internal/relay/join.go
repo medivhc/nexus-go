@@ -302,16 +302,18 @@ type JoinOptions struct {
 	// first-time joiner that has never seen the manager cannot name
 	// it. Resolve it from the local roster when re-joining.
 	ManagerPeer core.PeerID
-	// ViaRelay, when set, forces the join through the relay at this
-	// address (dialViaAddr: no roster entry for the relay needed) and
-	// skips the direct attempt entirely, so a successful join proves
-	// the relay path works. Requires ManagerPeer — for a first-time
-	// joiner the CLI fills it from --expect-peer (the manager PeerID
-	// the operator supplies out of band); the relay admits the
-	// not-yet-member joiner on the join marker, and the manager
-	// still decides admission on the join code (see roster_sync.go
-	// and Forwarder.Handle).
-	ViaRelay *netip.AddrPort
+	// ViaRelay, when non-empty, forces the join through the relay at
+	// these addresses (dialViaAddr: no roster entry for the relay
+	// needed) and skips the direct attempt entirely, so a successful
+	// join proves the relay path works. The addresses are tried in
+	// turn until one establishes (N12: a relay hostname with both A
+	// and AAAA records yields both). Requires ManagerPeer — for a
+	// first-time joiner the CLI fills it from --expect-peer (the
+	// manager PeerID the operator supplies out of band); the relay
+	// admits the not-yet-member joiner on the join marker, and the
+	// manager still decides admission on the join code (see
+	// roster_sync.go and Forwarder.Handle).
+	ViaRelay []netip.AddrPort
 	// ExpectRelay, when non-zero, is the relay PeerID the joiner
 	// expects on a forced --via-relay dial (I4, legacy 7 — the
 	// invite bundle names its relay). The relay dial passes it to
@@ -399,10 +401,10 @@ func Join(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, code
 
 // JoinWithOptions is Join with the optional relay path from opts:
 //
-//   - ViaRelay set: dial the manager through the relay at that address
-//     (0x05 stream relay, DialVia — the UDP DialRelay mechanism was
-//     removed in I2: no callers, unverified source-address behaviour)
-//     and skip the direct attempt.
+//   - ViaRelay non-empty: dial the manager through the relay at
+//     those addresses (0x05 stream relay, DialVia — the UDP
+//     DialRelay mechanism was removed in I2: no callers, unverified
+//     source-address behaviour) and skip the direct attempt.
 //   - Otherwise: try the manager addresses direct; if every direct dial
 //     fails and opts.Pool != nil and opts.ManagerPeer is known, fall back
 //     to Pool.DialViaAny over the roster's relay candidates. The pool
@@ -492,7 +494,7 @@ func checkDirectPeer(conn Conn, expected core.PeerID) error {
 // connection peer is the relay-named target, not a directly
 // authenticated TLS peer.
 func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPort, opts JoinOptions) (Conn, bool, error) {
-	if opts.ViaRelay != nil {
+	if len(opts.ViaRelay) > 0 {
 		if opts.ManagerPeer == (core.PeerID{}) {
 			return nil, false, errors.New("join: --via-relay needs the manager's identity (not in the local roster; re-join from a device that already holds the roster, or join direct first)")
 		}
@@ -502,11 +504,17 @@ func dialManager(ctx context.Context, tr Transport, managerAddrs []netip.AddrPor
 		// Admission is still decided by the manager on the code.
 		// opts.ExpectRelay, when set (invite bundle), is verified
 		// at dial time: the relay's certificate must carry it.
-		conn, err := dialViaAddr(ctx, tr, *opts.ViaRelay, opts.ManagerPeer, true, nil, opts.ExpectRelay)
-		if err != nil {
-			return nil, false, fmt.Errorf("join: dial manager via relay %s: %w", opts.ViaRelay, err)
+		// The relay addresses are tried in turn until one
+		// establishes (N12).
+		var errs []error
+		for _, ra := range opts.ViaRelay {
+			conn, err := dialViaAddr(ctx, tr, ra, opts.ManagerPeer, true, nil, opts.ExpectRelay)
+			if err == nil {
+				return conn, true, nil
+			}
+			errs = append(errs, err)
 		}
-		return conn, true, nil
+		return nil, false, fmt.Errorf("join: dial manager via relay: all %d relay addresses failed: %w", len(opts.ViaRelay), errors.Join(errs...))
 	}
 
 	conn, err := tr.Dial(ctx, core.PeerID{}, managerAddrs)

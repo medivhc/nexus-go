@@ -2,9 +2,12 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,5 +244,55 @@ func TestFrameStreamSkipsEmptyFrames(t *testing.T) {
 	}
 	if string(buf[:n]) != "hi" {
 		t.Fatalf("Read = %q, want %q", buf[:n], "hi")
+	}
+}
+
+// TestRelayConnOpenStreamConcurrent (N9): the single-stream flag is an
+// atomic CAS, so concurrent OpenStream calls hand out the stream
+// exactly once — the second caller never sees the stream, even under
+// -race. (The flag was already atomic in the baseline; this test is
+// the regression proof that a bare bool never comes back.)
+func TestRelayConnOpenStreamConcurrent(t *testing.T) {
+	n := setupRelayNet(t)
+	pool := n.pool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := pool.DialViaAddr(ctx, mustAddr("127.0.0.1:14452"), n.devs["target"].PeerID)
+	if err != nil {
+		t.Fatalf("dial via relay: %v", err)
+	}
+	defer conn.Close()
+	const callers = 16
+	var wg sync.WaitGroup
+	var okCount, errCount atomic.Int32
+	var mu sync.Mutex
+	var unexpected []error
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := conn.OpenStream(transport.StreamControl)
+			if err != nil {
+				if !errors.Is(err, ErrRelaySingleStream) {
+					mu.Lock()
+					unexpected = append(unexpected, err)
+					mu.Unlock()
+				}
+				errCount.Add(1)
+				return
+			}
+			okCount.Add(1)
+			_ = s.Close()
+		}()
+	}
+	wg.Wait()
+	if len(unexpected) > 0 {
+		t.Fatalf("unexpected OpenStream errors: %v", unexpected)
+	}
+	if okCount.Load() != 1 {
+		t.Fatalf("OpenStream succeeded %d times, want exactly 1", okCount.Load())
+	}
+	if errCount.Load() != callers-1 {
+		t.Fatalf("OpenStream failed %d times, want %d", errCount.Load(), callers-1)
 	}
 }

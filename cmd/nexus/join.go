@@ -130,28 +130,27 @@ func cmdJoin(args []string) error {
 	}
 	var managerAddrs []netip.AddrPort
 	if manager != "" {
-		a, err := parseManagerAddr(manager)
+		addrs, err := parseManagerAddrs(manager)
 		if err != nil {
 			return fmt.Errorf("bad manager address %q: %w", manager, err)
 		}
-		managerAddrs = []netip.AddrPort{a}
+		managerAddrs = addrs
 	} else if bundle != nil {
 		managerAddrs = bundle.ManagerAddrs
 	} else {
 		return fmt.Errorf("no manager address: pass --via <addr> or set NEXUS_MANAGER")
 	}
 	managerAddr := managerAddrs[0]
-	var viaRelay *netip.AddrPort
+	var viaRelay []netip.AddrPort
 	var expectRelay core.PeerID
 	if flags["via-relay"] != "" {
-		ra, err := parseManagerAddr(flags["via-relay"])
+		addrs, err := parseManagerAddrs(flags["via-relay"])
 		if err != nil {
 			return fmt.Errorf("bad --via-relay address %q: %w", flags["via-relay"], err)
 		}
-		viaRelay = &ra
+		viaRelay = addrs
 	} else if bundle != nil && bundle.HasRelay {
-		ra := bundle.RelayAddr
-		viaRelay = &ra
+		viaRelay = []netip.AddrPort{bundle.RelayAddr}
 		expectRelay = bundle.Relay
 	}
 	// --expect-peer: 64 hex characters, the manager's PeerID.
@@ -367,30 +366,66 @@ func managerPeerFromRoster(store *identity.FileStore, addr netip.AddrPort) core.
 	return core.PeerID{}
 }
 
-// parseManagerAddr parses host[:port]; a bare host defaults to :4433.
-// The host may be a hostname (resolved via the system resolver) or an
-// IP literal. When resolution fails, the error from the old IP-only
-// parser is returned so the message stays stable for garbage input.
-func parseManagerAddr(s string) (netip.AddrPort, error) {
+// parseManagerAddrs parses host[:port] and returns EVERY address the
+// host resolves to (N12): a hostname with both A and AAAA records
+// yields both, so --via tries each in turn instead of only the first
+// IP the resolver returned. A bare host defaults to :4433; an IP
+// literal yields exactly itself. The order is the resolver's order,
+// duplicates removed. When resolution fails, the error from the old
+// IP-only parser is returned so the message stays stable for garbage
+// input.
+func parseManagerAddrs(s string) ([]netip.AddrPort, error) {
 	if a, err := netip.ParseAddrPort(s); err == nil {
-		return a, nil
+		return []netip.AddrPort{a}, nil
 	}
-	hostport := s
-	if _, _, err := net.SplitHostPort(s); err != nil {
-		hostport = s + ":4433"
+	host, portStr, err := net.SplitHostPort(s)
+	port := 4433
+	if err == nil {
+		p, perr := strconv.Atoi(portStr)
+		if perr != nil || p <= 0 || p > 65535 {
+			return nil, fmt.Errorf("bad port %q in %q", portStr, s)
+		}
+		port = p
+	} else {
+		host = s
 	}
-	udp, err := net.ResolveUDPAddr("udp", hostport)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.AddrPort{netip.AddrPortFrom(ip.Unmap(), uint16(port))}, nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
 	if err != nil {
 		if _, origErr := netip.ParseAddrPort(s + ":4433"); origErr != nil {
-			return netip.AddrPort{}, origErr
+			return nil, origErr
 		}
+		return nil, err
+	}
+	var out []netip.AddrPort
+	seen := map[netip.AddrPort]bool{}
+	for _, ip := range ips {
+		// LookupNetIP already returns netip.Addr; Unmap turns the
+		// IPv4-mapped ::ffff:127.0.0.1 form into plain 127.0.0.1.
+		ap := netip.AddrPortFrom(ip.Unmap(), uint16(port))
+		if !seen[ap] {
+			seen[ap] = true
+			out = append(out, ap)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("host %q resolved to no addresses", host)
+	}
+	return out, nil
+}
+
+// parseManagerAddr parses host[:port] and returns the first address
+// (the old behaviour, kept for single-address callers: invite, bundle
+// parsing). Use parseManagerAddrs when every resolved IP matters
+// (--via, --via-relay).
+func parseManagerAddr(s string) (netip.AddrPort, error) {
+	addrs, err := parseManagerAddrs(s)
+	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	addr, ok := netip.AddrFromSlice(udp.IP)
-	if !ok {
-		return netip.AddrPort{}, fmt.Errorf("resolved address %v is not a valid IP", udp.IP)
-	}
-	return netip.AddrPortFrom(addr.Unmap(), uint16(udp.Port)), nil
+	return addrs[0], nil
 }
 
 // managerAddrsFor returns the addresses to record for the manager:

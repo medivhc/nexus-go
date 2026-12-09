@@ -700,7 +700,7 @@ func TestFirstJoinViaRelay(t *testing.T) {
 	n := setupFirstJoinNet(t)
 	relayAddr := n.relayAddr
 	entry, err := JoinWithOptions(context.Background(), n.reqTr, []netip.AddrPort{n.mgrAddr}, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14522"}, n.reqTr.self, JoinOptions{
-		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: &relayAddr,
+		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: []netip.AddrPort{relayAddr},
 	})
 	if err != nil {
 		t.Fatalf("first join via relay failed: %v", err)
@@ -733,7 +733,7 @@ func TestFirstJoinViaRelayBadCode(t *testing.T) {
 	n := setupFirstJoinNet(t)
 	relayAddr := n.relayAddr
 	if _, err := JoinWithOptions(context.Background(), n.reqTr, []netip.AddrPort{n.mgrAddr}, "CCCCCC-CCCCCC", "laptop", []string{"127.0.0.1:14522"}, n.reqTr.self, JoinOptions{
-		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: &relayAddr,
+		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: []netip.AddrPort{relayAddr},
 	}); err == nil {
 		t.Fatal("expected a first join via relay with a bad code to fail")
 	} else if !strings.Contains(err.Error(), "code rejected") && !strings.Contains(err.Error(), "unknown join code") {

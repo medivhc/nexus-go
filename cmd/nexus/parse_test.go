@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -71,6 +72,58 @@ func TestParseManagerAddrHostname(t *testing.T) {
 	}
 	if _, err := parseManagerAddr("256.256.256.256"); err == nil {
 		t.Fatal("expected error for an invalid IP literal as hostname")
+	}
+}
+
+// TestParseManagerAddrsAllIPs (N12): a hostname resolves to EVERY
+// address, not just the first — localhost carries both families here,
+// and --via must try each in turn.
+func TestParseManagerAddrsAllIPs(t *testing.T) {
+	addrs, err := parseManagerAddrs("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[netip.AddrPort]bool{
+		netip.MustParseAddrPort("127.0.0.1:4433"): true,
+		netip.MustParseAddrPort("[::1]:4433"):     true,
+	}
+	if len(addrs) != len(want) {
+		t.Fatalf("localhost = %v, want %v", addrs, want)
+	}
+	for _, a := range addrs {
+		if !want[a] {
+			t.Fatalf("localhost = %v, want %v", addrs, want)
+		}
+		if a.Port() != 4433 {
+			t.Fatalf("localhost addr %v has port %d, want 4433", a, a.Port())
+		}
+	}
+	// An explicit port is preserved on every resolved address.
+	addrs, err = parseManagerAddrs("localhost:9999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addrs) != len(want) {
+		t.Fatalf("localhost:9999 = %v, want %d addresses", addrs, len(want))
+	}
+	for _, a := range addrs {
+		if a.Port() != 9999 {
+			t.Fatalf("localhost:9999 addr %v has port %d, want 9999", a, a.Port())
+		}
+	}
+	// An IP literal yields exactly itself; a bare host defaults to
+	// :4433.
+	addrs, err = parseManagerAddrs("10.0.0.4:1234")
+	if err != nil || len(addrs) != 1 || addrs[0].String() != "10.0.0.4:1234" {
+		t.Fatalf("10.0.0.4:1234 = %v, %v, want [10.0.0.4:1234]", addrs, err)
+	}
+	addrs, err = parseManagerAddrs("10.0.0.4")
+	if err != nil || len(addrs) != 1 || addrs[0].Port() != 4433 {
+		t.Fatalf("10.0.0.4 = %v, %v, want [10.0.0.4:4433]", addrs, err)
+	}
+	// Unresolvable garbage still errors.
+	if _, err := parseManagerAddrs("not an addr"); err == nil {
+		t.Fatal("expected error for unresolvable manager address")
 	}
 }
 

@@ -235,7 +235,7 @@ func TestJoinViaRelayForced(t *testing.T) {
 		t.Fatalf("candidates = %d, want 0 (no relay in local roster)", len(got))
 	}
 	relayAddr := n.relayAddr
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}})
 	if err != nil {
 		t.Fatalf("forced join via relay failed: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestJoinNoRelayFallbackWhenManagerUnknown(t *testing.T) {
 	// Forcing via a relay without the manager's identity is a clear
 	// error too, not a zero-target dial.
 	relayAddr := n.relayAddr
-	_, err = JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ViaRelay: &relayAddr})
+	_, err = JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ViaRelay: []netip.AddrPort{relayAddr}})
 	if err == nil {
 		t.Fatal("expected forced via-relay join to fail without the manager's identity")
 	} else if !strings.Contains(err.Error(), "manager's identity") {
@@ -813,7 +813,7 @@ func TestJoinExpectPeerRelayMatch(t *testing.T) {
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
 	pool := NewPool(n.requester, store, n.requester.self)
 	relayAddr := n.relayAddr
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: n.mgrDev.PeerID})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectPeer: n.mgrDev.PeerID})
 	if err != nil {
 		t.Fatalf("relayed join with matching --expect-peer failed: %v", err)
 	}
@@ -831,7 +831,7 @@ func TestJoinViaRelayExpectRelayMatch(t *testing.T) {
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
 	pool := NewPool(n.requester, store, n.requester.self)
 	relayAddr := n.relayAddr
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectRelay: n.relayDev.PeerID, ExpectPeer: n.mgrDev.PeerID})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectRelay: n.relayDev.PeerID, ExpectPeer: n.mgrDev.PeerID})
 	if err != nil {
 		t.Fatalf("relayed join with matching ExpectRelay failed: %v", err)
 	}
@@ -855,7 +855,7 @@ func TestJoinViaRelayExpectRelayMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectRelay: wrong, ExpectPeer: n.mgrDev.PeerID})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectRelay: wrong, ExpectPeer: n.mgrDev.PeerID})
 	if err == nil {
 		t.Fatal("expected relayed join with a mismatched ExpectRelay to fail")
 	} else if !strings.Contains(err.Error(), "does not match expected") {
@@ -888,7 +888,7 @@ func TestJoinExpectPeerRelayRootMatch(t *testing.T) {
 	relayAddr := n.relayAddr
 	var exp core.PeerID
 	copy(exp[:], n.root.Public)
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectRootFingerprint: exp})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectRootFingerprint: exp})
 	if err != nil {
 		t.Fatalf("relayed join with matching root fingerprint failed: %v", err)
 	}
@@ -912,7 +912,7 @@ func TestJoinExpectPeerRelayMismatchNoBurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: wrong})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectPeer: wrong})
 	if err == nil {
 		t.Fatal("expected relayed join with a mismatched --expect-peer to fail")
 	} else if !strings.Contains(err.Error(), "identity mismatch") {
@@ -940,7 +940,7 @@ func TestJoinExpectPeerRelayMismatchNoBurn(t *testing.T) {
 		t.Fatalf("code should still be usable after relayed mismatch, CheckCode = %v", err)
 	}
 	// And the same code then admits a join with the right PeerID.
-	if _, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: n.mgrDev.PeerID}); err != nil {
+	if _, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectPeer: n.mgrDev.PeerID}); err != nil {
 		t.Fatalf("re-join with the same code and the correct --expect-peer failed: %v", err)
 	}
 	waitCodeSpent(t, n.codes, n.code)
