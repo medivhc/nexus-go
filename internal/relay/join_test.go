@@ -3,15 +3,20 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/transport"
+	"google.golang.org/protobuf/proto"
 )
 
 // managerFixture is a manager daemon listening on a fake transport, with
@@ -234,9 +239,78 @@ func TestJoinViaRelayForced(t *testing.T) {
 		t.Fatalf("candidates = %d, want 0 (no relay in local roster)", len(got))
 	}
 	relayAddr := n.relayAddr
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}})
 	if err != nil {
 		t.Fatalf("forced join via relay failed: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+}
+
+func TestJoinBundleRelayDeadFallsBackDirect(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	// Bundle shape (review M5): the relay is named but dead
+	// (nothing listens at deadAddr), the manager is directly
+	// reachable, and the identity is expected (as a bundle
+	// supplies it). The join must fall back to a direct dial and
+	// say so — not fail on the dead relay.
+	store := n.requesterStore(t, []netip.AddrPort{n.mgrAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	var notes []string
+	var mu sync.Mutex
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.mgrAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{
+		Pool: pool, ManagerPeer: n.mgrDev.PeerID,
+		ViaRelay: []netip.AddrPort{n.deadAddr}, ViaRelaySoft: true,
+		ExpectPeer: n.mgrDev.PeerID,
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			notes = append(notes, fmt.Sprintf(format, args...))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("join with dead bundle relay failed, want a direct fallback: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+	sawFallback := false
+	for _, note := range notes {
+		if strings.Contains(note, "joined direct instead") {
+			sawFallback = true
+		}
+	}
+	if !sawFallback {
+		t.Fatalf("no direct-fallback note logged (notes=%v): the operator must be told the bundle relay was skipped", notes)
+	}
+}
+
+func TestJoinExplicitViaRelayDeadDoesNotFallBack(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	// Explicit --via-relay stays forced (review M5): a dead relay
+	// is a join failure even though the manager is directly
+	// reachable — and the code must survive for a direct retry.
+	store := n.requesterStore(t, []netip.AddrPort{n.mgrAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	_, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.mgrAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{
+		Pool: pool, ManagerPeer: n.mgrDev.PeerID,
+		ViaRelay:   []netip.AddrPort{n.deadAddr},
+		ExpectPeer: n.mgrDev.PeerID,
+	})
+	if err == nil {
+		t.Fatal("forced join via a dead relay succeeded, want a failure (no direct fallback)")
+	}
+	if !strings.Contains(err.Error(), "relay addresses failed") {
+		t.Fatalf("error = %v, want it to report the failed relay addresses", err)
+	}
+	// The code was never presented, so the same code still joins
+	// direct.
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.mgrAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{
+		Pool: pool, ManagerPeer: n.mgrDev.PeerID, ExpectPeer: n.mgrDev.PeerID,
+	})
+	if err != nil {
+		t.Fatalf("direct retry with the same code failed (the code was burned by the failed forced join): %v", err)
 	}
 	if entry.Self.PeerID != n.requester.self {
 		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
@@ -273,7 +347,7 @@ func TestJoinNoRelayFallbackWhenManagerUnknown(t *testing.T) {
 	// Forcing via a relay without the manager's identity is a clear
 	// error too, not a zero-target dial.
 	relayAddr := n.relayAddr
-	_, err = JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ViaRelay: &relayAddr})
+	_, err = JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ViaRelay: []netip.AddrPort{relayAddr}})
 	if err == nil {
 		t.Fatal("expected forced via-relay join to fail without the manager's identity")
 	} else if !strings.Contains(err.Error(), "manager's identity") {
@@ -409,6 +483,98 @@ func TestJoinCodeNotConsumedOnWriteFailure(t *testing.T) {
 		t.Fatal("expected code to be spent after the successful join")
 	} else if !strings.Contains(err.Error(), "already used") {
 		t.Fatalf("error should mention already used, got: %v", err)
+	}
+}
+
+// driveJoin runs one join exchange against handler over a net.Pipe
+// and returns the client's verdict: nil when the manager's status
+// frame says ok, the refusal error otherwise.
+func driveJoin(t *testing.T, handler *JoinHandler, peer core.PeerID, code, name string) error {
+	t.Helper()
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() {
+		defer client.Close()
+		if err := WriteFrame(client, &nexusv1.Handshake{Caps: DefaultCaps(), Version: Version, DeviceName: name}); err != nil {
+			done <- err
+			return
+		}
+		if err := WriteFrame(client, &nexusv1.JoinRequest{Code: code, DeviceName: name, Addrs: []string{"127.0.0.1:14434"}}); err != nil {
+			done <- err
+			return
+		}
+		_, err := ReadStatusFrame(client)
+		done <- err
+	}()
+	_ = handler.HandleAs(context.Background(), peer, server)
+	return <-done
+}
+
+func codeLocksLen(h *JoinHandler) int {
+	h.codeMu.Lock()
+	defer h.codeMu.Unlock()
+	return len(h.codeLocks)
+}
+
+// TestCodeLocksCleanedUp (I4, legacy 9): the per-code lock map is
+// reference-counted, so entries disappear when the last holder
+// releases — the map no longer grows by one entry per distinct code
+// ever presented. Sequential joins with distinct codes leave the map
+// empty, and a concurrent double-spend (two joiners, one code) still
+// admits exactly one device while leaving the map empty afterwards.
+func TestCodeLocksCleanedUp(t *testing.T) {
+	m := setupManager(t, 10*time.Minute)
+	handler := &JoinHandler{Store: m.store, Verifier: m.codes}
+	for _, c := range []string{"AAAAAA-AAAAAA", "BBBBBB-BBBBBB"} {
+		m.codes.Issue(c, 10*time.Minute)
+	}
+	joiner1 := newFakeTransport(t, m.hub)
+	joiner2 := newFakeTransport(t, m.hub)
+	if err := driveJoin(t, handler, joiner1.self, "AAAAAA-AAAAAA", "laptop-1"); err != nil {
+		t.Fatalf("first join: %v", err)
+	}
+	if err := driveJoin(t, handler, joiner2.self, "BBBBBB-BBBBBB", "laptop-2"); err != nil {
+		t.Fatalf("second join: %v", err)
+	}
+	if n := codeLocksLen(handler); n != 0 {
+		t.Fatalf("codeLocks has %d entries after two sequential joins, want 0", n)
+	}
+
+	// Concurrent double-spend: two joiners present the same code at
+	// once. The per-code mutex serialises them, so exactly one is
+	// admitted and the other is refused as already used.
+	m.codes.Issue("CCCCCC-CCCCCC", 10*time.Minute)
+	joiner3 := newFakeTransport(t, m.hub)
+	joiner4 := newFakeTransport(t, m.hub)
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, j := range []*fakeTransport{joiner3, joiner4} {
+		wg.Add(1)
+		go func(i int, j *fakeTransport) {
+			defer wg.Done()
+			errs[i] = driveJoin(t, handler, j.self, "CCCCCC-CCCCCC", "laptop-3")
+		}(i, j)
+	}
+	wg.Wait()
+	var ok, refused int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case strings.Contains(err.Error(), "already used"):
+			refused++
+		default:
+			t.Fatalf("concurrent join error = %v, want nil or already used", err)
+		}
+	}
+	if ok != 1 || refused != 1 {
+		t.Fatalf("concurrent double-spend: %d admitted, %d refused, want 1 and 1", ok, refused)
+	}
+	waitCodeSpent(t, m.codes, "CCCCCC-CCCCCC")
+	if n := codeLocksLen(handler); n != 0 {
+		t.Fatalf("codeLocks has %d entries after the concurrent joins, want 0", n)
 	}
 }
 
@@ -604,13 +770,13 @@ func TestJoinExpectPeerDirectRootMatch(t *testing.T) {
 // succeeded), so "no write" is observed on the store itself, not just
 // on Join's return values.
 //
-// Contrast the fingerprint form (next test): the root key is only in
-// the response, so that check runs after the code is presented and
-// the manager has already admitted the joiner and spent the code.
-// Only the PeerID form on a direct dial avoids presenting the code
-// before the manager is proven; proving the root before presentation
-// in the fingerprint case needs per-entry response signatures (I4
-// work).
+// Contrast the fingerprint form: since I4 it too fails fast — the
+// identify pre-flight proves the manager's root before the code is
+// presented (see TestJoinExpectRootFingerprintDirectMismatchNoBurn),
+// so both forms now avoid presenting the code before the manager is
+// proven. Proving the response's roster contents, as opposed to the
+// manager's identity, still needs per-entry response signatures (see
+// the proto proposal).
 func TestJoinExpectPeerDirectMismatchPersistsNothing(t *testing.T) {
 	m := setupManager(t, 10*time.Minute)
 	joiner := newFakeTransport(t, m.hub)
@@ -657,14 +823,14 @@ func TestJoinExpectPeerDirectMismatchPersistsNothing(t *testing.T) {
 	waitCodeSpent(t, m.codes, m.code)
 }
 
-// TestJoinExpectRootFingerprintDirectMismatchBurnsCode: the fingerprint
-// form can only be checked against the response, so by the time the
-// mismatch is known the manager has already admitted the joiner and
-// spent the code. The join still fails joiner-side (nothing is
-// persisted locally), but manager-side the phantom roster entry and
-// the spent code are the price of the late check — the documented
-// reason to prefer --expect-peer on a direct dial.
-func TestJoinExpectRootFingerprintDirectMismatchBurnsCode(t *testing.T) {
+// TestJoinExpectRootFingerprintDirectMismatchNoBurn: since I4 the
+// fingerprint form is checked by the identify pre-flight BEFORE the
+// code is presented, so a mismatch fails the join with the code unspent
+// and no phantom roster entry — the same fail-fast the PeerID form
+// always had on a direct dial. (Before I4 this test documented the
+// burn: the check could only run after the exchange, so the manager
+// had already admitted the joiner and spent the code.)
+func TestJoinExpectRootFingerprintDirectMismatchNoBurn(t *testing.T) {
 	m := setupManager(t, 10*time.Minute)
 	joiner := newFakeTransport(t, m.hub)
 	wrong, _, err := identity.GenerateKey()
@@ -687,43 +853,40 @@ func TestJoinExpectRootFingerprintDirectMismatchBurnsCode(t *testing.T) {
 	if _, err := local.RootPublic(); !errors.Is(err, identity.ErrNoRoot) {
 		t.Fatalf("failed join left a root key in the local store (RootPublic err = %v, want ErrNoRoot)", err)
 	}
-	// Manager side: the code was presented before the check could
-	// run, so the joiner is admitted (phantom entry) and the code
-	// is spent.
+	// Manager side: the identify pre-flight ran before the code was
+	// presented, so the manager admitted nobody and the code is still
+	// usable.
 	roster, err := m.store.Roster()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(roster) != 2 {
-		t.Fatalf("manager roster = %d devices after fingerprint mismatch, want 2 (manager + phantom joiner)", len(roster))
+	if len(roster) != 1 {
+		t.Fatalf("manager roster = %d devices after fingerprint mismatch, want 1 (manager only)", len(roster))
 	}
-	found := false
-	for _, d := range roster {
-		if d.PeerID == joiner.self {
-			found = true
-		}
+	if err := m.codes.CheckCode(m.code); err != nil {
+		t.Fatalf("code should still be usable after fingerprint mismatch, CheckCode = %v", err)
 	}
-	if !found {
-		t.Fatal("manager roster has no phantom entry for the mismatched joiner")
+	// And the same code then admits a join with the right fingerprint.
+	var exp core.PeerID
+	copy(exp[:], m.root.Public)
+	joiner2 := newFakeTransport(t, m.hub)
+	if _, err := JoinWithOptions(context.Background(), joiner2, []netip.AddrPort{mustAddr(m.addr)}, m.code, "laptop", []string{"127.0.0.1:14434"}, joiner2.self, JoinOptions{ExpectRootFingerprint: exp}); err != nil {
+		t.Fatalf("re-join with the same code and the correct fingerprint failed: %v", err)
 	}
 	waitCodeSpent(t, m.codes, m.code)
-	if _, err := m.join(t, m.code, "laptop"); err == nil {
-		t.Fatal("expected the spent code to be refused on a second join")
-	} else if !strings.Contains(err.Error(), "already used") {
-		t.Fatalf("error should mention already used, got: %v", err)
-	}
 }
 
 // TestJoinExpectPeerRelayMatch: forced relay join with the manager's
-// PeerID as the expected identity verifies against the relay-named
-// target (nominal on this path — the relay names it, TLS ends at the
-// relay; see JoinOptions.ExpectPeer).
+// PeerID as the expected identity verifies via the identify pre-flight
+// (op 0x04): the manager signs a fresh nonce with its device key, so
+// the check is cryptographic end to end even though TLS ends at the
+// relay — no longer nominal on this path.
 func TestJoinExpectPeerRelayMatch(t *testing.T) {
 	n := setupRelayJoinNet(t)
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
 	pool := NewPool(n.requester, store, n.requester.self)
 	relayAddr := n.relayAddr
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: n.mgrDev.PeerID})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectPeer: n.mgrDev.PeerID})
 	if err != nil {
 		t.Fatalf("relayed join with matching --expect-peer failed: %v", err)
 	}
@@ -732,33 +895,31 @@ func TestJoinExpectPeerRelayMatch(t *testing.T) {
 	}
 }
 
-// TestJoinExpectPeerRelayRootMatch: forced relay join with the root
-// fingerprint as the expected identity verifies against the root key
-// in the manager's answer.
-func TestJoinExpectPeerRelayRootMatch(t *testing.T) {
+// TestJoinViaRelayExpectRelayMatch: a forced relay join with
+// ExpectRelay set to the relay's actual PeerID (the invite bundle's
+// relay) succeeds: the relay dial verifies the relay's certificate
+// against the expected PeerID.
+func TestJoinViaRelayExpectRelayMatch(t *testing.T) {
 	n := setupRelayJoinNet(t)
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
 	pool := NewPool(n.requester, store, n.requester.self)
 	relayAddr := n.relayAddr
-	var exp core.PeerID
-	copy(exp[:], n.root.Public)
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectRootFingerprint: exp})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectRelay: n.relayDev.PeerID, ExpectPeer: n.mgrDev.PeerID})
 	if err != nil {
-		t.Fatalf("relayed join with matching root fingerprint failed: %v", err)
+		t.Fatalf("relayed join with matching ExpectRelay failed: %v", err)
 	}
 	if entry.Self.PeerID != n.requester.self {
 		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
 	}
 }
 
-// TestJoinExpectPeerRelayMismatch: forced relay join with a wrong
-// expected identity fails before returning anything persistable. The
-// relay path has no fail-fast (the connection peer is the relay-named
-// target, not an authenticated TLS peer), so the check runs after the
-// exchange — and the manager side keeps the cost: the requester is
-// admitted and the code spent, exactly as the fingerprint form on a
-// direct dial.
-func TestJoinExpectPeerRelayMismatch(t *testing.T) {
+// TestJoinViaRelayExpectRelayMismatch: a forced relay join with
+// ExpectRelay set to a PeerID that is not the relay's fails at the
+// relay dial — before the join code is presented, so the code stays
+// usable and the manager admits nobody. Without ExpectRelay (the old
+// zero-PeerID dial) anyone answering at the relay address would be
+// trusted as the relay.
+func TestJoinViaRelayExpectRelayMismatch(t *testing.T) {
 	n := setupRelayJoinNet(t)
 	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
 	pool := NewPool(n.requester, store, n.requester.self)
@@ -767,7 +928,64 @@ func TestJoinExpectPeerRelayMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: &relayAddr, ExpectPeer: wrong})
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectRelay: wrong, ExpectPeer: n.mgrDev.PeerID})
+	if err == nil {
+		t.Fatal("expected relayed join with a mismatched ExpectRelay to fail")
+	} else if !strings.Contains(err.Error(), "does not match expected") {
+		t.Fatalf("error should mention the certificate mismatch, got: %v", err)
+	}
+	if entry != nil {
+		t.Fatal("failed relayed join returned a roster entry")
+	}
+	roster, err := n.mgrStore.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roster) != 2 {
+		t.Fatalf("manager roster = %d devices after relay mismatch, want 2 (manager + relay)", len(roster))
+	}
+	if err := n.codes.CheckCode(n.code); err != nil {
+		t.Fatalf("code should still be usable after relay mismatch, CheckCode = %v", err)
+	}
+}
+
+// TestJoinExpectPeerRelayRootMatch: forced relay join with the root
+// fingerprint as the expected identity verifies via the identify
+// pre-flight (op 0x04): the manager's root key arrives under its
+// device-key signature before the code is presented, not only in the
+// response.
+func TestJoinExpectPeerRelayRootMatch(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	relayAddr := n.relayAddr
+	var exp core.PeerID
+	copy(exp[:], n.root.Public)
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectRootFingerprint: exp})
+	if err != nil {
+		t.Fatalf("relayed join with matching root fingerprint failed: %v", err)
+	}
+	if entry.Self.PeerID != n.requester.self {
+		t.Fatalf("self peer mismatch: got %x want %x", entry.Self.PeerID, n.requester.self)
+	}
+}
+
+// TestJoinExpectPeerRelayMismatchNoBurn: forced relay join with a wrong
+// expected identity fails before returning anything persistable. Since
+// I4 the identify pre-flight fails fast on the relay path too, so the
+// manager side keeps no cost: the requester is not admitted and the
+// code is not spent. (Before I4 the relay path had no fail-fast, and
+// this test documented the phantom entry + spent code.)
+func TestJoinExpectPeerRelayMismatchNoBurn(t *testing.T) {
+	n := setupRelayJoinNet(t)
+	store := n.requesterStore(t, []netip.AddrPort{n.deadAddr})
+	pool := NewPool(n.requester, store, n.requester.self)
+	relayAddr := n.relayAddr
+	wrong, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectPeer: wrong})
 	if err == nil {
 		t.Fatal("expected relayed join with a mismatched --expect-peer to fail")
 	} else if !strings.Contains(err.Error(), "identity mismatch") {
@@ -776,24 +994,27 @@ func TestJoinExpectPeerRelayMismatch(t *testing.T) {
 	if entry != nil {
 		t.Fatal("failed relayed join returned a roster entry")
 	}
-	// Manager side: no fail-fast on the relay path, so the requester
-	// was admitted (manager + relay + phantom requester) and the
-	// code spent.
+	// Manager side: the identify pre-flight ran before the code was
+	// presented, so the requester was not admitted (manager + relay
+	// only) and the code is still usable.
 	roster, err := n.mgrStore.Roster()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(roster) != 3 {
-		t.Fatalf("manager roster = %d devices after relayed mismatch, want 3 (manager + relay + phantom requester)", len(roster))
+	if len(roster) != 2 {
+		t.Fatalf("manager roster = %d devices after relayed mismatch, want 2 (manager + relay)", len(roster))
 	}
-	found := false
 	for _, d := range roster {
 		if d.PeerID == n.requester.self {
-			found = true
+			t.Fatal("manager roster has a phantom entry for the mismatched relayed joiner")
 		}
 	}
-	if !found {
-		t.Fatal("manager roster has no phantom entry for the mismatched relayed joiner")
+	if err := n.codes.CheckCode(n.code); err != nil {
+		t.Fatalf("code should still be usable after relayed mismatch, CheckCode = %v", err)
+	}
+	// And the same code then admits a join with the right PeerID.
+	if _, err := JoinWithOptions(context.Background(), n.requester, []netip.AddrPort{n.deadAddr}, n.code, "laptop", []string{"127.0.0.1:14472"}, n.requester.self, JoinOptions{Pool: pool, ManagerPeer: n.mgrDev.PeerID, ViaRelay: []netip.AddrPort{relayAddr}, ExpectPeer: n.mgrDev.PeerID}); err != nil {
+		t.Fatalf("re-join with the same code and the correct --expect-peer failed: %v", err)
 	}
 	waitCodeSpent(t, n.codes, n.code)
 }
@@ -1066,5 +1287,327 @@ loop:
 	}
 	if joined != 1 {
 		t.Fatalf("manager roster holds %d of the two concurrent joiners, want 1", joined)
+	}
+}
+
+// ---- JoinResponse signatures (I4, legacy 3) ----
+
+// joinOverConnPair returns a client/server fakeConn pair: the client
+// presents as clientID, the server as serverID.
+func joinOverConnPair(clientID, serverID core.PeerID) (client, server *fakeConn) {
+	client = newFakeConn(clientID, serverID)
+	server = newFakeConn(serverID, clientID)
+	client.remote = server
+	server.remote = client
+	return client, server
+}
+
+// serveJoinOnce runs the server side of one join exchange on conn:
+// it reads kind/op/handshake/request and answers with resp.
+func serveJoinOnce(t *testing.T, conn *fakeConn, resp *nexusv1.JoinResponse) {
+	t.Helper()
+	stream, err := conn.AcceptStream(context.Background())
+	if err != nil {
+		t.Errorf("serve join: accept stream: %v", err)
+		return
+	}
+	defer stream.Close()
+	kind, err := ReadKind(stream)
+	if err != nil {
+		t.Errorf("serve join: read kind: %v", err)
+		return
+	}
+	if kind != byte(transport.StreamControl) {
+		t.Errorf("serve join: kind = %d, want control", kind)
+		return
+	}
+	var op [1]byte
+	if _, err := io.ReadFull(stream, op[:]); err != nil {
+		t.Errorf("serve join: read op: %v", err)
+		return
+	}
+	if op[0] != controlOpJoin {
+		t.Errorf("serve join: op = %d, want join", op[0])
+		return
+	}
+	var hs nexusv1.Handshake
+	if err := ReadFrame(stream, &hs); err != nil {
+		t.Errorf("serve join: read handshake: %v", err)
+		return
+	}
+	var req nexusv1.JoinRequest
+	if err := ReadFrame(stream, &req); err != nil {
+		t.Errorf("serve join: read request: %v", err)
+		return
+	}
+	b, err := proto.Marshal(resp)
+	if err != nil {
+		t.Errorf("serve join: marshal response: %v", err)
+		return
+	}
+	if err := WriteStatusFrame(stream, true, b); err != nil {
+		t.Errorf("serve join: write response: %v", err)
+		return
+	}
+}
+
+// joinOverConnCase runs one joinOverConn against a canned response
+// and returns its result. opts carries the expectations; identified
+// is the pre-flight result (nil when none ran).
+func joinOverConnCase(t *testing.T, f *signTestFixture, resp *nexusv1.JoinResponse, opts JoinOptions, viaRelay bool, identified *IdentifyResult) (*identity.RosterEntry, error) {
+	t.Helper()
+	client, server := joinOverConnPair(f.other.PeerID, f.manager.PeerID)
+	go serveJoinOnce(t, server, resp)
+	return joinOverConn(client, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14434"}, f.other.PeerID, opts, viaRelay, identified)
+}
+
+func TestJoinVerifiesSignedResponse(t *testing.T) {
+	f := setupSignFixture(t)
+	entry, err := joinOverConnCase(t, f, f.signed(t), JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil)
+	if err != nil {
+		t.Fatalf("signed join failed: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+}
+
+func TestJoinRejectsTamperedRoster(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.Roster[0].Name = "mallory"
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("tampered roster accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("tamper error = %v, want a signature complaint", err)
+	}
+}
+
+func TestJoinRejectsSwappedRosterSignatures(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.RosterSignatures[0], resp.RosterSignatures[1] = resp.RosterSignatures[1], resp.RosterSignatures[0]
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("swapped roster signatures accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("swap error = %v, want a signature complaint", err)
+	}
+}
+
+func TestJoinRejectsResponseSignedByWrongKey(t *testing.T) {
+	f := setupSignFixture(t)
+	// A relay that substitutes a whole response signed by another
+	// manager: the roster signatures verify under the substituted
+	// root, but the response signature does not verify under the
+	// expected manager — the join must fail.
+	attacker := setupSignFixture(t)
+	resp := attacker.signed(t)
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("response signed by another manager accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("wrong-key error = %v, want a signature complaint", err)
+	}
+}
+
+func TestJoinRejectsUnsignedResponseWithExpectation(t *testing.T) {
+	f := setupSignFixture(t)
+	if _, err := joinOverConnCase(t, f, f.unsigned(t), JoinOptions{ExpectPeer: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("unsigned response with --expect-peer accepted")
+	} else if !strings.Contains(err.Error(), "unsigned") {
+		t.Fatalf("unsigned error = %v, want an unsigned complaint", err)
+	}
+	// The root-fingerprint form fails closed the same way.
+	if _, err := joinOverConnCase(t, f, f.unsigned(t), JoinOptions{ExpectRootFingerprint: f.manager.PeerID}, false, nil); err == nil {
+		t.Fatal("unsigned response with --expect-root-fingerprint accepted")
+	}
+}
+
+func TestJoinAcceptsUnsignedResponseWithoutExpectation(t *testing.T) {
+	f := setupSignFixture(t)
+	var logged []string
+	opts := JoinOptions{Logf: func(format string, args ...any) { logged = append(logged, format) }}
+	entry, err := joinOverConnCase(t, f, f.unsigned(t), opts, false, nil)
+	if err != nil {
+		t.Fatalf("unsigned response without expectation rejected: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+	if len(logged) != 1 {
+		t.Fatalf("downgrade logged %d times, want 1", len(logged))
+	}
+}
+
+func TestJoinRejectsUnsignedResponseWhenIdentified(t *testing.T) {
+	f := setupSignFixture(t)
+	identified := &IdentifyResult{Manager: f.manager.PeerID, Root: append([]byte(nil), f.root.Public...)}
+	if _, err := joinOverConnCase(t, f, f.unsigned(t), JoinOptions{}, false, identified); err == nil {
+		t.Fatal("unsigned response from an identified manager accepted")
+	} else if !strings.Contains(err.Error(), "unsigned") {
+		t.Fatalf("identified-unsigned error = %v, want an unsigned complaint", err)
+	}
+}
+
+func TestJoinViaRelayVerifiesSignedResponse(t *testing.T) {
+	f := setupSignFixture(t)
+	// Relay path, valid signed response: the anchor is the expected
+	// manager, and the join succeeds.
+	entry, err := joinOverConnCase(t, f, f.signed(t), JoinOptions{ManagerPeer: f.manager.PeerID, ExpectPeer: f.manager.PeerID}, true, nil)
+	if err != nil {
+		t.Fatalf("signed relayed join failed: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+	// Relay path, relay-substituted response (signed by another
+	// manager): refused.
+	attacker := setupSignFixture(t)
+	resp := attacker.signed(t)
+	if _, err := joinOverConnCase(t, f, resp, JoinOptions{ManagerPeer: f.manager.PeerID, ExpectPeer: f.manager.PeerID}, true, nil); err == nil {
+		t.Fatal("relay-substituted response accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("relay-substitution error = %v, want a signature complaint", err)
+	}
+}
+
+// ---- old manager x new joiner (compat, full Join level) ----
+
+// startCannedOldManager serves canned JoinResponses built by
+// buildResp on a fresh fake transport, and closes identify streams
+// without answering — a pre-I4 manager for compat tests. The server
+// learns the joiner's PeerID from the connection; it never checks
+// or consumes join codes (the test's code book is the authority).
+func startCannedOldManager(t *testing.T, hub *fakeHub, buildResp func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse) (tr *fakeTransport, addr netip.AddrPort) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	tr = newFakeTransport(t, hub)
+	addr = mustAddr("127.0.0.1:14530")
+	if err := tr.Listen(addr); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = tr.Close()
+	})
+	go func() {
+		for {
+			conn, err := tr.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func(conn Conn) {
+				defer conn.Close()
+				for {
+					stream, err := conn.AcceptStream(ctx)
+					if err != nil {
+						return
+					}
+					go serveCannedStream(stream, conn, buildResp)
+				}
+			}(conn)
+		}
+	}()
+	return tr, addr
+}
+
+func serveCannedStream(stream Stream, conn Conn, buildResp func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse) {
+	defer stream.Close()
+	kind, err := ReadKind(stream)
+	if err != nil || kind != byte(transport.StreamControl) {
+		return
+	}
+	var op [1]byte
+	if _, err := io.ReadFull(stream, op[:]); err != nil {
+		return
+	}
+	if op[0] == controlOpIdentify {
+		// Old manager: no identify service. Close without
+		// answering; the client's read deadline fails the exchange.
+		return
+	}
+	if op[0] != controlOpJoin {
+		return
+	}
+	var hs nexusv1.Handshake
+	if err := ReadFrame(stream, &hs); err != nil {
+		return
+	}
+	var req nexusv1.JoinRequest
+	if err := ReadFrame(stream, &req); err != nil {
+		return
+	}
+	peer, err := conn.PeerID()
+	if err != nil {
+		return
+	}
+	b, err := proto.Marshal(buildResp(peer, &req))
+	if err != nil {
+		return
+	}
+	setWriteDeadline(stream, time.Now().Add(joinWriteTimeout))
+	_ = WriteStatusFrame(stream, true, b)
+	clearWriteDeadline(stream)
+}
+
+// unsignedCannedResponse builds an unsigned JoinResponse for the
+// joiner: self from the request, roster [manager, self], the
+// fixture's root. No signature fields — exactly what an old
+// manager sends.
+func unsignedCannedResponse(f *signTestFixture) func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse {
+	return func(peer core.PeerID, req *nexusv1.JoinRequest) *nexusv1.JoinResponse {
+		addrs := []string{"127.0.0.1:14434"}
+		if len(req.GetAddrs()) > 0 {
+			addrs = req.GetAddrs()
+		}
+		self := core.Device{
+			PeerID: peer, Name: core.NodeID(req.GetDeviceName()),
+			Addrs: []netip.AddrPort{mustAddr(addrs[0])},
+			Caps:  DefaultCaps(), Version: Version, LastSeen: time.Now(), Online: true,
+		}
+		return &nexusv1.JoinResponse{
+			Self:          deviceToProto(self),
+			RootPublicKey: append([]byte(nil), f.root.Public...),
+			Roster:        devicesToProto([]core.Device{f.manager, self}),
+			RosterVersion: 2,
+		}
+	}
+}
+
+func TestJoinOldManagerWithExpectationFailsFast(t *testing.T) {
+	f := setupSignFixture(t)
+	hub := newFakeHub()
+	mgrTr, addr := startCannedOldManager(t, hub, unsignedCannedResponse(f))
+	codes := newMemCodeBook()
+	codes.Issue("AAAAAA-AAAAAA", 10*time.Minute)
+	// Join with --expect-peer against the old manager: the identify
+	// pre-flight is required and the old manager cannot answer it,
+	// so the join fails BEFORE the code is presented — the code
+	// stays usable.
+	joinerTr := newFakeTransport(t, hub)
+	if _, err := JoinWithOptions(context.Background(), joinerTr, []netip.AddrPort{addr}, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14434"}, joinerTr.self, JoinOptions{ExpectPeer: mgrTr.self}); err == nil {
+		t.Fatal("join with --expect-peer against an old manager succeeded")
+	} else if !strings.Contains(err.Error(), "identify") {
+		t.Fatalf("old-manager error = %v, want an identify complaint", err)
+	}
+	if err := codes.CheckCode("AAAAAA-AAAAAA"); err != nil {
+		t.Fatalf("code should still be usable after the refused join, CheckCode = %v", err)
+	}
+}
+
+func TestJoinOldManagerWithoutExpectationDowngrades(t *testing.T) {
+	f := setupSignFixture(t)
+	hub := newFakeHub()
+	mgrTr, addr := startCannedOldManager(t, hub, unsignedCannedResponse(f))
+	var logged []string
+	joinerTr := newFakeTransport(t, hub)
+	entry, err := JoinWithOptions(context.Background(), joinerTr, []netip.AddrPort{addr}, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14434"}, joinerTr.self, JoinOptions{ManagerPeer: mgrTr.self, Logf: func(format string, args ...any) { logged = append(logged, format) }})
+	if err != nil {
+		t.Fatalf("join without expectation against an old manager failed: %v", err)
+	}
+	if len(entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(entry.Roster))
+	}
+	if len(logged) != 1 {
+		t.Fatalf("downgrade logged %d times, want 1", len(logged))
 	}
 }

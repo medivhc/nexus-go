@@ -249,6 +249,163 @@ func testTerminalClient(t *testing.T) (nexusv1connect.TerminalServiceClient, *te
 	return nexusv1connect.NewTerminalServiceClient(srv.Client(), srv.URL), mgr
 }
 
+// TestServiceExecStream: ExecStream streams chunks as they arrive
+// and ends with a done message carrying the final exit code and
+// JSON. The first chunk must arrive before the command finishes
+// (a sleep separates them): a buffered implementation would deliver
+// everything only after the sleep.
+func TestServiceExecStream(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	start := time.Now()
+	stream, err := client.ExecStream(ctx, connect.NewRequest(&nexusv1.ExecStreamRequest{
+		Device: "", Argv: []string{"sh", "-c", "echo first; echo err >&2; sleep 1; echo second; exit 3"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr string
+	var firstAt, doneAt time.Duration
+	var final *nexusv1.ExecStreamResponse
+	for stream.Receive() {
+		msg := stream.Msg()
+		if msg.Done {
+			final = msg
+			doneAt = time.Since(start)
+			continue
+		}
+		if firstAt == 0 {
+			firstAt = time.Since(start)
+		}
+		stdout += string(msg.Stdout)
+		stderr += string(msg.Stderr)
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if final == nil {
+		t.Fatalf("no done message (stdout %q stderr %q)", stdout, stderr)
+	}
+	if stdout != "first\nsecond\n" || stderr != "err\n" || final.ExitCode != 3 {
+		t.Fatalf("stdout %q stderr %q code %d", stdout, stderr, final.ExitCode)
+	}
+	if !strings.Contains(final.Json, `"exit_code":3`) {
+		t.Fatalf("final json = %s", final.Json)
+	}
+	if firstAt > 800*time.Millisecond {
+		t.Fatalf("first chunk at %v, want it before the 1s sleep ends", firstAt)
+	}
+	if doneAt < 900*time.Millisecond {
+		t.Fatalf("done at %v, want it after the 1s sleep", doneAt)
+	}
+}
+
+// TestServiceExecStreamUnknownDevice maps to NotFound.
+func TestServiceExecStreamUnknownDevice(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	stream, err := client.ExecStream(context.Background(), connect.NewRequest(&nexusv1.ExecStreamRequest{
+		Device: "ghost", Argv: []string{"true"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stream.Receive() {
+		t.Fatal("expected no message for an unknown device")
+	}
+	if err := stream.Err(); err == nil || connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("err = %v, want NotFound", err)
+	}
+}
+
+// TestServiceCloseSession: graceful close ends a process that
+// honours SIGHUP; kill closes the group at once; unknown and empty
+// ids map to NotFound / InvalidArgument.
+func TestServiceCloseSession(t *testing.T) {
+	client, mgr := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		Device: "", Command: "sleep 30",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CloseSession(ctx, connect.NewRequest(&nexusv1.CloseSessionRequest{
+		SessionId: open.Msg.SessionId,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		dead := false
+		for _, rec := range mgr.List() {
+			if rec.ID == open.Msg.SessionId && rec.State == core.SessionDead {
+				dead = true
+			}
+		}
+		if dead {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("graceful close did not mark the session dead within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Closing again is a no-op, not an error: the record stays for
+	// its scrollback.
+	if _, err := client.CloseSession(ctx, connect.NewRequest(&nexusv1.CloseSessionRequest{
+		SessionId: open.Msg.SessionId, Kill: true,
+	})); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	// Unknown session -> NotFound; empty id -> InvalidArgument.
+	if _, err := client.CloseSession(ctx, connect.NewRequest(&nexusv1.CloseSessionRequest{
+		SessionId: "sess-nope", Kill: true,
+	})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("unknown close code = %v, want NotFound (%v)", connect.CodeOf(err), err)
+	}
+	if _, err := client.CloseSession(ctx, connect.NewRequest(&nexusv1.CloseSessionRequest{})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("empty close code = %v, want InvalidArgument (%v)", connect.CodeOf(err), err)
+	}
+}
+
+// TestServiceCloseSessionRemote: closing a session opened on another
+// device closes it on the owning daemon over the 0x02 close frame,
+// and the local ref is marked dead.
+func TestServiceCloseSessionRemote(t *testing.T) {
+	client, hub := testRemoteTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		Device: "beta", Command: "sleep 30",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CloseSession(ctx, connect.NewRequest(&nexusv1.CloseSessionRequest{
+		SessionId: open.Msg.SessionId, Kill: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		dead := false
+		for _, rec := range hub.server.List() {
+			if rec.ID == open.Msg.SessionId && rec.State == core.SessionDead {
+				dead = true
+			}
+		}
+		if dead {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("remote close did not mark the session dead on the owning daemon within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestServiceExec: Exec through Connect returns the three lanes plus
 // the structured JSON document.
 func TestServiceExec(t *testing.T) {

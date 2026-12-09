@@ -19,6 +19,7 @@ import { NodeService } from "../gen/nexus/v1/node_connect.js";
 import { DirectoryService } from "../gen/nexus/v1/directory_connect.js";
 import { RoutingService } from "../gen/nexus/v1/routing_connect.js";
 import { DoctorService } from "../gen/nexus/v1/doctor_connect.js";
+import { VaultService } from "../gen/nexus/v1/vault_connect.js";
 import {
   InviteRequest,
   JoinRequest,
@@ -26,6 +27,7 @@ import {
   RevokeRequest,
 } from "../gen/nexus/v1/node_pb.js";
 import {
+  ListAllServicesRequest,
   ListServicesRequest,
   PublishServiceRequest,
   ResolveRequest,
@@ -33,13 +35,25 @@ import {
 } from "../gen/nexus/v1/directory_pb.js";
 import {
   ExplainRouteRequest,
+  ListPathsRequest,
+  ListRelaysRequest,
   ListRulesRequest,
+  RollbackPolicyRequest,
+  SetRuleRequest,
+  SimulateRequest,
 } from "../gen/nexus/v1/routing_pb.js";
 import {
   GetReportRequest,
   RunChecksRequest,
+  RunRemoteChecksRequest,
 } from "../gen/nexus/v1/doctor_pb.js";
+import {
+  GetSecretRequest,
+  ListSecretsRequest,
+  PutSecretRequest,
+} from "../gen/nexus/v1/vault_pb.js";
 import type { Service } from "../gen/nexus/v1/common_pb.js";
+import type { Rule } from "../gen/nexus/v1/routing_pb.js";
 import type {
   Api,
   DoctorReport,
@@ -53,6 +67,7 @@ export class ConnectApi implements Api {
   private directory: PromiseClient<typeof DirectoryService>;
   private routing: PromiseClient<typeof RoutingService>;
   private doctor: PromiseClient<typeof DoctorService>;
+  private vault: PromiseClient<typeof VaultService>;
 
   constructor(baseUrl: string, opts?: { token?: string }) {
     // In the browser the token comes from the page URL (?token=, put
@@ -82,6 +97,7 @@ export class ConnectApi implements Api {
     this.directory = createPromiseClient(DirectoryService, transport);
     this.routing = createPromiseClient(RoutingService, transport);
     this.doctor = createPromiseClient(DoctorService, transport);
+    this.vault = createPromiseClient(VaultService, transport);
   }
 
   async listDevices() {
@@ -119,6 +135,16 @@ export class ConnectApi implements Api {
     return res.services;
   }
 
+  async listAllServices() {
+    const res = await this.directory.listAllServices(
+      new ListAllServicesRequest({}),
+    );
+    return {
+      services: res.services,
+      unreachableDevices: res.unreachableDevices,
+    };
+  }
+
   async publishService(service: Service) {
     await this.directory.publishService(
       new PublishServiceRequest({ service }),
@@ -134,9 +160,9 @@ export class ConnectApi implements Api {
     return { service: res.service, paths: res.paths };
   }
 
-  async explainRoute(dst: string): Promise<RouteExplanation> {
+  async explainRoute(dst: string, app = ""): Promise<RouteExplanation> {
     const res = await this.routing.explainRoute(
-      new ExplainRouteRequest({ dst }),
+      new ExplainRouteRequest({ dst, app }),
     );
     return {
       destination: res.destination,
@@ -146,9 +172,57 @@ export class ConnectApi implements Api {
     };
   }
 
+  async listPaths(peerId?: Uint8Array<ArrayBuffer>) {
+    return this.routing.listPaths(
+      new ListPathsRequest({ peerId: peerId ?? new Uint8Array(0) }),
+    );
+  }
+
+  async listRelays() {
+    const res = await this.routing.listRelays(new ListRelaysRequest({}));
+    return res.relays;
+  }
+
   async listRules() {
     const res = await this.routing.listRules(new ListRulesRequest({}));
     return res.rules;
+  }
+
+  async setRule(rule: Rule) {
+    const res = await this.routing.setRule(new SetRuleRequest({ rule }));
+    return res.version;
+  }
+
+  async rollbackPolicy(version: bigint) {
+    const res = await this.routing.rollbackPolicy(
+      new RollbackPolicyRequest({ version }),
+    );
+    return res.version;
+  }
+
+  async simulate(rule: Rule) {
+    const res = await this.routing.simulate(new SimulateRequest({ rule }));
+    return { affected: res.affected, summary: res.summary };
+  }
+
+  // Vault (M8): the console treats secrets as UTF-8 text — the same
+  // PutSecret/GetSecret the CLI uses. Binary secrets stay a CLI job.
+  // The R145 recovery-code refusal is enforced server-side and
+  // surfaces here verbatim as an InvalidArgument error.
+  async listSecrets() {
+    const res = await this.vault.listSecrets(new ListSecretsRequest({}));
+    return res.names;
+  }
+
+  async putSecret(name: string, secret: string) {
+    await this.vault.putSecret(
+      new PutSecretRequest({ name, secret: new TextEncoder().encode(secret) }),
+    );
+  }
+
+  async getSecret(name: string) {
+    const res = await this.vault.getSecret(new GetSecretRequest({ name }));
+    return new TextDecoder().decode(res.secret);
   }
 
   async runChecks(
@@ -158,6 +232,20 @@ export class ConnectApi implements Api {
     // Server streaming: events arrive as they complete.
     for await (const res of this.doctor.runChecks(
       new RunChecksRequest({ includeRemote }),
+    )) {
+      if (res.check) onEvent(res.check);
+    }
+  }
+
+  async runRemoteChecks(
+    peer: string,
+    onEvent: (event: CheckEvent) => void,
+  ): Promise<void> {
+    // Remote diagnosis (P4): the local daemon dials the peer and
+    // streams the peer's own checks back; a dial failure arrives as
+    // one fail "remote-dial" event, not an RPC error.
+    for await (const res of this.doctor.runRemoteChecks(
+      new RunRemoteChecksRequest({ peer, includeRemote: true }),
     )) {
       if (res.check) onEvent(res.check);
     }

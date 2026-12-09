@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"net"
 	"net/netip"
 
 	"github.com/medivhc/nexus-go/internal/core"
@@ -53,6 +54,24 @@ func (a *transportAdapter) Close() error {
 // connAdapter narrows a transport.Conn to a relay.Conn.
 type connAdapter struct {
 	transport.Conn
+}
+
+// RemoteAddr is the transport-level remote address, when the underlying
+// Conn exposes one (quicConn does). The NAT probe (R130) reads the
+// observed address from here, never from what the peer claims.
+func (c *connAdapter) RemoteAddr() net.Addr {
+	if a, ok := c.Conn.(interface{ RemoteAddr() net.Addr }); ok {
+		return a.RemoteAddr()
+	}
+	return nil
+}
+
+// LocalAddr is the transport-level local address, when exposed.
+func (c *connAdapter) LocalAddr() net.Addr {
+	if a, ok := c.Conn.(interface{ LocalAddr() net.Addr }); ok {
+		return a.LocalAddr()
+	}
+	return nil
 }
 
 func (c *connAdapter) OpenStream(kind transport.StreamKind) (Stream, error) {

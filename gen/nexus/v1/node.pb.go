@@ -359,8 +359,28 @@ type JoinResponse struct {
 	RootPublicKey []byte                 `protobuf:"bytes,2,opt,name=root_public_key,json=rootPublicKey,proto3" json:"root_public_key,omitempty"`
 	Roster        []*Device              `protobuf:"bytes,3,rep,name=roster,proto3" json:"roster,omitempty"`
 	RosterVersion uint64                 `protobuf:"varint,4,opt,name=roster_version,json=rosterVersion,proto3" json:"roster_version,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Manager device-key signature over this response (I4, legacy 3):
+	// ed25519.Sign(manager device key,
+	//
+	//	"nexus-go/join-response/v1\x00" || root_public_key ||
+	//	uvarint(roster_version) || concat_i(sha256(roster_signatures[i]))).
+	//
+	// It binds root + version + every per-entry signature, so the
+	// response as a whole cannot be replaced or spliced across
+	// networks. A manager that predates this field sends neither it
+	// nor roster_signatures; a joiner with an expectation set
+	// (--expect-peer / --expect-root-fingerprint) refuses such a
+	// response, a joiner without one accepts it per the legacy trust
+	// model and logs the downgrade.
+	ResponseSignature []byte `protobuf:"bytes,5,opt,name=response_signature,json=responseSignature,proto3" json:"response_signature,omitempty"`
+	// Per-entry root signatures, one per roster[i] in order (I4,
+	// legacy 3): ed25519.Sign(root key, DeviceSigningBytes(v2,
+	// roster[i])). The joiner verifies each against
+	// root_public_key; a tampered entry or a swapped pair of
+	// signatures fails the join / sync.
+	RosterSignatures [][]byte `protobuf:"bytes,6,rep,name=roster_signatures,json=rosterSignatures,proto3" json:"roster_signatures,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *JoinResponse) Reset() {
@@ -419,6 +439,20 @@ func (x *JoinResponse) GetRosterVersion() uint64 {
 		return x.RosterVersion
 	}
 	return 0
+}
+
+func (x *JoinResponse) GetResponseSignature() []byte {
+	if x != nil {
+		return x.ResponseSignature
+	}
+	return nil
+}
+
+func (x *JoinResponse) GetRosterSignatures() [][]byte {
+	if x != nil {
+		return x.RosterSignatures
+	}
+	return nil
 }
 
 type RevokeRequest struct {
@@ -643,7 +677,15 @@ type InviteResponse struct {
 	RootFingerprint []byte `protobuf:"bytes,3,opt,name=root_fingerprint,json=rootFingerprint,proto3" json:"root_fingerprint,omitempty"`
 	// Manager addresses for `nexus join <code> --via <addr>` (the
 	// daemon's advertised addresses; may be empty when unknown).
-	ManagerAddrs  []string `protobuf:"bytes,4,rep,name=manager_addrs,json=managerAddrs,proto3" json:"manager_addrs,omitempty"`
+	ManagerAddrs []string `protobuf:"bytes,4,rep,name=manager_addrs,json=managerAddrs,proto3" json:"manager_addrs,omitempty"`
+	// Manager-recommended relay for a first join through the relay
+	// (I4, legacy 7): the first relay-capable roster member other
+	// than the manager itself; empty when there is none, in which
+	// case the joiner stays direct-only.
+	RelayPeerId []byte `protobuf:"bytes,5,opt,name=relay_peer_id,json=relayPeerId,proto3" json:"relay_peer_id,omitempty"`
+	// Candidate addresses of that relay (same string form as
+	// manager_addrs).
+	RelayAddrs    []string `protobuf:"bytes,6,rep,name=relay_addrs,json=relayAddrs,proto3" json:"relay_addrs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -706,6 +748,20 @@ func (x *InviteResponse) GetManagerAddrs() []string {
 	return nil
 }
 
+func (x *InviteResponse) GetRelayPeerId() []byte {
+	if x != nil {
+		return x.RelayPeerId
+	}
+	return nil
+}
+
+func (x *InviteResponse) GetRelayAddrs() []string {
+	if x != nil {
+		return x.RelayAddrs
+	}
+	return nil
+}
+
 var File_nexus_v1_node_proto protoreflect.FileDescriptor
 
 const file_nexus_v1_node_proto_rawDesc = "" +
@@ -729,12 +785,14 @@ const file_nexus_v1_node_proto_rawDesc = "" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x1f\n" +
 	"\vdevice_name\x18\x02 \x01(\tR\n" +
 	"deviceName\x12\x14\n" +
-	"\x05addrs\x18\x03 \x03(\tR\x05addrs\"\xad\x01\n" +
+	"\x05addrs\x18\x03 \x03(\tR\x05addrs\"\x89\x02\n" +
 	"\fJoinResponse\x12$\n" +
 	"\x04self\x18\x01 \x01(\v2\x10.nexus.v1.DeviceR\x04self\x12&\n" +
 	"\x0froot_public_key\x18\x02 \x01(\fR\rrootPublicKey\x12(\n" +
 	"\x06roster\x18\x03 \x03(\v2\x10.nexus.v1.DeviceR\x06roster\x12%\n" +
-	"\x0eroster_version\x18\x04 \x01(\x04R\rrosterVersion\"(\n" +
+	"\x0eroster_version\x18\x04 \x01(\x04R\rrosterVersion\x12-\n" +
+	"\x12response_signature\x18\x05 \x01(\fR\x11responseSignature\x12+\n" +
+	"\x11roster_signatures\x18\x06 \x03(\fR\x10rosterSignatures\"(\n" +
 	"\rRevokeRequest\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\fR\x06peerId\"7\n" +
 	"\x0eRevokeResponse\x12%\n" +
@@ -743,12 +801,15 @@ const file_nexus_v1_node_proto_rawDesc = "" +
 	"\x12RotateRootResponse\x12-\n" +
 	"\x13new_root_public_key\x18\x01 \x01(\fR\x10newRootPublicKey\x12%\n" +
 	"\x0eroster_version\x18\x02 \x01(\x04R\rrosterVersion\"\x0f\n" +
-	"\rInviteRequest\"\x9c\x01\n" +
+	"\rInviteRequest\"\xe1\x01\n" +
 	"\x0eInviteResponse\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12&\n" +
 	"\x0fmanager_peer_id\x18\x02 \x01(\fR\rmanagerPeerId\x12)\n" +
 	"\x10root_fingerprint\x18\x03 \x01(\fR\x0frootFingerprint\x12#\n" +
-	"\rmanager_addrs\x18\x04 \x03(\tR\fmanagerAddrs2\xe5\x03\n" +
+	"\rmanager_addrs\x18\x04 \x03(\tR\fmanagerAddrs\x12\"\n" +
+	"\rrelay_peer_id\x18\x05 \x01(\fR\vrelayPeerId\x12\x1f\n" +
+	"\vrelay_addrs\x18\x06 \x03(\tR\n" +
+	"relayAddrs2\xe5\x03\n" +
 	"\vNodeService\x12J\n" +
 	"\vListDevices\x12\x1c.nexus.v1.ListDevicesRequest\x1a\x1d.nexus.v1.ListDevicesResponse\x12D\n" +
 	"\tGetDevice\x12\x1a.nexus.v1.GetDeviceRequest\x1a\x1b.nexus.v1.GetDeviceResponse\x12J\n" +

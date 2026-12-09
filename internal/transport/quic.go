@@ -35,6 +35,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,7 @@ import (
 	"github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/quic-go/quic-go"
 	"google.golang.org/protobuf/proto"
 )
@@ -100,6 +102,25 @@ type Options struct {
 	// uses (injected by tests, or by a caller doing non-QUIC demux on
 	// the same socket). When nil the transport binds its own socket.
 	PacketConn net.PacketConn
+	// Observe, when set, receives one Connection event per QUIC
+	// connection established (dial winner / accepted) and per failed
+	// dial (M12). Nil means no observation. Observing never fails a
+	// dial or an accept.
+	Observe observe.Observe
+	// Revoked, when set, reports whether a PeerID is revoked in the
+	// local roster. It is consulted at the QUIC handshake layer
+	// (I4, legacy 5): the server refuses a revoked client's
+	// certificate in VerifyPeerCertificate, so no TLS session is
+	// established at all; the client refuses a revoked peer's
+	// certificate the same way, and Dial fails fast before any
+	// network attempt when the expected peer is locally revoked.
+	// Nil means no revocation enforcement at this layer (the
+	// previous behaviour: the application layer withholds stream
+	// service after the handshake). The callback must be cheap and
+	// non-blocking — it runs inside the TLS handshake — and must not
+	// call back into the transport. FileStore.IsRevoked (a local
+	// roster-file read under the store mutex) satisfies this.
+	Revoked func(core.PeerID) bool
 }
 
 // New creates a transport. It does not bind a socket yet: the socket is
@@ -252,6 +273,14 @@ func (t *quicTransport) clientTLSConfig(peer core.PeerID) (*tls.Config, error) {
 			if peer != (core.PeerID{}) && got != peer {
 				return fmt.Errorf("transport: peer certificate PeerID %x != expected %x", got, peer)
 			}
+			// Handshake-layer revocation (I4, legacy 5): refuse a
+			// revoked peer's certificate before the session exists.
+			// This also covers zero-PeerID (join) dials, where the
+			// peer is learned from the certificate: a locally
+			// revoked manager cannot be joined through.
+			if t.opts.Revoked != nil && t.opts.Revoked(got) {
+				return fmt.Errorf("transport: peer %x is revoked", got)
+			}
 			return nil
 		},
 	}, nil
@@ -259,9 +288,13 @@ func (t *quicTransport) clientTLSConfig(peer core.PeerID) (*tls.Config, error) {
 
 // serverTLSConfig builds the listen-side TLS config. The client must
 // present a certificate (RequireAnyClientCert); VerifyPeerCertificate
-// enforces that it carries a usable ed25519 PeerID. Which PeerID that is
-// — roster membership — is M2/M6's decision, not M1's: M1 only proves the
-// certificate is bound to *some* PeerID, and Accept records which one.
+// enforces that it carries a usable ed25519 PeerID, and — when
+// Options.Revoked is set — that the PeerID is not revoked (I4,
+// legacy 5). A revoked client fails the QUIC handshake itself, so no
+// TLS session is established and Accept never sees the connection.
+// Which PeerID that is — roster membership — is otherwise M2/M6's
+// decision, not M1's: M1 only proves the certificate is bound to
+// *some* PeerID, and Accept records which one.
 func (t *quicTransport) serverTLSConfig() (*tls.Config, error) {
 	cert, err := t.creds.Certificate()
 	if err != nil {
@@ -282,8 +315,17 @@ func (t *quicTransport) serverTLSConfig() (*tls.Config, error) {
 			if err != nil {
 				return fmt.Errorf("transport: parse peer certificate: %w", err)
 			}
-			if _, err := t.creds.PeerIDFromCertificate(leaf); err != nil {
+			got, err := t.creds.PeerIDFromCertificate(leaf)
+			if err != nil {
 				return fmt.Errorf("transport: peer certificate carries no PeerID: %w", err)
+			}
+			// Handshake-layer revocation (I4, legacy 5): refuse a
+			// revoked peer before the session exists. The relay
+			// server's post-handshake check (handleConn) remains as
+			// defence in depth for transports built without a
+			// Revoked callback.
+			if t.opts.Revoked != nil && t.opts.Revoked(got) {
+				return fmt.Errorf("transport: peer %x is revoked", got)
 			}
 			return nil
 		},
@@ -353,6 +395,38 @@ func (t *quicTransport) ensureTransport() (*quic.Transport, error) {
 // addresses cannot hang forever (the old sequential code bounded each
 // attempt at 5s in that case).
 //
+// observeConn emits one M12 connection record for a QUIC connection.
+// It is best-effort by construction: observing never fails the dial
+// or accept it reports on. A zero peer renders as "" (unknown).
+func (t *quicTransport) observeConn(direction string, peer core.PeerID, local, remote string, via core.PathVia, relay core.PeerID, rtt time.Duration, status string, err error) {
+	ev := observe.ConnectionEvent{
+		At:         time.Now(),
+		ID:         observe.NewID(),
+		Kind:       "quic-peer",
+		Direction:  direction,
+		Peer:       peerHex(peer),
+		LocalAddr:  local,
+		RemoteAddr: remote,
+		Via:        string(via),
+		RelayPeer:  peerHex(relay),
+		Exit:       string(via),
+		Status:     status,
+		RTTMs:      rtt.Milliseconds(),
+	}
+	if err != nil {
+		ev.Error = err.Error()
+	}
+	observe.OrNop(t.opts.Observe).Connection(ev)
+}
+
+// peerHex renders a PeerID as hex, or "" for the zero (unknown) ID.
+func peerHex(peer core.PeerID) string {
+	if peer == (core.PeerID{}) {
+		return ""
+	}
+	return hex.EncodeToString(peer[:])
+}
+
 // A zero PeerID is join mode (M6): the manager's identity is not known
 // yet, so any ed25519 certificate is accepted and the actual peer is
 // learned from the certificate (see RemotePeerID). Join-only.
@@ -363,6 +437,16 @@ func (t *quicTransport) Dial(ctx context.Context, peer core.PeerID, addrs []neti
 func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort, via core.PathVia, relay core.PeerID) (Conn, error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("transport: dial requires at least one address")
+	}
+	// Fail fast on a locally revoked peer (I4, legacy 5): never spend
+	// a handshake on a peer the local roster already revoked. The
+	// error names the revocation so callers (e.g. the doctor's
+	// peer-dial probe) can tell a revoked peer from an unreachable
+	// one. Zero-PeerID (join) dials cannot fail fast — the peer is
+	// unknown until its certificate arrives — but the client TLS
+	// check above refuses its certificate then.
+	if peer != (core.PeerID{}) && t.opts.Revoked != nil && t.opts.Revoked(peer) {
+		return nil, fmt.Errorf("transport: dial refused: peer %x is revoked", peer)
 	}
 	tlsConf, err := t.clientTLSConfig(peer)
 	if err != nil {
@@ -490,11 +574,14 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		// v0.54.0 exposes no RTT accessor, so M1 seeds Path.RTT from
 		// this and refines it via UpdateStats (M5/M6 probes).
 		win.conn.setRTT(win.rtt)
+		t.observeConn("out", win.conn.remotePeer, addrString(win.conn.LocalAddr()), addrString(win.conn.RemoteAddr()), win.conn.via, win.conn.relay, win.rtt, "ok", nil)
 		return win.conn, nil
 	case <-doneCh:
 		mu.Lock()
 		defer mu.Unlock()
-		return nil, fmt.Errorf("transport: dial peer %x: all %d addresses failed: %w", peer, len(addrs), errors.Join(attempts...))
+		err := fmt.Errorf("transport: dial peer %x: all %d addresses failed: %w", peer, len(addrs), errors.Join(attempts...))
+		t.observeConn("out", peer, "", addrsString(addrs), core.PathDirect, core.PeerID{}, 0, "failed", err)
+		return nil, err
 	case <-ctx.Done():
 		cancel()
 		mu.Lock()
@@ -512,11 +599,32 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		mu.Lock()
 		errs := append([]error{}, attempts...)
 		mu.Unlock()
+		var err error
 		if len(errs) == 0 {
-			return nil, fmt.Errorf("transport: dial peer %x: %w", peer, ctx.Err())
+			err = fmt.Errorf("transport: dial peer %x: %w", peer, ctx.Err())
+		} else {
+			err = fmt.Errorf("transport: dial peer %x: %w (attempts so far: %w)", peer, ctx.Err(), errors.Join(errs...))
 		}
-		return nil, fmt.Errorf("transport: dial peer %x: %w (attempts so far: %w)", peer, ctx.Err(), errors.Join(errs...))
+		t.observeConn("out", peer, "", addrsString(addrs), core.PathDirect, core.PeerID{}, 0, "failed", err)
+		return nil, err
 	}
+}
+
+// addrString renders a net.Addr, or "" for nil.
+func addrString(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	return a.String()
+}
+
+// addrsString renders attempted dial addresses, comma-separated.
+func addrsString(addrs []netip.AddrPort) string {
+	parts := make([]string, 0, len(addrs))
+	for _, ap := range addrs {
+		parts = append(parts, ap.String())
+	}
+	return strings.Join(parts, ",")
 }
 
 // Listen starts accepting QUIC connections on addr, reusing the single
@@ -608,6 +716,7 @@ func (t *quicTransport) Accept(ctx context.Context) (Conn, error) {
 	// Initial RTT sample: the app-level handshake duration (~1 RTT).
 	// Same seed role as the dial side's QUIC+app handshake duration.
 	c.setRTT(time.Since(hsStart))
+	t.observeConn("in", peer, addrString(qc.LocalAddr()), addrString(qc.RemoteAddr()), core.PathDirect, core.PeerID{}, time.Since(hsStart), "ok", nil)
 	return c, nil
 }
 
@@ -810,6 +919,10 @@ type quicConn struct {
 	peerVersion    string
 	peerDeviceName string
 
+	// mu guards extraTransports: egresses acquired through Migrate.
+	mu              sync.Mutex
+	extraTransports []migrationTransport
+
 	statsMu sync.Mutex
 	rtt     time.Duration // latest measured RTT (handshake sample first)
 	loss    float64       // [0,1]
@@ -946,12 +1059,22 @@ func (c *quicConn) ConnectionState() quic.ConnectionState {
 	return c.qc.ConnectionState()
 }
 
-// Close closes the QUIC connection. Idempotent.
+// Close closes the QUIC connection and any egress transports acquired
+// through Migrate. Idempotent.
 func (c *quicConn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	return c.qc.CloseWithError(0, "transport: closed")
+	err := c.qc.CloseWithError(0, "transport: closed")
+	c.mu.Lock()
+	extras := c.extraTransports
+	c.extraTransports = nil
+	c.mu.Unlock()
+	for _, e := range extras {
+		_ = e.qt.Close()
+		_ = e.pc.Close()
+	}
+	return err
 }
 
 // LocalAddr is the connection's local UDP address.

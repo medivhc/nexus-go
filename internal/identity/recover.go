@@ -33,6 +33,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -215,6 +216,62 @@ func (s *FileStore) VerifyRecoveryShares(shares []string) error {
 	}
 	return nil
 }
+
+// IsRecoveryShare reports whether s parses as one recovery share
+// (R145 detection: a single share is 63 Crockford base32 characters
+// with a valid version byte and checksum — see parseShare). It is the
+// single source of truth for "does this value look like recovery
+// material"; the Vault refuses anything it matches, so a share can
+// never be stored as a secret.
+func IsRecoveryShare(s string) bool {
+	_, err := parseShare(s)
+	return err == nil
+}
+
+// ContainsRecoveryShare reports whether s is a recovery share, or
+// contains one or more of them: a full recovery code is three shares
+// separated by whitespace, commas or newlines (how a user copies it),
+// so the value is split on those separators and every token is
+// checked, as well as the whole value (one share on its own). A
+// random secret essentially never matches: a share needs the exact
+// 63-character shape, version byte 1 and a SHA-256 checksum byte.
+//
+// A share embedded in a longer token — e.g. a JSON blob
+// {"share":"XXXX-…"} — survives neither the whole-value check nor
+// the token split (the token carries the "share":" prefix and the
+// closing quote), so after those fail the value is also scanned for
+// the share's shape: the grouped form (15 groups of 4 + 1 of 3,
+// dashes) and the bare 63-character form, over the strict Crockford
+// alphabet. Every candidate is validated with IsRecoveryShare
+// (version + checksum), so a random 63-character run cannot pass.
+// Known limit: a bare share glued directly to other Crockford
+// letters with no separator can still be missed (the leftmost
+// 63-character window wins); the grouped form is unaffected because
+// its dashes anchor the match (m5, fix-i4-review1).
+func ContainsRecoveryShare(s string) bool {
+	if IsRecoveryShare(s) {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == ';'
+	}) {
+		if tok != "" && IsRecoveryShare(tok) {
+			return true
+		}
+	}
+	for _, cand := range shareShapeRegexp.FindAllString(s, -1) {
+		if IsRecoveryShare(cand) {
+			return true
+		}
+	}
+	return false
+}
+
+// shareShapeRegexp matches a share's shape over the strict Crockford
+// alphabet (0-9, A-Z minus I, L, O, U): the grouped form (15 groups
+// of 4 + 1 of 3, dashes) or the bare 63-character form. It matches
+// shape only — IsRecoveryShare still has to validate the candidate.
+var shareShapeRegexp = regexp.MustCompile(`(?:[0-9A-HJKMNP-TV-Z]{4}-){15}[0-9A-HJKMNP-TV-Z]{3}|[0-9A-HJKMNP-TV-Z]{63}`)
 
 // renderShare encodes a share payload as Crockford base32 grouped in
 // fours with '-'.

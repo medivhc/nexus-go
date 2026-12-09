@@ -3,6 +3,7 @@ package terminal
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -89,9 +90,91 @@ func TestExecNotFound(t *testing.T) {
 	}
 }
 
+// TestExecStreamLive (I4 M4 polish): the first chunk of a slow
+// command arrives while the command is still running — output is
+// live, not delivered in one block after the command finishes.
+func TestExecStreamLive(t *testing.T) {
+	ex := NewLocalExecutor()
+	firstCh := make(chan time.Time, 1)
+	var mu sync.Mutex
+	var got []string
+	start := time.Now()
+	res, err := ex.RunExecStream(context.Background(),
+		[]string{"sh", "-c", "echo first; sleep 3; echo second"}, nil, 30*time.Second,
+		func(stream string, data []byte) {
+			mu.Lock()
+			got = append(got, stream+":"+string(data))
+			mu.Unlock()
+			select {
+			case firstCh <- time.Now():
+			default:
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("exit code = %d, want 0", res.ExitCode)
+	}
+	firstAt := <-firstCh
+	if firstAt.Sub(start) > 2*time.Second {
+		t.Fatalf("first chunk arrived at %v, after the 3s command should have been live from the start", firstAt.Sub(start))
+	}
+	if time.Since(start) < 3*time.Second {
+		t.Fatalf("exec returned after %v, want the full 3s command duration", time.Since(start))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	joined := strings.Join(got, "|")
+	if !strings.Contains(joined, "first") || !strings.Contains(joined, "second") {
+		t.Fatalf("streamed chunks = %q, want first and second", joined)
+	}
+}
+
+// TestPtySessionSplit (I4 M4 polish): a pty session's stdout and
+// stderr arrive as separate tagged streams — "echo out" on stdout,
+// "echo err >&2" on stderr — instead of both merged into stdout.
+func TestPtySessionSplit(t *testing.T) {
+	ex := NewLocalExecutor()
+	h, err := ex.StartSession(context.Background(), "echo split-out; echo split-err >&2", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	deadline := time.Now().Add(10 * time.Second)
+	for !(seen["stdout"] && seen["stderr"]) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for split streams, saw %v", seen)
+		}
+		select {
+		case c, ok := <-h.Out():
+			if !ok {
+				t.Fatalf("output closed before both streams arrived, saw %v", seen)
+			}
+			if strings.Contains(string(c.Data), "split-out") {
+				if c.Stream != "stdout" {
+					t.Fatalf("split-out arrived on %q, want stdout", c.Stream)
+				}
+				seen["stdout"] = true
+			}
+			if strings.Contains(string(c.Data), "split-err") {
+				if c.Stream != "stderr" {
+					t.Fatalf("split-err arrived on %q, want stderr", c.Stream)
+				}
+				seen["stderr"] = true
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for split streams, saw %v", seen)
+		}
+	}
+	if err := h.Wait(); err != nil {
+		t.Fatalf("session wait: %v", err)
+	}
+}
+
 // TestPtySession: a pty session shows a prompt-less shell's output and
-// accepts input. (A pty merges stderr into stdout by the terminal's
-// own nature — the test only asserts the merged stream arrives.)
+// accepts input. (On Unix stderr is split — see TestPtySessionSplit;
+// this test only asserts the stdout stream arrives.)
 func TestPtySession(t *testing.T) {
 	ex := NewLocalExecutor()
 	h, err := ex.StartSession(context.Background(), "echo pty-hello", 80, 24)

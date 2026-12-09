@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -42,9 +41,9 @@ func (m *Manager) openTerminalStream(ctx context.Context, dev core.Device) (Conn
 
 // readFirstFrame reads the first response frame of an exchange with a
 // deadline, translating an err frame into a Go error carrying the
-// remote's reason.
-func readFirstFrame(stream Stream) (*wireFrame, error) {
-	setFrameDeadline(stream, FrameTimeout)
+// remote's reason. The timeout is the caller's Manager frame timeout.
+func readFirstFrame(stream Stream, timeout time.Duration) (*wireFrame, error) {
+	setFrameDeadline(stream, timeout)
 	defer clearFrameDeadline(stream)
 	f, err := readFrame(stream)
 	if err != nil {
@@ -62,11 +61,11 @@ func (m *Manager) openRemote(ctx context.Context, dev core.Device, command strin
 		return "", err
 	}
 	defer func() { _ = stream.Close(); _ = conn.Close() }()
-	setFrameDeadline(stream, FrameTimeout)
+	setFrameDeadline(stream, m.frameTimeout())
 	if err := writeFrame(stream, &wireFrame{Type: "open", Command: command, Cols: 80, Rows: 24}); err != nil {
 		return "", fmt.Errorf("terminal: send open to %q: %w", dev.Name, err)
 	}
-	f, err := readFirstFrame(stream)
+	f, err := readFirstFrame(stream, m.frameTimeout())
 	if err != nil {
 		return "", err
 	}
@@ -81,6 +80,8 @@ func (m *Manager) openRemote(ctx context.Context, dev core.Device, command strin
 		},
 		subs:     map[*subscriber]struct{}{},
 		ownerHex: hex.EncodeToString(m.SelfPeer[:]),
+		journal:  journalPath(m.Dir, f.ID),
+		logf:     m.logf,
 	}
 	m.mu.Lock()
 	m.sessions[f.ID] = s
@@ -172,7 +173,7 @@ func (p *remoteAttachPump) sendInput(data []byte) error {
 		return nil
 	}
 	p.mu.Unlock()
-	setFrameDeadline(s, FrameTimeout)
+	setFrameDeadline(s, p.mgr.frameTimeout())
 	err := writeFrame(s, &wireFrame{Type: "input", Data: data})
 	clearFrameDeadline(s)
 	return err
@@ -192,7 +193,7 @@ func (p *remoteAttachPump) flushPending(s Stream) error {
 	p.pendingBytes = 0
 	p.mu.Unlock()
 	for i, data := range pending {
-		setFrameDeadline(s, FrameTimeout)
+		setFrameDeadline(s, p.mgr.frameTimeout())
 		err := writeFrame(s, &wireFrame{Type: "input", Data: data})
 		clearFrameDeadline(s)
 		if err != nil {
@@ -218,7 +219,7 @@ func (p *remoteAttachPump) sendResize(cols, rows int) error {
 	if s == nil {
 		return fmt.Errorf("terminal: session %q is not currently connected (re-dial in progress); resize was not sent", p.sess.rec.ID)
 	}
-	setFrameDeadline(s, FrameTimeout)
+	setFrameDeadline(s, p.mgr.frameTimeout())
 	err := writeFrame(s, &wireFrame{Type: "resize", Cols: cols, Rows: rows})
 	clearFrameDeadline(s)
 	return err
@@ -303,7 +304,7 @@ func (p *remoteAttachPump) attachOnce() error {
 	if err != nil {
 		return err
 	}
-	setFrameDeadline(stream, FrameTimeout)
+	setFrameDeadline(stream, p.mgr.frameTimeout())
 	attachErr := func(err error) error {
 		_ = stream.Close()
 		_ = conn.Close()
@@ -349,11 +350,21 @@ func (p *remoteAttachPump) attachOnce() error {
 // forward reads out frames from the current stream until it errors or
 // the context ends, trimming overlap and dropping (not blocking) when
 // the local subscriber is slow.
+//
+// Liveness (§8.1): every read carries a rolling deadline of
+// streamLivenessTimeout, refreshed on each frame. The server sends an
+// "hb" frame while the session is idle, so any frame — data or
+// heartbeat — proves the path alive. Silence past the timeout means
+// the path is dead: silent one-way loss produces no error of its own,
+// and without this deadline forward() would block until the QUIC idle
+// timeout (60s) while the session kept running on the far side. The
+// read error makes run() re-dial and resume from nextSeq.
 func (p *remoteAttachPump) forward() error {
 	p.mu.Lock()
 	stream := p.stream
 	p.mu.Unlock()
 	for {
+		_ = stream.SetReadDeadline(time.Now().Add(p.mgr.livenessTimeout()))
 		f, err := readFrame(stream)
 		if err != nil {
 			if p.ctx.Err() != nil {
@@ -365,6 +376,7 @@ func (p *remoteAttachPump) forward() error {
 			if f.Type == "end" {
 				return errSessionEnded
 			}
+			// "hb" (and anything else): liveness only.
 			continue
 		}
 		data := f.Data
@@ -446,56 +458,229 @@ func (m *Manager) attachRemote(ctx context.Context, s *session, fromSeq int64) (
 }
 
 func (m *Manager) execRemote(ctx context.Context, dev core.Device, req ExecRequest) (ExecResult, error) {
-	conn, stream, err := m.openTerminalStream(ctx, dev)
-	if err != nil {
-		return ExecResult{}, err
-	}
-	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	return m.execRemoteStream(ctx, dev, req, nil)
+}
+
+// execRemoteStream is execRemote with live output: "out" frames are
+// forwarded to onChunk as they arrive (a nil onChunk just collects).
+// The exchange is wire-compatible with the old buffered server: the
+// frame types and order are unchanged, only the timing moved — a
+// server that still buffers sends all "out" frames before "res", and
+// this loop handles that exactly as before.
+//
+// Resumable (§8.1): the exec carries a client-chosen id, and the
+// server journals its output under it. When the stream dies mid-exec
+// — silent loss, or any read error — this loop re-dials (the Dialer
+// races direct against relay, so a dead direct path falls through to
+// the relay) and sends "resume-exec" with the last received offset;
+// the server replays the missed bytes and the exec continues, its
+// output delivered exactly once (replays are trimmed by seq, like the
+// attach pump). The loop gives up after maxExecResumeAttempts (or
+// when the caller's ctx ends) and only then reports "outcome
+// unknown". A server refusal ("err" frame, including "unknown exec"
+// for a journal that is gone) is terminal and returns at once.
+func (m *Manager) execRemoteStream(ctx context.Context, dev core.Device, req ExecRequest, onChunk func(stream string, data []byte)) (ExecResult, error) {
 	timeoutMs := req.Timeout.Milliseconds()
 	if req.Timeout <= 0 {
 		timeoutMs = DefaultExecTimeout.Milliseconds()
 	}
-	setFrameDeadline(stream, FrameTimeout)
-	if err := writeFrame(stream, &wireFrame{Type: "exec", Argv: req.Argv, Env: req.Env, TimeoutMs: timeoutMs}); err != nil {
-		return ExecResult{}, fmt.Errorf("terminal: send exec to %q: %w", dev.Name, err)
-	}
-	clearFrameDeadline(stream)
-	// The exec may run up to its timeout; bound the whole exchange a
-	// little past it so a silent peer cannot hold this call forever.
-	deadline := time.Duration(timeoutMs)*time.Millisecond + 10*time.Second
-	_ = stream.SetReadDeadline(time.Now().Add(deadline))
+	id := newExecID()
 	res := ExecResult{ExitCode: -1}
+	var lastSeq int64
+	attempts := 0
+	backoff := 200 * time.Millisecond
+	sentExec := false
 	for {
-		f, err := readFrame(stream)
-		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return ExecResult{}, fmt.Errorf("terminal: connection to %q lost during exec (the command may or may not have run; outcome unknown): %w", dev.Name, err)
-			}
-			return ExecResult{}, fmt.Errorf("terminal: exec exchange with %q failed (outcome unknown): %w", dev.Name, err)
+		if ctx.Err() != nil {
+			return ExecResult{}, ctx.Err()
 		}
-		switch f.Type {
-		case "err":
-			return ExecResult{}, fmt.Errorf("terminal: remote refused exec: %s", f.Msg)
-		case "out":
-			switch f.Stream {
-			case "stderr":
-				res.Stderr = appendCapped(res.Stderr, f.Data)
-				if len(res.Stderr) >= MaxExecOutputBytes {
-					res.Truncated = true
-				}
-			default:
-				res.Stdout = appendCapped(res.Stdout, f.Data)
-				if len(res.Stdout) >= MaxExecOutputBytes {
-					res.Truncated = true
-				}
+		conn, stream, err := m.openTerminalStream(ctx, dev)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ExecResult{}, ctx.Err()
 			}
-		case "res":
-			res.ExitCode = f.Code
-			res.Timeout = f.Timeout
-			res.Truncated = res.Truncated || f.Truncated
-			return res, nil
+			attempts++
+			if attempts >= maxExecResumeAttempts {
+				return ExecResult{}, fmt.Errorf("terminal: exec on %q failed to (re)connect after %d attempts (outcome unknown): %w", dev.Name, attempts, err)
+			}
+			if !m.sleepOrDone(ctx, backoff) {
+				return ExecResult{}, ctx.Err()
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+		// Cancel propagation (I4 M9): the caller's ctx can end while
+		// the remote command still runs (agent Cancel). Tell the
+		// server explicitly with a "cancel" frame — a bare stream
+		// close would only arm the resume grace, and the command
+		// would keep running for up to execResumeGrace. The frame
+		// is best-effort: if the path is already dead the write
+		// fails and the server's grace kills the exec instead.
+		watchDone := make(chan struct{})
+		var stopWatch sync.Once
+		stop := func() { stopWatch.Do(func() { close(watchDone) }) }
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = stream.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				_ = writeFrame(stream, &wireFrame{Type: "cancel", ID: id})
+				_ = stream.Close()
+			case <-watchDone:
+			}
+		}()
+		// Send "exec" on the first attempt, "resume-exec" on later
+		// ones. A failed write leaves sentExec false, so the next
+		// attempt re-sends "exec" with the same id: the server
+		// creates the journal then, or resumes it from the start
+		// when it already exists.
+		setFrameDeadline(stream, m.frameTimeout())
+		var werr error
+		if sentExec {
+			werr = writeFrame(stream, &wireFrame{Type: "resume-exec", ID: id, From: lastSeq})
+		} else {
+			werr = writeFrame(stream, &wireFrame{Type: "exec", ID: id, Argv: req.Argv, Env: req.Env, TimeoutMs: timeoutMs})
+		}
+		clearFrameDeadline(stream)
+		if werr != nil {
+			stop()
+			_ = stream.Close()
+			_ = conn.Close()
+			if ctx.Err() != nil {
+				return ExecResult{}, ctx.Err()
+			}
+			attempts++
+			if attempts >= maxExecResumeAttempts {
+				return ExecResult{}, fmt.Errorf("terminal: exec on %q failed to (re)connect after %d attempts (outcome unknown): %w", dev.Name, attempts, werr)
+			}
+			if !m.sleepOrDone(ctx, backoff) {
+				return ExecResult{}, ctx.Err()
+			}
+			backoff = nextBackoff(backoff)
+			continue
+		}
+		sentExec = true
+		// Read loop: rolling liveness deadline, refreshed on every
+		// frame. The server sends "hb" while the exec is silent, so
+		// a long quiet exec (sleep 40; echo) does not trip it — only
+		// a dead path does. The exec's own timeout still bounds the
+		// whole exchange server-side; the caller's ctx bounds this
+		// loop's retries.
+		streamFailed := false
+		for {
+			_ = stream.SetReadDeadline(time.Now().Add(m.livenessTimeout()))
+			f, err := readFrame(stream)
+			if err != nil {
+				// The watch above closed the stream because ctx
+				// ended: report the cancellation, not the close,
+				// so the caller (agent Cancel) sees its own reason.
+				if ctx.Err() != nil {
+					stop()
+					return ExecResult{}, ctx.Err()
+				}
+				streamFailed = true
+				break
+			}
+			switch f.Type {
+			case "hb":
+				continue
+			case "err":
+				stop()
+				_ = stream.Close()
+				_ = conn.Close()
+				// The caller cancelled while the server was
+				// reporting the same cancellation back (the
+				// exec's ctx ends with "context canceled" and
+				// the server forwards it as an err frame):
+				// report the caller's own reason, not the echo.
+				if ctx.Err() != nil {
+					return ExecResult{}, ctx.Err()
+				}
+				if f.Msg == "unknown exec" && sentExec {
+					return ExecResult{}, fmt.Errorf("terminal: exec on %q cannot resume (the server forgot it; outcome unknown)", dev.Name)
+				}
+				return ExecResult{}, fmt.Errorf("terminal: remote refused exec: %s", f.Msg)
+			case "out":
+				data := f.Data
+				seq := f.Seq
+				if seq < lastSeq {
+					skip := lastSeq - seq
+					if skip >= int64(len(data)) {
+						continue
+					}
+					data = data[skip:]
+					seq = lastSeq
+				}
+				if seq > lastSeq {
+					// The journal evicted bytes we never saw:
+					// jump. The output is incomplete.
+					res.Truncated = true
+					lastSeq = seq
+				}
+				if onChunk != nil && len(data) > 0 {
+					streamName := f.Stream
+					if streamName == "" {
+						streamName = "stdout"
+					}
+					onChunk(streamName, data)
+				}
+				switch f.Stream {
+				case "stderr":
+					res.Stderr = appendCapped(res.Stderr, data)
+					if len(res.Stderr) >= MaxExecOutputBytes {
+						res.Truncated = true
+					}
+				default:
+					res.Stdout = appendCapped(res.Stdout, data)
+					if len(res.Stdout) >= MaxExecOutputBytes {
+						res.Truncated = true
+					}
+				}
+				lastSeq += int64(len(data))
+			case "res":
+				stop()
+				_ = stream.Close()
+				_ = conn.Close()
+				res.ExitCode = f.Code
+				res.Timeout = f.Timeout
+				res.Truncated = res.Truncated || f.Truncated
+				return res, nil
+			}
+		}
+		if streamFailed {
+			stop()
+			_ = stream.Close()
+			_ = conn.Close()
+			attempts++
+			if attempts >= maxExecResumeAttempts {
+				return ExecResult{}, fmt.Errorf("terminal: connection to %q lost during exec (the command may or may not have run; outcome unknown)", dev.Name)
+			}
+			if !m.sleepOrDone(ctx, backoff) {
+				return ExecResult{}, ctx.Err()
+			}
+			backoff = nextBackoff(backoff)
+			continue
 		}
 	}
+}
+
+// sleepOrDone waits for backoff or the caller's ctx to end. It reports
+// whether the wait completed (false means the ctx ended).
+func (m *Manager) sleepOrDone(ctx context.Context, backoff time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(backoff):
+		return true
+	}
+}
+
+// nextBackoff doubles the resume backoff up to 5s, mirroring the
+// attach pump's re-dial backoff.
+func nextBackoff(b time.Duration) time.Duration {
+	if b < 5*time.Second {
+		return b * 2
+	}
+	return b
 }
 
 // appendCapped appends at most up to MaxExecOutputBytes, keeping the head.
@@ -510,6 +695,54 @@ func appendCapped(dst, src []byte) []byte {
 	return append(dst, src...)
 }
 
+// closeRemote closes a session on its owning daemon over a 0x02
+// close frame (I4 M4 polish, proposal §4): the owner executes the
+// same close (kill flag included) and replies "ok". For kill=true
+// the local ref is marked dead, like TerminatePeer marks a remote
+// ref; for kill=false the ref stays live until the process exits
+// (the attach pump stops on the owner's "end" frame then).
+func (m *Manager) closeRemote(ctx context.Context, s *session, kill bool) error {
+	dev, err := m.resolveDevice(s.rec.Device)
+	if err != nil {
+		return err
+	}
+	conn, stream, err := m.openTerminalStream(ctx, dev)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	setFrameDeadline(stream, m.frameTimeout())
+	if err := writeFrame(stream, &wireFrame{Type: "close", ID: s.rec.ID, Kill: kill}); err != nil {
+		return fmt.Errorf("terminal: send close to %q: %w", dev.Name, err)
+	}
+	f, err := readFirstFrame(stream, m.frameTimeout())
+	if err != nil {
+		return err
+	}
+	if f.Type != "ok" {
+		return fmt.Errorf("terminal: unexpected reply to close from %q: %q", dev.Name, f.Type)
+	}
+	if !kill {
+		return nil
+	}
+	s.mu.Lock()
+	s.dead = true
+	s.rec.State = core.SessionDead
+	subs := make([]*subscriber, 0, len(s.subs))
+	for sub := range s.subs {
+		subs = append(subs, sub)
+	}
+	s.subs = map[*subscriber]struct{}{}
+	s.mu.Unlock()
+	for _, sub := range subs {
+		sub.close()
+	}
+	s.append(chunk{Stream: "stderr", Data: []byte("[nexus: session closed]\n")})
+	m.logf("terminal: closed remote session %s on %q", s.rec.ID, dev.Name)
+	m.saveSoon()
+	return nil
+}
+
 func (m *Manager) resizeRemote(ctx context.Context, s *session, cols, rows int) error {
 	dev, err := m.resolveDevice(s.rec.Device)
 	if err != nil {
@@ -520,11 +753,11 @@ func (m *Manager) resizeRemote(ctx context.Context, s *session, cols, rows int) 
 		return err
 	}
 	defer func() { _ = stream.Close(); _ = conn.Close() }()
-	setFrameDeadline(stream, FrameTimeout)
+	setFrameDeadline(stream, m.frameTimeout())
 	if err := writeFrame(stream, &wireFrame{Type: "resize", ID: s.rec.ID, Cols: cols, Rows: rows}); err != nil {
 		return fmt.Errorf("terminal: send resize to %q: %w", dev.Name, err)
 	}
-	f, err := readFirstFrame(stream)
+	f, err := readFirstFrame(stream, m.frameTimeout())
 	if err != nil {
 		return err
 	}

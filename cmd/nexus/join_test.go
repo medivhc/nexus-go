@@ -1,8 +1,13 @@
 package main
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/identity"
 )
 
 // TestJoinExpectPeerBadHex: a malformed --expect-peer fails fast with a
@@ -83,5 +88,85 @@ func TestJoinExpectRootFingerprintAllZero(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "bad --expect-root-fingerprint") {
 		t.Fatalf("error = %v, want a bad --expect-root-fingerprint message", err)
+	}
+}
+
+// TestManagerAddrsForIncludesVia: the addresses recorded for the
+// manager at join time must include the --via address that
+// demonstrably worked, even when the roster's manager entry holds
+// different (stale) addresses — otherwise a stale roster entry
+// leaves the member no way back to the manager (the :4433/:14533
+// case: init recorded the default port, the daemon listens
+// elsewhere, and the recorded fallback held the same lie).
+func TestManagerAddrsForIncludesVia(t *testing.T) {
+	mgr, err := identity.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := mgr.InitAsManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrID, _ := mgr.Self()
+	// The manager's own entry, as init wrote it: default :4433.
+	mgrDev := core.Device{
+		PeerID:   mgrID,
+		Name:     "xc-pc-linux",
+		Addrs:    []netip.AddrPort{netip.MustParseAddrPort("10.144.144.4:4433")},
+		Version:  "0.1.0",
+		LastSeen: time.Now(),
+	}
+	sig, err := identity.SignDevice(root, mgrDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AddDevice(mgrDev, sig); err != nil {
+		t.Fatal(err)
+	}
+	// A member that joined over --via 10.144.144.4:14533.
+	member, err := identity.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberID, _ := member.Self()
+	memberDev := core.Device{PeerID: memberID, Name: "nu-sh-1217", Version: "0.1.0"}
+	sig, err = identity.SignDevice(root, memberDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.AddDevice(memberDev, sig); err != nil {
+		t.Fatal(err)
+	}
+	roster, err := mgr.Roster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := mgr.RosterVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := identity.RosterEntry{Self: memberDev, Root: root.Public, Roster: roster, Version: version}
+	if err := member.ApplyJoinResult(entry); err != nil {
+		t.Fatal(err)
+	}
+	via := netip.MustParseAddrPort("10.144.144.4:14533")
+	got := managerAddrsFor(member, mgrID, via)
+	want := []netip.AddrPort{
+		netip.MustParseAddrPort("10.144.144.4:4433"),
+		netip.MustParseAddrPort("10.144.144.4:14533"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("managerAddrsFor = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("managerAddrsFor = %v, want %v (roster first, --via appended)", got, want)
+		}
+	}
+	// When the roster already holds the --via address, it is not
+	// duplicated.
+	got = managerAddrsFor(member, mgrID, netip.MustParseAddrPort("10.144.144.4:4433"))
+	if len(got) != 1 || got[0] != netip.MustParseAddrPort("10.144.144.4:4433") {
+		t.Fatalf("managerAddrsFor (via already recorded) = %v, want [10.144.144.4:4433]", got)
 	}
 }

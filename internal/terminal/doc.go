@@ -18,7 +18,7 @@
 // replied, racing the first output (caught live: the echo was lost
 // about half the time before this was fixed). A session dies only
 // when its own process exits or the Manager kills it (TerminatePeer /
-// Close).
+// CloseSession / Close).
 //
 // # Restart semantics (the honest wording)
 //
@@ -31,6 +31,11 @@
 // original process, its PID, and any state it held in memory are gone;
 // nothing here pretends otherwise. This wording is repeated in
 // `nexus terminal --help`, and product acceptance checks it.
+// Graceful shutdown (Manager.Close) kills the session processes but
+// does NOT mark the sessions dead — a process killed by shutdown is
+// not a process that exited on its own, so the next Load rebirths
+// them. Close waits for the session pumps before saving, so the
+// snapshot never races a pump's last write.
 //
 // # Sessions and connections are decoupled (R23)
 //
@@ -63,13 +68,69 @@
 //
 //   - OpenSession / Attach (interactive): the command runs in a pty
 //     (creack/pty), so it sees a real terminal: prompt, job control,
-//     window size (Resize forwards pty.Setsize). A pty merges stdout and
-//     stderr into one stream by the terminal's own nature, so pty output
-//     is tagged "stdout" and the merge is stated, not hidden (R10).
+//     window size (Resize forwards pty.Setsize). Since I4, stdout and
+//     stderr arrive as separate streams on Unix: stdout stays on the
+//     pty, stderr goes to a pipe, and chunks are tagged accordingly
+//     (see pty_unix.go). The split has one honest cost: a program
+//     that checks isatty(stderr) — an interactive shell's prompt is
+//     the classic case — now sees a pipe, not a tty; the prompt
+//     still arrives (tagged "stderr") and an interactive attach
+//     prints both lanes to the same terminal. On Windows the two
+//     stay merged on the pty (pty_windows.go), tagged "stdout".
 //   - Exec (structured, R09/R19): the command runs with pipes, no pty,
 //     so stdout, stderr, and the exit code stay three separate lanes.
 //     Exec never retries: if the connection dies mid-exec the outcome is
 //     genuinely unknown, and the error says so instead of guessing.
+//     Since the §8.1 fix, a remote exec does retry — by resuming: the
+//     server journals the exec's output under a client-chosen id, and
+//     the client re-dials and sends "resume-exec" from its last
+//     received offset. The exec itself is never re-run; only the
+//     stream is rebuilt, and replayed bytes are trimmed by seq, so
+//     the output stays exactly-once. Only when the journal is gone
+//     ("unknown exec") or the resume attempts are exhausted does the
+//     error say "outcome unknown".
+//     Since I4, Exec output is live: RunExecStream/Manager.ExecStream
+//     deliver each chunk as it arrives, and the TerminalService has
+//     a server-streaming ExecStream RPC (one message per chunk, a
+//     final message with done=true) that `nexus run` uses by
+//     default — the old --live path (OpenSession+Attach with a
+//     [nexus: exit:N] stderr marker) is retired. The unary Exec
+//     stays for compatibility. An explicit "cancel" frame cancels
+//     the execution (the process group is killed); a bare stream
+//     close only arms the resume grace, and the exec is cancelled
+//     then if nobody resumes within it.
+//   - CloseSession (I4 M4 polish): `nexus close-session <id>` /
+//     `nexus terminal --close <id>` ends a session. kill=true kills
+//     the process group at once (the TerminatePeer shape);
+//     kill=false hangs up gracefully (SIGHUP to the process group,
+//     sent explicitly — a bare pty master close never delivers it
+//     while the pump reads, see ptySession.Hangup). A remote
+//     session is closed on its owning daemon over a 0x02 close
+//     frame. The record stays for its scrollback either way.
+//
+// # Opening always opens new (I4)
+//
+// `nexus terminal` always opens a NEW session: it never reuses an
+// existing one, even for the same command on the same device. To
+// resume a session, attach to it (`nexus attach <id>` or
+// `nexus terminal --attach <id>`). The help text says this in so
+// many words, because "open" looking like "resume" would be a lie
+// about which process you are talking to.
+//
+// # Scrollback journal: a crash loses (almost) nothing (I4)
+//
+// sessions.json is a snapshot, rewritten at most once per
+// persistThrottle (2s) while a session produces output. Since I4
+// every chunk is also appended to an append-only journal
+// (scroll-<id>.journal, one line per chunk), synchronously, in Seq
+// order. A daemon killed at the wrong moment (kill -9, panic) loses
+// nothing the kernel accepted; Load replays the journal on top of
+// the snapshot, and Save truncates the journal entries the snapshot
+// now holds. A machine crash or power loss can still lose the
+// OS-buffered tail — there is deliberately no fsync per chunk.
+// Journal I/O is best-effort: a failure is logged once and that
+// session falls back to the snapshot path (crash window back to
+// <= 2s), never to a dead session.
 //
 // # Bounded everything (the numbers, and why)
 //
@@ -124,5 +185,8 @@
 // session this daemon opened *on* a revoked peer is marked dead
 // locally; the remote side refuses the next attach by its own
 // admission check, and the process there is out of reach — that limit
-// is stated in TerminatePeer, not hidden.
+// is stated in TerminatePeer, not hidden. The process over there
+// keeps running until it exits or its owner kills it: revocation is
+// a local refusal, not remote power over another device, and no
+// control channel to a distrusted peer exists to pretend otherwise.
 package terminal

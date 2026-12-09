@@ -219,13 +219,34 @@ func captureStdoutStderr(t *testing.T, f func()) (string, string) {
 // TestMapRunExitCode (Mn2): the CLI never exits -1. A timeout is
 // 124 (like timeout(1)); a -1 without a timeout flag is 1; real
 // exit codes pass through unchanged.
+//
+// (The old TestShellQuote / TestLiveExitMarker / TestParseRunArgsLive
+// tests are gone with the --live path: ExecStream carries argv
+// directly, so there is no shell quoting and no exit marker to
+// test. The --live flag is retired — parseRunArgs now rejects it;
+// see TestParseRunArgsRejectsLive below.)
+func TestParseRunArgsRejectsLive(t *testing.T) {
+	if _, err := parseRunArgs([]string{"--live", "dev", "echo", "hi"}); err == nil {
+		t.Fatal("--live was accepted; it is retired (output streams by default)")
+	}
+	// --live after the argv has started is still literal argv, not
+	// a flag: the command `echo --live` must keep its argument.
+	o, err := parseRunArgs([]string{"dev", "echo", "hi", "--live"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.argv) != 3 || o.argv[2] != "--live" {
+		t.Fatalf("parsed = %+v, want --live after argv to stay literal argv", o)
+	}
+}
+
 func TestMapRunExitCode(t *testing.T) {
-	resp := func(code int32, json string) *nexusv1.ExecResponse {
-		return &nexusv1.ExecResponse{ExitCode: code, Json: json}
+	resp := func(code int32, json string) *nexusv1.ExecStreamResponse {
+		return &nexusv1.ExecStreamResponse{ExitCode: code, Json: json}
 	}
 	cases := []struct {
 		name string
-		resp *nexusv1.ExecResponse
+		resp *nexusv1.ExecStreamResponse
 		want int
 	}{
 		{"zero", resp(0, `{}`), 0},

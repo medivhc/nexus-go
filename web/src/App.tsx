@@ -6,6 +6,8 @@ import { Overview } from "./pages/Overview.js";
 import { Devices } from "./pages/Devices.js";
 import { Services } from "./pages/Services.js";
 import { Paths } from "./pages/Paths.js";
+import { Rules } from "./pages/Rules.js";
+import { Vault } from "./pages/Vault.js";
 import { Chip } from "./components/ui.js";
 
 const TITLES: Record<string, string> = {
@@ -13,6 +15,8 @@ const TITLES: Record<string, string> = {
   "#/devices": "设备",
   "#/services": "服务",
   "#/paths": "路径",
+  "#/rules": "规则",
+  "#/vault": "Vault",
 };
 
 function routeFromHash(): string {
@@ -92,6 +96,8 @@ export function App() {
             {route === "#/devices" && <Devices />}
             {route === "#/services" && <Services />}
             {route === "#/paths" && <Paths />}
+            {route === "#/rules" && <Rules />}
+            {route === "#/vault" && <Vault />}
           </PageGuard>
           <footer className="mt-8 text-center text-xs text-slate-600">
             Nexus Go v0.1.0 · 管理控制台（M10）· 数据只走 M3 Connect API

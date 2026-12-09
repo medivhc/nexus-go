@@ -363,6 +363,28 @@ func TestListener(t *testing.T) {
 		}
 	})
 
+	t.Run("concrete non-loopback listen address is not probed on loopback (N10)", func(t *testing.T) {
+		home := t.TempDir()
+		// Occupy the port on loopback: under the old rewrite the
+		// probe would have tested 127.0.0.1 and passed, even
+		// though daemon.json names 10.255.255.1 — an address this
+		// machine does not have. The check must not pass for a
+		// listener it never probed.
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		port := pc.LocalAddr().(*net.UDPAddr).Port
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":"10.255.255.1:%d"}`, port))
+		r := newTestRunner(t, home, store, nil)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "listener")
+		if c.Status == StatusPass {
+			t.Fatalf("listener = %+v, want not-pass: 10.255.255.1 is not loopback", c)
+		}
+	})
+
 	t.Run("control plane reachable passes", func(t *testing.T) {
 		home := t.TempDir()
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -448,6 +470,28 @@ func TestPeerDial(t *testing.T) {
 		}
 		if len(tr.dialed) != 1 {
 			t.Fatalf("dialed %d peers, want 1 (offline skipped)", len(tr.dialed))
+		}
+	})
+
+	t.Run("revoked peer dial fails naming the revocation", func(t *testing.T) {
+		// I4, legacy 5: since the handshake itself refuses a
+		// revoked peer, the doctor's dial-only probe now detects
+		// revocation — before the fix the dial succeeded (the
+		// handshake completed; only stream service was withheld)
+		// and the probe passed a revoked peer. The probe surfaces
+		// the transport's revocation error verbatim, so the detail
+		// names the revocation instead of looking like a network
+		// failure.
+		peer := testDevice("xc", true, now)
+		tr := &fakeTransport{dialErr: errors.New("transport: dial refused: peer 01020304 is revoked")}
+		r := newTestRunner(t, t.TempDir(), &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{peer}}, tr)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "peer-dial/xc")
+		if c.Status != StatusFail {
+			t.Fatalf("peer-dial/xc = %+v, want fail", c)
+		}
+		if !strings.Contains(c.Detail, "revoked") {
+			t.Fatalf("peer-dial/xc detail = %q, want it to mention the revocation", c.Detail)
 		}
 	})
 
@@ -586,6 +630,14 @@ func TestLoopbackAddr(t *testing.T) {
 		"0.0.0.0:4433":   "127.0.0.1:4433",
 		"[::]:4433":      "127.0.0.1:4433",
 		"127.0.0.1:4433": "127.0.0.1:4433",
+		// N10: a concrete listen address is probed as written —
+		// rewriting it to loopback would probe a different
+		// listener and could pass or fail for the wrong daemon.
+		"10.144.144.4:4433": "10.144.144.4:4433",
+		"192.168.1.10:4433": "192.168.1.10:4433",
+		"daemon.local:4433": "daemon.local:4433",
+		"localhost:4433":    "localhost:4433",
+		"not-an-address":    "not-an-address",
 	}
 	for in, want := range cases {
 		if got := loopbackAddr(in); got != want {

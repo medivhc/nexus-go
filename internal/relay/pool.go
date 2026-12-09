@@ -2,16 +2,20 @@ package relay
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/medivhc/nexus-go/internal/transport"
 	"google.golang.org/protobuf/proto"
 )
@@ -44,9 +48,15 @@ const probeTimeout = 5 * time.Second
 // dialTimeout bounds one relayed-dial attempt (dial + establishment ack).
 const dialTimeout = 10 * time.Second
 
+// probeCacheTTL bounds how long a relay probe result is trusted
+// (P1/P2: ListPaths/ListRelays read the cache, never trigger a full
+// re-probe). Basis: relay health changes on the order of a minute;
+// 30s keeps the paths page fresh without dialing on every render.
+var probeCacheTTL = 30 * time.Second
+
 // NewPool builds a Pool over a transport and a roster store.
 func NewPool(tr Transport, store identity.Store, self core.PeerID) *PoolImpl {
-	return &PoolImpl{tr: tr, store: store, self: self}
+	return &PoolImpl{tr: tr, store: store, self: self, cfg: DefaultConnectionConfig()}
 }
 
 // PoolImpl is the concrete Pool.
@@ -54,6 +64,109 @@ type PoolImpl struct {
 	tr    Transport
 	store identity.Store
 	self  core.PeerID
+	// Observe, when set, receives one Connection event per relayed
+	// leg established (or failed) via DialVia/DialViaAddr (M12).
+	// Nil means no observation.
+	Observe observe.Observe
+
+	// probeMu guards probeCache.
+	probeMu    sync.Mutex
+	probeCache map[core.PeerID]probeResult
+	// now is the probe-cache clock (default time.Now). Tests and fault
+	// injection replace it to jump time.
+	now func() time.Time
+
+	// cfgMu guards cfg: the root-signed connection config (R126).
+	cfgMu sync.Mutex
+	cfg   ConnectionConfig
+}
+
+// observeRelayed emits one M12 record for a relayed leg: the logical
+// connection to target via relayID. relayAddr names the relay's dial
+// address when known ("" for the roster path, which lists addresses
+// in the dial error instead).
+func (p *PoolImpl) observeRelayed(target, relayID core.PeerID, relayAddr string, rtt time.Duration, status string, err error) {
+	ev := observe.ConnectionEvent{
+		At:         time.Now(),
+		ID:         observe.NewID(),
+		Kind:       "quic-peer",
+		Direction:  "out",
+		Peer:       hex.EncodeToString(target[:]),
+		RemoteAddr: relayAddr,
+		Via:        string(core.PathRelay),
+		RelayPeer:  hex.EncodeToString(relayID[:]),
+		Exit:       string(core.PathRelay),
+		Status:     status,
+		RTTMs:      rtt.Milliseconds(),
+	}
+	if err != nil {
+		ev.Error = err.Error()
+	}
+	observe.OrNop(p.Observe).Connection(ev)
+}
+
+// addrsString renders dial addresses, comma-separated, for records.
+func addrsString(addrs []netip.AddrPort) string {
+	parts := make([]string, 0, len(addrs))
+	for _, ap := range addrs {
+		parts = append(parts, ap.String())
+	}
+	return strings.Join(parts, ",")
+}
+
+// probeResult is one cached relay probe (P2).
+type probeResult struct {
+	RTT time.Duration
+	At  time.Time
+}
+
+// ErrConnConfigNotNewer reports that a signed connection config's
+// version is not strictly greater than the one in force: the old
+// policy stays. Callers treat it as the steady state, not a failure
+// (the poller and the syncer can both apply the same version).
+var ErrConnConfigNotNewer = errors.New("relay: connection config version is not newer than current")
+
+// ApplyConnectionConfig applies a root-signed connection config (R126):
+// the signature must verify against the stored root public key and the
+// version must be newer than the one in force; otherwise the config is
+// refused and the old policy stays. The root public key comes from the
+// store's Root(); a non-managing device holds only the public key,
+// which is exactly what verification needs.
+func (p *PoolImpl) ApplyConnectionConfig(signed SignedConnectionConfig) error {
+	root, err := p.store.Root()
+	if err != nil {
+		// A non-managing store's Root() errors, but the public key
+		// may still be available through RootPublic (identity
+		// added it for exactly this shape). Fall back to it.
+		if rp, ok := p.store.(interface {
+			RootPublic() (ed25519.PublicKey, error)
+		}); ok {
+			pub, rerr := rp.RootPublic()
+			if rerr != nil {
+				return fmt.Errorf("relay: apply connection config: no root public key: %w", rerr)
+			}
+			root.Public = pub
+		} else {
+			return fmt.Errorf("relay: apply connection config: no root public key: %w", err)
+		}
+	}
+	if err := signed.Verify(root.Public); err != nil {
+		return fmt.Errorf("relay: apply connection config: %w", err)
+	}
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	if signed.Config.Version <= p.cfg.Version {
+		return fmt.Errorf("relay: connection config version %d is not newer than current %d: %w", signed.Config.Version, p.cfg.Version, ErrConnConfigNotNewer)
+	}
+	p.cfg = signed.Config
+	return nil
+}
+
+// ConnectionConfig returns the connection config in force.
+func (p *PoolImpl) ConnectionConfig() ConnectionConfig {
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+	return p.cfg
 }
 
 // Candidates implements Pool.Candidates.
@@ -62,6 +175,11 @@ func (p *PoolImpl) Candidates(peer core.PeerID) []RelayCandidate {
 	if err != nil {
 		return nil
 	}
+	// R126: a non-empty relay allowlist restricts the pool to the
+	// listed peers. An empty list keeps the I1 default (any roster
+	// member advertising relay=1).
+	allow := p.ConnectionConfig().Relays
+	allowed := len(allow) > 0
 	var out []RelayCandidate
 	for _, d := range roster {
 		if d.PeerID == p.self || d.PeerID == peer {
@@ -70,13 +188,69 @@ func (p *PoolImpl) Candidates(peer core.PeerID) []RelayCandidate {
 		if d.Caps["relay"] != "1" {
 			continue
 		}
-		out = append(out, RelayCandidate{Peer: d.PeerID, Addrs: append([]netip.AddrPort(nil), d.Addrs...)})
+		if allowed {
+			ok := false
+			for _, a := range allow {
+				if a == d.PeerID {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+		}
+		c := RelayCandidate{Peer: d.PeerID, Addrs: append([]netip.AddrPort(nil), d.Addrs...)}
+		if res, hit := p.lastProbe(d.PeerID); hit {
+			c.RTT, c.LastProbe = res.RTT, res.At
+		}
+		out = append(out, c)
 	}
 	return out
 }
 
+// probeNow returns the probe-cache clock.
+func (p *PoolImpl) probeNow() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// lastProbe returns the cached probe result for peer, when fresh.
+func (p *PoolImpl) lastProbe(peer core.PeerID) (probeResult, bool) {
+	p.probeMu.Lock()
+	defer p.probeMu.Unlock()
+	if p.probeCache == nil {
+		return probeResult{}, false
+	}
+	res, ok := p.probeCache[peer]
+	if !ok || p.probeNow().Sub(res.At) > probeCacheTTL {
+		return probeResult{}, false
+	}
+	return res, true
+}
+
+// ProbeCached returns the cached probe RTT for c when fresh, without
+// dialing (P1: ListPaths never triggers a full re-probe).
+func (p *PoolImpl) ProbeCached(c RelayCandidate) (time.Duration, bool) {
+	res, ok := p.lastProbe(c.Peer)
+	if !ok {
+		return 0, false
+	}
+	return res.RTT, true
+}
+
+// RelayStatus returns the relay candidates with their last probe
+// results attached (P2: the relay-pool card data). Unprobed candidates
+// carry RTT 0 and a zero LastProbe — "never probed", never "0ms".
+func (p *PoolImpl) RelayStatus(peer core.PeerID) []RelayCandidate {
+	return p.Candidates(peer)
+}
+
 // Probe implements Pool.Probe: dial the candidate and measure the RTT.
 // The probe connection is closed immediately; it carries no streams.
+// A successful probe is recorded in the probe cache (P1/P2).
 func (p *PoolImpl) Probe(c RelayCandidate) (time.Duration, error) {
 	if len(c.Addrs) == 0 {
 		return 0, fmt.Errorf("relay: candidate %x has no addresses", c.Peer)
@@ -89,7 +263,14 @@ func (p *PoolImpl) Probe(c RelayCandidate) (time.Duration, error) {
 		return 0, fmt.Errorf("relay: probe %x: %w", c.Peer, err)
 	}
 	defer conn.Close()
-	return time.Since(start), nil
+	rtt := time.Since(start)
+	p.probeMu.Lock()
+	if p.probeCache == nil {
+		p.probeCache = map[core.PeerID]probeResult{}
+	}
+	p.probeCache[c.Peer] = probeResult{RTT: rtt, At: p.probeNow()}
+	p.probeMu.Unlock()
+	return rtt, nil
 }
 
 // DialVia implements Pool.DialVia: dial the relay, open a 0x05 stream,
@@ -115,11 +296,39 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
+	start := time.Now()
 	conn, err := p.tr.Dial(ctx, relayID, relayDev.Addrs)
 	if err != nil {
-		return nil, fmt.Errorf("relay: dial relay %x: %w", relayID, err)
+		err = fmt.Errorf("relay: dial relay %x: %w", relayID, err)
+		p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), 0, "failed", err)
+		return nil, err
 	}
-	return establishRelayConn(ctx, conn, relayID, target, false)
+	// Self-stamp (Mj1): the dialer signs its own originator stamp, so
+	// every hop can verify who the stream is from without trusting a
+	// bare PeerID in the payload. A signing failure degrades to an
+	// unstamped stream — the first hop then attributes it to its
+	// authenticated immediate peer (which is this dialer) and attests
+	// it onward, so the failure mode is safe attribution, never a
+	// forged one.
+	stamp, _ := p.originatorStamp(target)
+	rc, err := establishRelayConn(ctx, conn, relayID, target, false, stamp)
+	if err != nil {
+		p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), 0, "failed", err)
+		return nil, err
+	}
+	p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), time.Since(start), "ok", nil)
+	return rc, nil
+}
+
+// originatorStamp signs this node's self-stamp for target (Mj1): the
+// stamp proves the stream comes from this device, verifiable by any hop
+// under this device's PeerID (= its ed25519 public key).
+func (p *PoolImpl) originatorStamp(target core.PeerID) ([]byte, error) {
+	self, priv := p.store.Self()
+	if len(priv) == 0 {
+		return nil, errors.New("relay: no local private key to sign the originator stamp")
+	}
+	return SignOriginatorStamp(priv, self, target, self, time.Now()), nil
 }
 
 // DialViaAddr dials target via the relay at relayAddr, without any roster
@@ -135,8 +344,14 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 // path, false for general relayed connections — a non-member must never
 // be able to open an arbitrary relayed connection through this
 // primitive.
+//
+// The dialer self-stamps the establishment frame (Mj1), so the stream's
+// originator is verifiable end to end; DialViaAddrJoin passes no stamp
+// (the join marker takes the payload instead, and the first hop attests
+// the joiner onward).
 func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
-	return dialViaAddr(ctx, p.tr, relayAddr, target, false)
+	stamp, _ := p.originatorStamp(target)
+	return dialViaAddr(ctx, p.tr, relayAddr, target, false, stamp, core.PeerID{})
 }
 
 // DialViaAddrJoin is DialViaAddr for a first join through a relay: the
@@ -144,15 +359,22 @@ func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, ta
 // not-yet-member joiner. Admission itself is still decided by the
 // manager on the join code.
 func (p *PoolImpl) DialViaAddrJoin(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
-	return dialViaAddr(ctx, p.tr, relayAddr, target, true)
+	return dialViaAddr(ctx, p.tr, relayAddr, target, true, nil, core.PeerID{})
 }
 
-// dialViaAddr is DialViaAddr over an explicit transport.
-func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID, joinAttempt bool) (Conn, error) {
+// dialViaAddr is DialViaAddr over an explicit transport. stamp, when
+// non-nil, is the dialer's self-signed originator stamp for the
+// establishment frame (Mj1); nil sends the frame unstamped (the join
+// path, where the join marker takes the payload). expectRelay, when
+// non-zero, is the relay PeerID the dialer expects: the dial passes
+// it to the transport, so the relay's TLS certificate must carry it
+// (I4, legacy 7 — a bundle names its relay). Zero learns the relay's
+// identity from its certificate, as before.
+func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID, joinAttempt bool, stamp []byte, expectRelay core.PeerID) (Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
-	conn, err := tr.Dial(ctx, core.PeerID{}, []netip.AddrPort{relayAddr})
+	conn, err := tr.Dial(ctx, expectRelay, []netip.AddrPort{relayAddr})
 	if err != nil {
 		return nil, fmt.Errorf("relay: dial relay %s: %w", relayAddr, err)
 	}
@@ -161,7 +383,7 @@ func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, ta
 		conn.Close()
 		return nil, fmt.Errorf("relay: relay %s has no identity: %w", relayAddr, err)
 	}
-	return establishRelayConn(ctx, conn, relayID, target, joinAttempt)
+	return establishRelayConn(ctx, conn, relayID, target, joinAttempt, stamp)
 }
 
 // establishRelayConn opens a 0x05 stream on an already-dialed connection
@@ -173,7 +395,15 @@ func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, ta
 // (relayJoinMarker, see roster_sync.go): the first relay hop admits a
 // requester that is not (yet) a roster member for a join stream only.
 // The join path passes true; every other caller passes false.
-func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, target core.PeerID, joinAttempt bool) (Conn, error) {
+//
+// stamp, when non-nil, is the dialer's self-signed originator stamp for
+// the establishment frame (Mj1, see stamp.go): the first hop verifies it
+// and every later hop forwards it verbatim, so the terminating node
+// learns a verified originator. Nil sends the frame unstamped — the
+// first hop then attributes the stream to its authenticated immediate
+// peer and attests it onward itself. The join path passes nil (the join
+// marker takes the payload instead).
+func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, target core.PeerID, joinAttempt bool, stamp []byte) (Conn, error) {
 	stream, err := conn.OpenStream(transport.StreamRelay)
 	if err != nil {
 		conn.Close()
@@ -184,12 +414,16 @@ func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, tar
 		stream.Close()
 		return nil, fmt.Errorf("relay: write stream kind: %w", err)
 	}
-	// Establishment frame: empty payload for a member (the originator
-	// is the immediate peer); the join marker for a first-join
-	// attempt, consumed by the first relay hop (see Forwarder.Handle).
+	// Establishment frame: a self-signed originator stamp for a
+	// member (the originator is the immediate peer); the join marker
+	// for a first-join attempt, consumed by the first relay hop (see
+	// Forwarder.Handle); empty otherwise (the first hop attributes
+	// the stream to its authenticated peer and attests it onward).
 	var payload []byte
 	if joinAttempt {
 		payload = []byte{relayJoinMarker}
+	} else if stamp != nil {
+		payload = stamp
 	}
 	if err := WriteFrame(stream, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...), Payload: payload}); err != nil {
 		conn.Close()
@@ -290,6 +524,22 @@ func (c *relayConn) AcceptStream(ctx context.Context) (Stream, error) {
 
 func (c *relayConn) PeerID() (core.PeerID, error) { return c.target, nil }
 
+// SendDatagram is not available on a relayed connection: a relayConn
+// carries exactly one 0x05 stream, and datagrams have no frame type
+// on the relay protocol in I4 (that would be a relay-protocol
+// extension, M6 territory). Callers that need datagrams must use a
+// direct connection; returning an explicit error here is better
+// than silently dropping the datagram. Direct conns (connAdapter)
+// forward to transport.Conn.
+func (c *relayConn) SendDatagram([]byte) error {
+	return errors.New("relay: datagrams are not available over a relayed connection in I4; use a direct connection")
+}
+
+// ReceiveDatagram mirrors SendDatagram: unavailable over relay.
+func (c *relayConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return nil, errors.New("relay: datagrams are not available over a relayed connection in I4; use a direct connection")
+}
+
 func (c *relayConn) Paths() []core.Path {
 	return []core.Path{{
 		ID:    "relay:" + hex.EncodeToString(c.relay[:4]),
@@ -375,3 +625,88 @@ func (f *frameStream) SetWriteDeadline(t time.Time) error {
 
 // Ensure PoolImpl satisfies Pool.
 var _ Pool = (*PoolImpl)(nil)
+
+// DialTransit dials target through a chain of relays (R132, Peer
+// Transit): relays[0] is dialed first, each further relay is reached
+// through a transit hop on the connection so far, and the final hop
+// targets target. With one relay this is exactly DialVia; with zero
+// relays it is an error (use a direct dial instead).
+//
+// The chain is capped by the connection config's MaxHops (R126);
+// TransitAllowed=false refuses outright. A hop that fails aborts the
+// whole dial — there is no partial chain to hand back — and the error
+// names the hop that failed.
+func (p *PoolImpl) DialTransit(ctx context.Context, relays []core.PeerID, target core.PeerID) (Conn, error) {
+	cfg := p.ConnectionConfig()
+	if !cfg.TransitAllowed {
+		return nil, errors.New("relay: transit is disabled by the connection config")
+	}
+	if len(relays) == 0 {
+		return nil, errors.New("relay: transit needs at least one relay")
+	}
+	if len(relays) > cfg.MaxHopsEffective() {
+		return nil, fmt.Errorf("relay: transit chain of %d relays exceeds max hops %d", len(relays), cfg.MaxHopsEffective())
+	}
+	// First hop: dial relays[0], targeting relays[1] (or the target
+	// when there is only one relay).
+	next := target
+	if len(relays) > 1 {
+		next = relays[1]
+	}
+	conn, err := p.DialVia(relays[0], next)
+	if err != nil {
+		return nil, fmt.Errorf("relay: transit hop 1 via %x: %w", relays[0], err)
+	}
+	// Further hops: each is a transit hop on the connection so far.
+	for i := 1; i < len(relays); i++ {
+		hopTarget := target
+		if i+1 < len(relays) {
+			hopTarget = relays[i+1]
+		}
+		conn, err = transitHop(ctx, conn, hopTarget)
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("relay: transit hop %d via %x: %w", i+1, relays[i], err)
+		}
+	}
+	return conn, nil
+}
+
+// transitHop turns an established relayed connection (whose far end is
+// a relay) into one reaching target: it opens a 0x05 stream on the
+// connection, writes the transit kind byte plus an establishment frame
+// for target, and waits for the far relay's ack. The far relay's
+// control endpoint (kind 0x05) forwards the stream on to target, so
+// the returned Conn behaves exactly like a DialVia Conn — one logical
+// stream, framed — with one more relay in the chain.
+func transitHop(ctx context.Context, conn Conn, target core.PeerID) (Conn, error) {
+	stream, err := conn.OpenStream(transport.StreamRelay)
+	if err != nil {
+		return nil, fmt.Errorf("relay: transit open stream: %w", err)
+	}
+	if err := WriteKind(stream, byte(transport.StreamRelay)); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("relay: transit write kind: %w", err)
+	}
+	fr := &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...)}
+	if err := WriteFrame(stream, fr); err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("relay: transit write establishment frame: %w", err)
+	}
+	setReadDeadline(stream, time.Now().Add(dialTimeout))
+	_, err = ReadStatusFrame(stream)
+	clearReadDeadline(stream)
+	if err != nil {
+		stream.Close()
+		return nil, fmt.Errorf("relay: transit target %x refused: %w", target, err)
+	}
+	// The stream just established is the new relayed connection's
+	// single stream; wrap it so OpenStream hands out framed streams
+	// to target. conn is the underlying (previous-hop) connection.
+	rc, ok := conn.(*relayConn)
+	if !ok {
+		stream.Close()
+		return nil, errors.New("relay: transit needs a relayed connection")
+	}
+	return &relayConn{conn: rc.conn, stream: stream, relay: rc.relay, target: target}, nil
+}

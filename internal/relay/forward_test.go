@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
@@ -88,23 +89,21 @@ func (e *captureEndpoint) ServeRelay(ctx context.Context, from core.PeerID, r io
 	return nil
 }
 
-// TestForwarderIgnoresForgedOriginatorFromMember (Mj1): a member that
-// is NOT a relay stamps another member's PeerID into the
-// establishment frame — the Forwarder must resolve the originator to
-// the authenticated requester, not the stamp.
+// TestForwarderIgnoresForgedOriginatorFromMember (Mj1): a member stamps
+// another member's PeerID into the establishment frame as a bare 32-byte
+// stamp — the Forwarder must resolve the originator to the authenticated
+// requester, not the stamp.
 //
-// NOTE (honest boundary, review-2 N1): this test proves the gate
-// logic with synthetic caps only — setupRelayNet gives the forger
-// empty Caps, which never happens in production (DefaultCaps gives
-// every member relay=1). In production today any member's forged
-// stamp is still believed; Mj1 stays open until the I4
-// verifiable-stamp protocol lands. Do not read this test as proof
-// that impersonation is closed.
+// Since I4 the bare stamp is never believed from anyone (not even a
+// relay): only a verifiable signed stamp is. The forger here carries
+// production DefaultCaps (relay=1, as every member does), so this test
+// is the production-default case the old synthetic-caps version of it
+// could not prove.
 func TestForwarderIgnoresForgedOriginatorFromMember(t *testing.T) {
 	n := setupRelayNet(t)
 	relay2ID := n.devs["relay2"].PeerID
-	// The forger is the target device: a roster member with no relay
-	// capability (Caps is empty in setupRelayNet).
+	// The forger is the target device: a roster member with production
+	// DefaultCaps (relay=1, like every member).
 	forger := n.devs["target"]
 	forged := n.devs["requester"].PeerID
 
@@ -150,11 +149,13 @@ func TestForwarderIgnoresForgedOriginatorFromMember(t *testing.T) {
 	}
 }
 
-// TestForwarderTrustsStampFromRelay (Mj1 boundary): the same 32-byte
-// stamp IS believed when the immediate peer is a relay — that is how
-// a multi-hop originator (and a first join via relay) reaches the
-// terminating node. The requester here is relay-capable.
-func TestForwarderTrustsStampFromRelay(t *testing.T) {
+// TestForwarderTrustsSignedStampFromRelay (Mj1): a relay-attested stamp
+// IS believed — that is how a multi-hop originator (and a first join via
+// relay) reaches the terminating node. The attestation is a signature by
+// the relayer over (target, originator), verifiable under the relayer's
+// key; a bare 32-byte stamp from the same peer is not (see
+// TestForwarderIgnoresForgedOriginatorFromMember).
+func TestForwarderTrustsSignedStampFromRelay(t *testing.T) {
 	n := setupRelayNet(t)
 	relay2ID := n.devs["relay2"].PeerID
 	relayer := n.devs["requester"] // Caps relay=1 in setupRelayNet
@@ -172,9 +173,13 @@ func TestForwarderTrustsStampFromRelay(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- fwd.Handle(context.Background(), conn, &fakeStream{Conn: serverEnd}) }()
 
+	// Relay attestation: the relayer signs (target, stamped) with its
+	// own key. The forwarder verifies the signature and the relayer's
+	// roster membership, then believes the attested originator.
+	attested := SignOriginatorStamp(n.requester.priv, relayer.PeerID, relay2ID, stamped, time.Now())
 	if err := WriteFrame(clientEnd, &nexusv1.RelayFrame{
 		TargetPeerId: append([]byte(nil), relay2ID[:]...),
-		Payload:      append([]byte(nil), stamped[:]...),
+		Payload:      attested,
 	}); err != nil {
 		t.Fatalf("write establishment frame: %v", err)
 	}
@@ -184,7 +189,7 @@ func TestForwarderTrustsStampFromRelay(t *testing.T) {
 	select {
 	case from := <-ep.ch:
 		if from != stamped {
-			t.Fatalf("endpoint got originator %x, want the relay-stamped %x", from, stamped)
+			t.Fatalf("endpoint got originator %x, want the relay-attested %x", from, stamped)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("endpoint never served the relayed stream")
@@ -193,6 +198,107 @@ func TestForwarderTrustsStampFromRelay(t *testing.T) {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("Handle: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle did not return")
+	}
+}
+
+// TestForwarderRejectsForgedSignedStamp (Mj1): a member presents a
+// stamp-sized payload claiming another member as originator, but the
+// signature does not verify under the claimed signer — the stream is
+// refused outright (fail-closed), and the endpoint never sees it.
+func TestForwarderRejectsForgedSignedStamp(t *testing.T) {
+	n := setupRelayNet(t)
+	relay2ID := n.devs["relay2"].PeerID
+	forger := n.devs["target"] // production DefaultCaps member
+	victim := n.devs["requester"].PeerID
+
+	store := rosterStore(t, n.relay2.self, n.relay2.priv, n.root,
+		n.devs["requester"], n.devs["relay1"], n.devs["relay2"], n.devs["target"])
+	ep := &captureEndpoint{ch: make(chan core.PeerID, 1)}
+	fwd := &Forwarder{Self: n.devs["relay2"].PeerID, Store: store, Endpoint: ep}
+	conn := newFakeConn(n.devs["relay2"].PeerID, forger.PeerID)
+
+	clientEnd, serverEnd := net.Pipe()
+	defer clientEnd.Close()
+	defer serverEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- fwd.Handle(context.Background(), conn, &fakeStream{Conn: serverEnd}) }()
+
+	// Forgery: a stamp claiming the victim as originator, signed by
+	// the FORGER's key but naming the victim as signer — the signature
+	// cannot verify under the victim's key.
+	forged := make([]byte, stampLen)
+	forged[0] = stampVersion
+	copy(forged[1:33], victim[:])
+	var ts [8]byte
+	binary.BigEndian.PutUint64(ts[:], uint64(time.Now().Unix()))
+	copy(forged[33:41], ts[:])
+	copy(forged[105:137], victim[:])
+	// Signature bytes (41:105) are zero: they cannot verify.
+	if err := WriteFrame(clientEnd, &nexusv1.RelayFrame{
+		TargetPeerId: append([]byte(nil), relay2ID[:]...),
+		Payload:      forged,
+	}); err != nil {
+		t.Fatalf("write establishment frame: %v", err)
+	}
+	if _, err := ReadStatusFrame(clientEnd); err == nil {
+		t.Fatal("expected a forged stamp to be refused")
+	} else if !strings.Contains(err.Error(), "stamp") {
+		t.Fatalf("refusal should mention the stamp, got: %v", err)
+	}
+	select {
+	case from := <-ep.ch:
+		t.Fatalf("endpoint served a forged stream as %x", from)
+	case <-time.After(200 * time.Millisecond):
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Handle should report the refusal")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle did not return")
+	}
+}
+
+// TestForwarderRejectsStaleStamp (Mj1): a stamp with a valid signature
+// but a timestamp far outside the skew window is refused — a captured
+// stamp does not stay usable.
+func TestForwarderRejectsStaleStamp(t *testing.T) {
+	n := setupRelayNet(t)
+	relay2ID := n.devs["relay2"].PeerID
+	requester := n.devs["requester"]
+
+	store := rosterStore(t, n.relay2.self, n.relay2.priv, n.root,
+		n.devs["requester"], n.devs["relay1"], n.devs["relay2"], n.devs["target"])
+	ep := &captureEndpoint{ch: make(chan core.PeerID, 1)}
+	fwd := &Forwarder{Self: n.devs["relay2"].PeerID, Store: store, Endpoint: ep}
+	conn := newFakeConn(n.devs["relay2"].PeerID, requester.PeerID)
+
+	clientEnd, serverEnd := net.Pipe()
+	defer clientEnd.Close()
+	defer serverEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- fwd.Handle(context.Background(), conn, &fakeStream{Conn: serverEnd}) }()
+
+	stale := SignOriginatorStamp(n.requester.priv, requester.PeerID, relay2ID, requester.PeerID, time.Now().Add(-10*time.Minute))
+	if err := WriteFrame(clientEnd, &nexusv1.RelayFrame{
+		TargetPeerId: append([]byte(nil), relay2ID[:]...),
+		Payload:      stale,
+	}); err != nil {
+		t.Fatalf("write establishment frame: %v", err)
+	}
+	if _, err := ReadStatusFrame(clientEnd); err == nil {
+		t.Fatal("expected a stale stamp to be refused")
+	} else if !strings.Contains(err.Error(), "stamp") {
+		t.Fatalf("refusal should mention the stamp, got: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Handle should report the refusal")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Handle did not return")

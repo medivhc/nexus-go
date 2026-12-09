@@ -43,7 +43,13 @@ type Stream interface {
 // transport.Conn in shape, except the stream type is relay.Stream and the
 // authenticated peer identity is exposed directly as PeerID (parsed from
 // the TLS peer certificate: D4, certificate public key == PeerID).
-// Datagrams are intentionally absent: relayed datagrams are post-I1.
+// Datagrams (I4, R102/R111): QUIC datagrams (RFC 9221) are exposed
+// here so M5's UDP-over-exit path can use them; the transport already
+// had them (Send/ReceiveDatagram on transport.Conn), relay just did
+// not surface them. The framed-stream UDP service path
+// (ServiceDispatcher.pumpUDP) stays the default: datagrams are
+// unordered/unreliable, so a caller that needs packet boundaries
+// with delivery guarantees keeps using streams.
 type Conn interface {
 	OpenStream(kind transport.StreamKind) (Stream, error)
 	AcceptStream(ctx context.Context) (Stream, error)
@@ -51,6 +57,10 @@ type Conn interface {
 	PeerID() (core.PeerID, error)
 	// Paths returns the usable paths on this connection.
 	Paths() []core.Path
+	// SendDatagram sends one QUIC datagram (RFC 9221) to the peer.
+	SendDatagram([]byte) error
+	// ReceiveDatagram receives one QUIC datagram from the peer.
+	ReceiveDatagram(ctx context.Context) ([]byte, error)
 	Close() error
 }
 

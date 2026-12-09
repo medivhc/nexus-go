@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { ExplainRouteRequest, ExplainRouteResponse, ListRulesRequest, ListRulesResponse, SetRuleRequest, SetRuleResponse, SimulateRequest, SimulateResponse } from "./routing_pb.js";
+import { ExplainRouteRequest, ExplainRouteResponse, ListPathsRequest, ListPathsResponse, ListRelaysRequest, ListRelaysResponse, ListRulesRequest, ListRulesResponse, RollbackPolicyRequest, RollbackPolicyResponse, SetRuleRequest, SetRuleResponse, SimulateRequest, SimulateResponse } from "./routing_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -56,6 +56,42 @@ export const RoutingService = {
       name: "Simulate",
       I: SimulateRequest,
       O: SimulateResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * ListPaths returns this node's paths to roster devices (I4, P1).
+     *
+     * @generated from rpc nexus.v1.RoutingService.ListPaths
+     */
+    listPaths: {
+      name: "ListPaths",
+      I: ListPathsRequest,
+      O: ListPathsResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * ListRelays returns the relay pool with last probe results (I4, P2).
+     *
+     * @generated from rpc nexus.v1.RoutingService.ListRelays
+     */
+    listRelays: {
+      name: "ListRelays",
+      I: ListRelaysRequest,
+      O: ListRelaysResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * RollbackPolicy restores a previous policy version (R125). The
+     * version is a SetRuleResponse version (or a version listed by the
+     * daemon's policy history); the response carries the version the
+     * daemon is on after the rollback.
+     *
+     * @generated from rpc nexus.v1.RoutingService.RollbackPolicy
+     */
+    rollbackPolicy: {
+      name: "RollbackPolicy",
+      I: RollbackPolicyRequest,
+      O: RollbackPolicyResponse,
       kind: MethodKind.Unary,
     },
   }

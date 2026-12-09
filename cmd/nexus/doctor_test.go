@@ -45,6 +45,8 @@ func captureStdout(t *testing.T, f func()) string {
 type fakeDoctorService struct {
 	events        []*nexusv1.CheckEvent
 	includeRemote *bool
+	// remotePeer records the peer a RunRemoteChecks request named.
+	remotePeer *string
 }
 
 func (f *fakeDoctorService) RunChecks(_ context.Context, req *connect.Request[nexusv1.RunChecksRequest], stream *connect.ServerStream[nexusv1.RunChecksResponse]) error {
@@ -53,6 +55,20 @@ func (f *fakeDoctorService) RunChecks(_ context.Context, req *connect.Request[ne
 	}
 	for _, ev := range f.events {
 		if err := stream.Send(&nexusv1.RunChecksResponse{Check: ev}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RunRemoteChecks streams the same canned events: the CLI path is
+// identical for local and remote runs, only the RPC differs.
+func (f *fakeDoctorService) RunRemoteChecks(_ context.Context, req *connect.Request[nexusv1.RunRemoteChecksRequest], stream *connect.ServerStream[nexusv1.RunRemoteChecksResponse]) error {
+	if f.remotePeer != nil {
+		*f.remotePeer = req.Msg.GetPeer()
+	}
+	for _, ev := range f.events {
+		if err := stream.Send(&nexusv1.RunRemoteChecksResponse{Check: ev}); err != nil {
 			return err
 		}
 	}
@@ -272,8 +288,27 @@ func TestDoctorIncludeRemoteFlag(t *testing.T) {
 	}
 }
 
-// TestDoctorUnknownStatus: a status outside pass|warn|fail is a
-// failure with an upgrade hint, not a silent pass.
+// TestDoctorDeviceFlag (P4): --device routes to RunRemoteChecks with
+// the peer name, and the streamed events render exactly like a local
+// run.
+func TestDoctorDeviceFlag(t *testing.T) {
+	var gotPeer string
+	svc := &fakeDoctorService{events: []*nexusv1.CheckEvent{
+		fakeEvent("listener", "pass", "listening on 10.144.144.4:4433", ""),
+	}, remotePeer: &gotPeer}
+	startFakeDoctorHome(t, svc)
+	var runErr error
+	out := captureStdout(t, func() { runErr = runDoctor([]string{"--device", "xc"}) })
+	if runErr != nil {
+		t.Fatalf("runDoctor --device xc: %v", runErr)
+	}
+	if gotPeer != "xc" {
+		t.Fatalf("RunRemoteChecks saw peer %q, want \"xc\"", gotPeer)
+	}
+	if !strings.Contains(out, "✓ listener") || !strings.Contains(out, "10.144.144.4:4433") {
+		t.Fatalf("output %q, want the remote check rendered", out)
+	}
+}
 func TestDoctorUnknownStatus(t *testing.T) {
 	startFakeDoctorHome(t, &fakeDoctorService{events: []*nexusv1.CheckEvent{
 		fakeEvent("weird", "bogus", "something odd", ""),

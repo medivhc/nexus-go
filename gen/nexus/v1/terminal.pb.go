@@ -306,11 +306,20 @@ func (x *ExecRequest) GetTimeoutMs() int64 {
 }
 
 type ExecResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Stdout        []byte                 `protobuf:"bytes,1,opt,name=stdout,proto3" json:"stdout,omitempty"`
-	Stderr        []byte                 `protobuf:"bytes,2,opt,name=stderr,proto3" json:"stderr,omitempty"`
-	ExitCode      int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
-	Json          string                 `protobuf:"bytes,4,opt,name=json,proto3" json:"json,omitempty"` // structured JSON output (R19)
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Stdout   []byte                 `protobuf:"bytes,1,opt,name=stdout,proto3" json:"stdout,omitempty"`
+	Stderr   []byte                 `protobuf:"bytes,2,opt,name=stderr,proto3" json:"stderr,omitempty"`
+	ExitCode int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Json     string                 `protobuf:"bytes,4,opt,name=json,proto3" json:"json,omitempty"` // structured JSON output (R19)
+	// done, when true, marks the last message of an ExecStream: the
+	// exit_code/timeout/truncated/json on it are final. Earlier
+	// messages carry only stdout/stderr. Unary Exec always sends a
+	// single message with done unset (its result is final by shape).
+	// (Numbering note: the M9 proposal sketch had done=4, but json
+	// already occupies 4 in the frozen proto — new fields only append.)
+	Done          bool `protobuf:"varint,5,opt,name=done,proto3" json:"done,omitempty"`
+	Timeout       bool `protobuf:"varint,6,opt,name=timeout,proto3" json:"timeout,omitempty"`
+	Truncated     bool `protobuf:"varint,7,opt,name=truncated,proto3" json:"truncated,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -373,6 +382,286 @@ func (x *ExecResponse) GetJson() string {
 	return ""
 }
 
+func (x *ExecResponse) GetDone() bool {
+	if x != nil {
+		return x.Done
+	}
+	return false
+}
+
+func (x *ExecResponse) GetTimeout() bool {
+	if x != nil {
+		return x.Timeout
+	}
+	return false
+}
+
+func (x *ExecResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+// ExecStreamRequest mirrors ExecRequest field-for-field (same
+// numbers): a separate message so ExecStream does not reuse Exec's
+// request type (buf lint RPC_REQUEST_RESPONSE_UNIQUE).
+type ExecStreamRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Device        string                 `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
+	Argv          []string               `protobuf:"bytes,2,rep,name=argv,proto3" json:"argv,omitempty"`
+	Env           map[string]string      `protobuf:"bytes,3,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	TimeoutMs     int64                  `protobuf:"varint,4,opt,name=timeout_ms,json=timeoutMs,proto3" json:"timeout_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExecStreamRequest) Reset() {
+	*x = ExecStreamRequest{}
+	mi := &file_nexus_v1_terminal_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExecStreamRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExecStreamRequest) ProtoMessage() {}
+
+func (x *ExecStreamRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_terminal_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExecStreamRequest.ProtoReflect.Descriptor instead.
+func (*ExecStreamRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ExecStreamRequest) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *ExecStreamRequest) GetArgv() []string {
+	if x != nil {
+		return x.Argv
+	}
+	return nil
+}
+
+func (x *ExecStreamRequest) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *ExecStreamRequest) GetTimeoutMs() int64 {
+	if x != nil {
+		return x.TimeoutMs
+	}
+	return 0
+}
+
+// ExecStreamResponse mirrors ExecResponse field-for-field (same
+// numbers): a separate message so ExecStream does not reuse Exec's
+// response type. done=true marks the last message of a stream;
+// earlier messages carry only stdout/stderr.
+type ExecStreamResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Stdout        []byte                 `protobuf:"bytes,1,opt,name=stdout,proto3" json:"stdout,omitempty"`
+	Stderr        []byte                 `protobuf:"bytes,2,opt,name=stderr,proto3" json:"stderr,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,3,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	Json          string                 `protobuf:"bytes,4,opt,name=json,proto3" json:"json,omitempty"` // structured JSON output (R19)
+	Done          bool                   `protobuf:"varint,5,opt,name=done,proto3" json:"done,omitempty"`
+	Timeout       bool                   `protobuf:"varint,6,opt,name=timeout,proto3" json:"timeout,omitempty"`
+	Truncated     bool                   `protobuf:"varint,7,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExecStreamResponse) Reset() {
+	*x = ExecStreamResponse{}
+	mi := &file_nexus_v1_terminal_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExecStreamResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExecStreamResponse) ProtoMessage() {}
+
+func (x *ExecStreamResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_terminal_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExecStreamResponse.ProtoReflect.Descriptor instead.
+func (*ExecStreamResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ExecStreamResponse) GetStdout() []byte {
+	if x != nil {
+		return x.Stdout
+	}
+	return nil
+}
+
+func (x *ExecStreamResponse) GetStderr() []byte {
+	if x != nil {
+		return x.Stderr
+	}
+	return nil
+}
+
+func (x *ExecStreamResponse) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
+func (x *ExecStreamResponse) GetJson() string {
+	if x != nil {
+		return x.Json
+	}
+	return ""
+}
+
+func (x *ExecStreamResponse) GetDone() bool {
+	if x != nil {
+		return x.Done
+	}
+	return false
+}
+
+func (x *ExecStreamResponse) GetTimeout() bool {
+	if x != nil {
+		return x.Timeout
+	}
+	return false
+}
+
+func (x *ExecStreamResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+type CloseSessionRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// kill, when true, kills the session process group (SIGKILL).
+	// When false, hangs up gracefully (SIGHUP via the pty master);
+	// a process that ignores SIGHUP keeps running — retry with
+	// kill=true.
+	Kill          bool `protobuf:"varint,2,opt,name=kill,proto3" json:"kill,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseSessionRequest) Reset() {
+	*x = CloseSessionRequest{}
+	mi := &file_nexus_v1_terminal_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseSessionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseSessionRequest) ProtoMessage() {}
+
+func (x *CloseSessionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_terminal_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseSessionRequest.ProtoReflect.Descriptor instead.
+func (*CloseSessionRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *CloseSessionRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *CloseSessionRequest) GetKill() bool {
+	if x != nil {
+		return x.Kill
+	}
+	return false
+}
+
+type CloseSessionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseSessionResponse) Reset() {
+	*x = CloseSessionResponse{}
+	mi := &file_nexus_v1_terminal_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseSessionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseSessionResponse) ProtoMessage() {}
+
+func (x *CloseSessionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_terminal_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseSessionResponse.ProtoReflect.Descriptor instead.
+func (*CloseSessionResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{9}
+}
+
 type ResizeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -384,7 +673,7 @@ type ResizeRequest struct {
 
 func (x *ResizeRequest) Reset() {
 	*x = ResizeRequest{}
-	mi := &file_nexus_v1_terminal_proto_msgTypes[6]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -396,7 +685,7 @@ func (x *ResizeRequest) String() string {
 func (*ResizeRequest) ProtoMessage() {}
 
 func (x *ResizeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_terminal_proto_msgTypes[6]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -409,7 +698,7 @@ func (x *ResizeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizeRequest.ProtoReflect.Descriptor instead.
 func (*ResizeRequest) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{6}
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ResizeRequest) GetSessionId() string {
@@ -441,7 +730,7 @@ type ResizeResponse struct {
 
 func (x *ResizeResponse) Reset() {
 	*x = ResizeResponse{}
-	mi := &file_nexus_v1_terminal_proto_msgTypes[7]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -453,7 +742,7 @@ func (x *ResizeResponse) String() string {
 func (*ResizeResponse) ProtoMessage() {}
 
 func (x *ResizeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_terminal_proto_msgTypes[7]
+	mi := &file_nexus_v1_terminal_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -466,7 +755,7 @@ func (x *ResizeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizeResponse.ProtoReflect.Descriptor instead.
 func (*ResizeResponse) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{7}
+	return file_nexus_v1_terminal_proto_rawDescGZIP(), []int{11}
 }
 
 var File_nexus_v1_terminal_proto protoreflect.FileDescriptor
@@ -497,22 +786,50 @@ const file_nexus_v1_terminal_proto_rawDesc = "" +
 	"timeout_ms\x18\x04 \x01(\x03R\ttimeoutMs\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"o\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xbb\x01\n" +
 	"\fExecResponse\x12\x16\n" +
 	"\x06stdout\x18\x01 \x01(\fR\x06stdout\x12\x16\n" +
 	"\x06stderr\x18\x02 \x01(\fR\x06stderr\x12\x1b\n" +
 	"\texit_code\x18\x03 \x01(\x05R\bexitCode\x12\x12\n" +
-	"\x04json\x18\x04 \x01(\tR\x04json\"V\n" +
+	"\x04json\x18\x04 \x01(\tR\x04json\x12\x12\n" +
+	"\x04done\x18\x05 \x01(\bR\x04done\x12\x18\n" +
+	"\atimeout\x18\x06 \x01(\bR\atimeout\x12\x1c\n" +
+	"\ttruncated\x18\a \x01(\bR\ttruncated\"\xce\x01\n" +
+	"\x11ExecStreamRequest\x12\x16\n" +
+	"\x06device\x18\x01 \x01(\tR\x06device\x12\x12\n" +
+	"\x04argv\x18\x02 \x03(\tR\x04argv\x126\n" +
+	"\x03env\x18\x03 \x03(\v2$.nexus.v1.ExecStreamRequest.EnvEntryR\x03env\x12\x1d\n" +
+	"\n" +
+	"timeout_ms\x18\x04 \x01(\x03R\ttimeoutMs\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc1\x01\n" +
+	"\x12ExecStreamResponse\x12\x16\n" +
+	"\x06stdout\x18\x01 \x01(\fR\x06stdout\x12\x16\n" +
+	"\x06stderr\x18\x02 \x01(\fR\x06stderr\x12\x1b\n" +
+	"\texit_code\x18\x03 \x01(\x05R\bexitCode\x12\x12\n" +
+	"\x04json\x18\x04 \x01(\tR\x04json\x12\x12\n" +
+	"\x04done\x18\x05 \x01(\bR\x04done\x12\x18\n" +
+	"\atimeout\x18\x06 \x01(\bR\atimeout\x12\x1c\n" +
+	"\ttruncated\x18\a \x01(\bR\ttruncated\"H\n" +
+	"\x13CloseSessionRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
+	"\x04kill\x18\x02 \x01(\bR\x04kill\"\x16\n" +
+	"\x14CloseSessionResponse\"V\n" +
 	"\rResizeRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04cols\x18\x02 \x01(\x05R\x04cols\x12\x12\n" +
 	"\x04rows\x18\x03 \x01(\x05R\x04rows\"\x10\n" +
-	"\x0eResizeResponse2\x92\x02\n" +
+	"\x0eResizeResponse2\xac\x03\n" +
 	"\x0fTerminalService\x12J\n" +
 	"\vOpenSession\x12\x1c.nexus.v1.OpenSessionRequest\x1a\x1d.nexus.v1.OpenSessionResponse\x12?\n" +
 	"\x06Attach\x12\x17.nexus.v1.AttachRequest\x1a\x18.nexus.v1.AttachResponse(\x010\x01\x125\n" +
-	"\x04Exec\x12\x15.nexus.v1.ExecRequest\x1a\x16.nexus.v1.ExecResponse\x12;\n" +
+	"\x04Exec\x12\x15.nexus.v1.ExecRequest\x1a\x16.nexus.v1.ExecResponse\x12I\n" +
+	"\n" +
+	"ExecStream\x12\x1b.nexus.v1.ExecStreamRequest\x1a\x1c.nexus.v1.ExecStreamResponse0\x01\x12M\n" +
+	"\fCloseSession\x12\x1d.nexus.v1.CloseSessionRequest\x1a\x1e.nexus.v1.CloseSessionResponse\x12;\n" +
 	"\x06Resize\x12\x17.nexus.v1.ResizeRequest\x1a\x18.nexus.v1.ResizeResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
 
 var (
@@ -527,33 +844,43 @@ func file_nexus_v1_terminal_proto_rawDescGZIP() []byte {
 	return file_nexus_v1_terminal_proto_rawDescData
 }
 
-var file_nexus_v1_terminal_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_nexus_v1_terminal_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_nexus_v1_terminal_proto_goTypes = []any{
-	(*OpenSessionRequest)(nil),  // 0: nexus.v1.OpenSessionRequest
-	(*OpenSessionResponse)(nil), // 1: nexus.v1.OpenSessionResponse
-	(*AttachRequest)(nil),       // 2: nexus.v1.AttachRequest
-	(*AttachResponse)(nil),      // 3: nexus.v1.AttachResponse
-	(*ExecRequest)(nil),         // 4: nexus.v1.ExecRequest
-	(*ExecResponse)(nil),        // 5: nexus.v1.ExecResponse
-	(*ResizeRequest)(nil),       // 6: nexus.v1.ResizeRequest
-	(*ResizeResponse)(nil),      // 7: nexus.v1.ResizeResponse
-	nil,                         // 8: nexus.v1.ExecRequest.EnvEntry
+	(*OpenSessionRequest)(nil),   // 0: nexus.v1.OpenSessionRequest
+	(*OpenSessionResponse)(nil),  // 1: nexus.v1.OpenSessionResponse
+	(*AttachRequest)(nil),        // 2: nexus.v1.AttachRequest
+	(*AttachResponse)(nil),       // 3: nexus.v1.AttachResponse
+	(*ExecRequest)(nil),          // 4: nexus.v1.ExecRequest
+	(*ExecResponse)(nil),         // 5: nexus.v1.ExecResponse
+	(*ExecStreamRequest)(nil),    // 6: nexus.v1.ExecStreamRequest
+	(*ExecStreamResponse)(nil),   // 7: nexus.v1.ExecStreamResponse
+	(*CloseSessionRequest)(nil),  // 8: nexus.v1.CloseSessionRequest
+	(*CloseSessionResponse)(nil), // 9: nexus.v1.CloseSessionResponse
+	(*ResizeRequest)(nil),        // 10: nexus.v1.ResizeRequest
+	(*ResizeResponse)(nil),       // 11: nexus.v1.ResizeResponse
+	nil,                          // 12: nexus.v1.ExecRequest.EnvEntry
+	nil,                          // 13: nexus.v1.ExecStreamRequest.EnvEntry
 }
 var file_nexus_v1_terminal_proto_depIdxs = []int32{
-	8, // 0: nexus.v1.ExecRequest.env:type_name -> nexus.v1.ExecRequest.EnvEntry
-	0, // 1: nexus.v1.TerminalService.OpenSession:input_type -> nexus.v1.OpenSessionRequest
-	2, // 2: nexus.v1.TerminalService.Attach:input_type -> nexus.v1.AttachRequest
-	4, // 3: nexus.v1.TerminalService.Exec:input_type -> nexus.v1.ExecRequest
-	6, // 4: nexus.v1.TerminalService.Resize:input_type -> nexus.v1.ResizeRequest
-	1, // 5: nexus.v1.TerminalService.OpenSession:output_type -> nexus.v1.OpenSessionResponse
-	3, // 6: nexus.v1.TerminalService.Attach:output_type -> nexus.v1.AttachResponse
-	5, // 7: nexus.v1.TerminalService.Exec:output_type -> nexus.v1.ExecResponse
-	7, // 8: nexus.v1.TerminalService.Resize:output_type -> nexus.v1.ResizeResponse
-	5, // [5:9] is the sub-list for method output_type
-	1, // [1:5] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	12, // 0: nexus.v1.ExecRequest.env:type_name -> nexus.v1.ExecRequest.EnvEntry
+	13, // 1: nexus.v1.ExecStreamRequest.env:type_name -> nexus.v1.ExecStreamRequest.EnvEntry
+	0,  // 2: nexus.v1.TerminalService.OpenSession:input_type -> nexus.v1.OpenSessionRequest
+	2,  // 3: nexus.v1.TerminalService.Attach:input_type -> nexus.v1.AttachRequest
+	4,  // 4: nexus.v1.TerminalService.Exec:input_type -> nexus.v1.ExecRequest
+	6,  // 5: nexus.v1.TerminalService.ExecStream:input_type -> nexus.v1.ExecStreamRequest
+	8,  // 6: nexus.v1.TerminalService.CloseSession:input_type -> nexus.v1.CloseSessionRequest
+	10, // 7: nexus.v1.TerminalService.Resize:input_type -> nexus.v1.ResizeRequest
+	1,  // 8: nexus.v1.TerminalService.OpenSession:output_type -> nexus.v1.OpenSessionResponse
+	3,  // 9: nexus.v1.TerminalService.Attach:output_type -> nexus.v1.AttachResponse
+	5,  // 10: nexus.v1.TerminalService.Exec:output_type -> nexus.v1.ExecResponse
+	7,  // 11: nexus.v1.TerminalService.ExecStream:output_type -> nexus.v1.ExecStreamResponse
+	9,  // 12: nexus.v1.TerminalService.CloseSession:output_type -> nexus.v1.CloseSessionResponse
+	11, // 13: nexus.v1.TerminalService.Resize:output_type -> nexus.v1.ResizeResponse
+	8,  // [8:14] is the sub-list for method output_type
+	2,  // [2:8] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_nexus_v1_terminal_proto_init() }
@@ -567,7 +894,7 @@ func file_nexus_v1_terminal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nexus_v1_terminal_proto_rawDesc), len(file_nexus_v1_terminal_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

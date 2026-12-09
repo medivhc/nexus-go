@@ -307,23 +307,42 @@ func (n *NodeService) Invite(ctx context.Context, req *connect.Request[nexusv1.I
 	// (the daemon's advertised addresses, passed via WithJoiner, as
 	// fallback).
 	addrs := append([]string(nil), n.addrs...)
-	if devices, err := n.store.Roster(); err == nil {
-		for _, d := range devices {
-			if d.PeerID == self && len(d.Addrs) > 0 {
-				addrs = addrs[:0]
-				for _, a := range d.Addrs {
-					addrs = append(addrs, a.String())
-				}
-				break
+	devices, _ := n.store.Roster()
+	for _, d := range devices {
+		if d.PeerID == self && len(d.Addrs) > 0 {
+			addrs = addrs[:0]
+			for _, a := range d.Addrs {
+				addrs = append(addrs, a.String())
 			}
+			break
 		}
 	}
-	return connect.NewResponse(&nexusv1.InviteResponse{
+	resp := &nexusv1.InviteResponse{
 		Code:            code,
 		ManagerPeerId:   append([]byte(nil), self[:]...),
 		RootFingerprint: append([]byte(nil), root.Public...),
 		ManagerAddrs:    addrs,
-	}), nil
+	}
+	// Manager-recommended relay (I4, legacy 7): the same first
+	// relay-capable roster member `nexus invite` puts in the bundle.
+	// Empty when there is none — the joiner stays direct-only. The
+	// addresses are scored best-first against this manager's own
+	// (obs 2): the roster order may lead with a LAN address the
+	// joiner cannot reach, so the RPC returns the mesh address
+	// first and drops unusable ones instead of dumping Addrs raw.
+	if relayDev, ok := relay.SelectRelay(devices, self); ok {
+		resp.RelayPeerId = append([]byte(nil), relayDev.PeerID[:]...)
+		var selfAddrs []netip.AddrPort
+		for _, s := range addrs {
+			if ap, err := netip.ParseAddrPort(s); err == nil {
+				selfAddrs = append(selfAddrs, ap)
+			}
+		}
+		for _, a := range relay.SortAddrsForJoiner(relayDev.Addrs, selfAddrs) {
+			resp.RelayAddrs = append(resp.RelayAddrs, a.String())
+		}
+	}
+	return connect.NewResponse(resp), nil
 }
 
 // managerAddrs prefers the manager's current addresses from the local

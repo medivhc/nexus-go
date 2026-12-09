@@ -544,15 +544,57 @@ func (s *FileStore) RotateRoot() (RotateResult, error) {
 }
 
 // DeviceSigningBytes returns the canonical bytes a root signature covers
-// for a roster entry: a domain separator plus PeerID, name and version,
-// each length-prefixed so no two distinct entries collide.
+// for a roster entry: a domain separator plus PeerID, name, version,
+// candidate addresses (in order) and capabilities (sorted by key), each
+// length-prefixed so no two distinct entries collide.
+//
+// v2 (I4, N8): addresses and capabilities are covered. v1 covered PeerID,
+// name and version only, so a signed entry could have its addresses or
+// capabilities swapped without invalidating the signature — a roster
+// entry's addresses decide where peers dial, and its caps decide relay
+// candidacy, so both are security-relevant. Signatures made over the v1
+// bytes do not verify against v2 bytes (the domain separator changed):
+// every signer and verifier in the tree moved to v2 together
+// (JoinHandler, `nexus init`, NodeService.InitNetwork), and roster
+// entries are re-signed on every join, so no persisted signature needs
+// migration. A network whose manager still runs a v1 binary admits
+// entries its own members (v2) then refuse — upgrade the manager first.
 func DeviceSigningBytes(d core.Device) []byte {
 	var b bytes.Buffer
-	b.WriteString("nexus-go/roster-device/v1\x00")
+	b.WriteString("nexus-go/roster-device/v2\x00")
 	b.Write(d.PeerID[:])
 	writePrefixed(&b, []byte(d.Name))
 	writePrefixed(&b, []byte(d.Version))
+	// Candidate addresses, in order: the order is part of the entry
+	// (dial tries them in order), so reordering changes the bytes.
+	writeCount(&b, len(d.Addrs))
+	for _, a := range d.Addrs {
+		writePrefixed(&b, []byte(a.String()))
+	}
+	// Capabilities, sorted by key: map iteration order is random, so
+	// the canonical form must sort, or the same entry would sign
+	// differently on every call.
+	keys := make([]string, 0, len(d.Caps))
+	for k := range d.Caps {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	writeCount(&b, len(keys))
+	for _, k := range keys {
+		writePrefixed(&b, []byte(k))
+		writePrefixed(&b, []byte(d.Caps[k]))
+	}
 	return b.Bytes()
+}
+
+// writeCount writes n as a 4-byte big-endian count prefix.
+func writeCount(b *bytes.Buffer, n int) {
+	var c [4]byte
+	c[0] = byte(n >> 24)
+	c[1] = byte(n >> 16)
+	c[2] = byte(n >> 8)
+	c[3] = byte(n)
+	b.Write(c[:])
 }
 
 // SignDevice signs a roster entry with the root private key. Only the

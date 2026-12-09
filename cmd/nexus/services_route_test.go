@@ -1,17 +1,34 @@
 package main
 
 import (
+	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/routing"
 )
+
+// listenTCP opens a loopback TCP listener on an ephemeral port and
+// returns its port; the listener stays open until the test ends.
+// Publish refuses a port nothing listens on (legacy 15), so tests
+// that publish through the CLI must hold one open.
+func listenTCP(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().(*net.TCPAddr).Port
+}
 
 // testControlServer builds a routing Engine (self named
 // "xc-pc-linux") and mounts the M5 handlers on a real control.Server
@@ -74,12 +91,13 @@ func TestServicesAndPublishCLI(t *testing.T) {
 		t.Errorf("services output = %q, want the empty-list line", out)
 	}
 
+	port := listenTCP(t)
 	out = captureStdout(t, func() {
-		if err := cmdPublish([]string{"code-server", "18080"}); err != nil {
+		if err := cmdPublish([]string{"code-server", fmt.Sprint(port)}); err != nil {
 			t.Errorf("cmdPublish: %v", err)
 		}
 	})
-	if !strings.Contains(out, "published code-server.xc-pc-linux.internal (tcp :18080)") {
+	if !strings.Contains(out, fmt.Sprintf("published code-server.xc-pc-linux.internal (tcp :%d)", port)) {
 		t.Errorf("publish output = %q", out)
 	}
 	// The publish went through the Connect API into the engine's
@@ -94,7 +112,7 @@ func TestServicesAndPublishCLI(t *testing.T) {
 			t.Errorf("cmdServices: %v", err)
 		}
 	})
-	if !strings.Contains(out, "code-server.xc-pc-linux.internal") || !strings.Contains(out, "18080") {
+	if !strings.Contains(out, "code-server.xc-pc-linux.internal") || !strings.Contains(out, fmt.Sprint(port)) {
 		t.Errorf("services output after publish = %q", out)
 	}
 
@@ -133,7 +151,8 @@ func TestRouteExplainCLI(t *testing.T) {
 	}
 
 	// Once published, the same name is direct.
-	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: 18080}); err != nil {
+	port := listenTCP(t)
+	if err := e.Publish(core.Service{Name: "code-server.xc-pc-linux.internal", Device: "xc-pc-linux", Proto: "tcp", Port: port}); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 	out = captureStdout(t, func() {
@@ -155,9 +174,26 @@ func TestRouteExplainCLI(t *testing.T) {
 		t.Errorf("route explain bare device output = %q", out)
 	}
 
-	// route set is honestly unimplemented in I2.
-	if err := cmdRoute([]string{"set", "example.com", "block"}); err == nil || !strings.Contains(err.Error(), "not implemented in I2") {
-		t.Errorf("cmdRoute set = %v, want the I2 not-implemented error", err)
+	// route set now works (I4): a bare positional form still errors,
+	// and a flag form writes the rule.
+	if err := cmdRoute([]string{"set", "example.com", "block"}); err == nil || !strings.Contains(err.Error(), "needs --action") {
+		t.Errorf("cmdRoute set without flags = %v, want the --action error", err)
+	}
+	out = captureStdout(t, func() {
+		if err := cmdRoute([]string{"set", "--domain", "example.com", "--action", "block"}); err != nil {
+			t.Errorf("cmdRoute set block rule: %v", err)
+		}
+	})
+	if !strings.Contains(out, "rule set (policy version") {
+		t.Errorf("route set output = %q", out)
+	}
+	out = captureStdout(t, func() {
+		if err := cmdRoute([]string{"explain", "example.com"}); err != nil {
+			t.Errorf("cmdRoute explain after set: %v", err)
+		}
+	})
+	if !strings.Contains(out, "via:         blocked") || !strings.Contains(out, "rule") {
+		t.Errorf("route explain after set output = %q", out)
 	}
 	if err := cmdRoute([]string{"bogus"}); err == nil {
 		t.Error("cmdRoute bogus subcommand succeeded, want an error")
@@ -193,7 +229,8 @@ func TestCLINoControlAddr(t *testing.T) {
 func TestUnpublishCLI(t *testing.T) {
 	e := testControlServer(t)
 
-	if err := cmdPublish([]string{"code-server", "18080"}); err != nil {
+	port := listenTCP(t)
+	if err := cmdPublish([]string{"code-server", fmt.Sprint(port)}); err != nil {
 		t.Fatalf("cmdPublish: %v", err)
 	}
 	out := captureStdout(t, func() {
@@ -218,7 +255,8 @@ func TestUnpublishCLI(t *testing.T) {
 	}
 	// The full .internal form works too, and a foreign device is
 	// rejected.
-	if err := cmdPublish([]string{"web", "8080"}); err != nil {
+	webPort := listenTCP(t)
+	if err := cmdPublish([]string{"web", fmt.Sprint(webPort)}); err != nil {
 		t.Fatalf("cmdPublish web: %v", err)
 	}
 	if err := cmdUnpublish([]string{"web.xc-pc-linux.internal"}); err != nil {
@@ -226,5 +264,24 @@ func TestUnpublishCLI(t *testing.T) {
 	}
 	if err := cmdUnpublish([]string{"web.nu-sh-1217.internal"}); err == nil {
 		t.Error("cmdUnpublish of a foreign service succeeded, want an error")
+	}
+}
+
+// TestUserRulesExcludesBuiltin (acceptance m-1, fix-i4-review1):
+// route check counts only user rules — the built-in default
+// (priority 0, domain ".internal") is not a user rule, even though
+// it carries a domain.
+func TestUserRulesExcludesBuiltin(t *testing.T) {
+	builtin := &nexusv1.Rule{Domain: ".internal", Action: nexusv1.RuleAction_RULE_ACTION_DIRECT, Priority: 0}
+	userRule := &nexusv1.Rule{Domain: "example.com", Action: nexusv1.RuleAction_RULE_ACTION_BLOCK, Priority: 5}
+	got := userRules([]*nexusv1.Rule{builtin, userRule})
+	if len(got) != 1 || got[0] != userRule {
+		t.Fatalf("userRules(builtin + 1 user rule) = %d rules, want exactly the user rule", len(got))
+	}
+	if got := userRules([]*nexusv1.Rule{builtin}); len(got) != 0 {
+		t.Fatalf("userRules(builtin only) = %d, want 0", len(got))
+	}
+	if got := userRules(nil); len(got) != 0 {
+		t.Fatalf("userRules(nil) = %d, want 0", len(got))
 	}
 }

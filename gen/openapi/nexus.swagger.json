@@ -176,6 +176,39 @@
         ]
       }
     },
+    "/nexus.v1.DirectoryService/ListAllServices": {
+      "post": {
+        "summary": "ListAllServices returns every published service in the network\n(P3, I4): the local registry plus a best-effort fan-out to roster\nmembers over the QUIC control plane. Members that cannot be\nreached are named in unreachable_devices instead of failing the\ncall. ListServices keeps its local-only meaning.",
+        "operationId": "DirectoryService_ListAllServices",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListAllServicesResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListAllServicesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DirectoryService"
+        ]
+      }
+    },
     "/nexus.v1.DirectoryService/ListServices": {
       "post": {
         "summary": "ListServices returns all published services.",
@@ -375,6 +408,48 @@
             "required": true,
             "schema": {
               "$ref": "#/definitions/v1RunChecksRequest"
+            }
+          }
+        ],
+        "tags": [
+          "DoctorService"
+        ]
+      }
+    },
+    "/nexus.v1.DoctorService/RunRemoteChecks": {
+      "post": {
+        "summary": "RunRemoteChecks runs the health checks on a remote roster device\n(P4, I4): this daemon dials the peer (direct, relay on failure)\nand streams the peer's own DoctorService.RunChecks events back.\npeer is a roster name or a peer-id hex. A dial failure is\nreported as one fail check event (name \"remote-dial\"), not an RPC\nerror, so the console and the CLI show the cause with the next\nstep instead of a bare error code.",
+        "operationId": "DoctorService_RunRemoteChecks",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1RunRemoteChecksResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1RunRemoteChecksResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RunRemoteChecksRequest"
             }
           }
         ],
@@ -647,6 +722,72 @@
         ]
       }
     },
+    "/nexus.v1.RoutingService/ListPaths": {
+      "post": {
+        "summary": "ListPaths returns this node's paths to roster devices (I4, P1).",
+        "operationId": "RoutingService_ListPaths",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListPathsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListPathsRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/ListRelays": {
+      "post": {
+        "summary": "ListRelays returns the relay pool with last probe results (I4, P2).",
+        "operationId": "RoutingService_ListRelays",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListRelaysResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ListRelaysRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
     "/nexus.v1.RoutingService/ListRules": {
       "post": {
         "summary": "ListRules returns the routing rules in priority order.",
@@ -672,6 +813,39 @@
             "required": true,
             "schema": {
               "$ref": "#/definitions/v1ListRulesRequest"
+            }
+          }
+        ],
+        "tags": [
+          "RoutingService"
+        ]
+      }
+    },
+    "/nexus.v1.RoutingService/RollbackPolicy": {
+      "post": {
+        "summary": "RollbackPolicy restores a previous policy version (R125). The\nversion is a SetRuleResponse version (or a version listed by the\ndaemon's policy history); the response carries the version the\ndaemon is on after the rollback.",
+        "operationId": "RoutingService_RollbackPolicy",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RollbackPolicyResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RollbackPolicyRequest"
             }
           }
         ],
@@ -789,6 +963,39 @@
         ]
       }
     },
+    "/nexus.v1.TerminalService/CloseSession": {
+      "post": {
+        "summary": "CloseSession ends a session: kill=true kills its process group\n(same as TerminatePeer), kill=false hangs up gracefully (SIGHUP\nvia the pty master; a process that ignores it keeps running and\nthe caller retries with kill=true). A closed session keeps its\nscrollback; it can still be re-attached to read it.",
+        "operationId": "TerminalService_CloseSession",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1CloseSessionResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1CloseSessionRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
     "/nexus.v1.TerminalService/Exec": {
       "post": {
         "summary": "Exec runs one command and returns structured output (R09, R19).",
@@ -814,6 +1021,49 @@
             "required": true,
             "schema": {
               "$ref": "#/definitions/v1ExecRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
+    "/nexus.v1.TerminalService/ExecStream": {
+      "post": {
+        "summary": "ExecStream is Exec with live output (I4 M4 polish): one message\nper output chunk, and a final message with done=true carrying\nthe final exit_code/timeout/truncated/json. Closing the stream\ncancels the execution (the process group is killed), like\nagent Cancel. The unary Exec stays for compatibility.\nIts request/response types are separate from Exec's (buf lint\nRPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.",
+        "operationId": "TerminalService_ExecStream",
+        "responses": {
+          "200": {
+            "description": "A successful response.(streaming responses)",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "result": {
+                  "$ref": "#/definitions/v1ExecStreamResponse"
+                },
+                "error": {
+                  "$ref": "#/definitions/rpcStatus"
+                }
+              },
+              "title": "Stream result of v1ExecStreamResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "description": "ExecStreamRequest mirrors ExecRequest field-for-field (same\nnumbers): a separate message so ExecStream does not reuse Exec's\nrequest type (buf lint RPC_REQUEST_RESPONSE_UNIQUE).",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1ExecStreamRequest"
             }
           }
         ],
@@ -1109,6 +1359,21 @@
         }
       }
     },
+    "v1CloseSessionRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "kill": {
+          "type": "boolean",
+          "description": "kill, when true, kills the session process group (SIGKILL).\nWhen false, hangs up gracefully (SIGHUP via the pty master);\na process that ignores SIGHUP keeps running — retry with\nkill=true."
+        }
+      }
+    },
+    "v1CloseSessionResponse": {
+      "type": "object"
+    },
     "v1Device": {
       "type": "object",
       "properties": {
@@ -1190,14 +1455,84 @@
         "json": {
           "type": "string",
           "title": "structured JSON output (R19)"
+        },
+        "done": {
+          "type": "boolean",
+          "title": "done, when true, marks the last message of an ExecStream: the\nexit_code/timeout/truncated/json on it are final. Earlier\nmessages carry only stdout/stderr. Unary Exec always sends a\nsingle message with done unset (its result is final by shape).\n(Numbering note: the M9 proposal sketch had done=4, but json\nalready occupies 4 in the frozen proto — new fields only append.)"
+        },
+        "timeout": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
         }
       }
+    },
+    "v1ExecStreamRequest": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeoutMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      },
+      "description": "ExecStreamRequest mirrors ExecRequest field-for-field (same\nnumbers): a separate message so ExecStream does not reuse Exec's\nrequest type (buf lint RPC_REQUEST_RESPONSE_UNIQUE)."
+    },
+    "v1ExecStreamResponse": {
+      "type": "object",
+      "properties": {
+        "stdout": {
+          "type": "string",
+          "format": "byte"
+        },
+        "stderr": {
+          "type": "string",
+          "format": "byte"
+        },
+        "exitCode": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "json": {
+          "type": "string",
+          "title": "structured JSON output (R19)"
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "description": "ExecStreamResponse mirrors ExecResponse field-for-field (same\nnumbers): a separate message so ExecStream does not reuse Exec's\nresponse type. done=true marks the last message of a stream;\nearlier messages carry only stdout/stderr."
     },
     "v1ExplainRouteRequest": {
       "type": "object",
       "properties": {
         "dst": {
           "type": "string"
+        },
+        "app": {
+          "type": "string",
+          "description": "app is the calling application, when known (R150 layer 1): an\napp-scoped rule only matches when it names this app. Empty means\n\"any app\" (the pre-I4 behaviour)."
         }
       }
     },
@@ -1332,6 +1667,18 @@
             "type": "string"
           },
           "description": "Manager addresses for `nexus join \u003ccode\u003e --via \u003caddr\u003e` (the\ndaemon's advertised addresses; may be empty when unknown)."
+        },
+        "relayPeerId": {
+          "type": "string",
+          "format": "byte",
+          "description": "Manager-recommended relay for a first join through the relay\n(I4, legacy 7): the first relay-capable roster member other\nthan the manager itself; empty when there is none, in which\ncase the joiner stays direct-only."
+        },
+        "relayAddrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Candidate addresses of that relay (same string form as\nmanager_addrs)."
         }
       }
     },
@@ -1372,6 +1719,45 @@
         "rosterVersion": {
           "type": "string",
           "format": "uint64"
+        },
+        "responseSignature": {
+          "type": "string",
+          "format": "byte",
+          "title": "Manager device-key signature over this response (I4, legacy 3):\ned25519.Sign(manager device key,\n  \"nexus-go/join-response/v1\\x00\" || root_public_key ||\n  uvarint(roster_version) || concat_i(sha256(roster_signatures[i]))).\nIt binds root + version + every per-entry signature, so the\nresponse as a whole cannot be replaced or spliced across\nnetworks. A manager that predates this field sends neither it\nnor roster_signatures; a joiner with an expectation set"
+        },
+        "rosterSignatures": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "byte"
+          },
+          "description": "Per-entry root signatures, one per roster[i] in order (I4,\nlegacy 3): ed25519.Sign(root key, DeviceSigningBytes(v2,\nroster[i])). The joiner verifies each against\nroot_public_key; a tampered entry or a swapped pair of\nsignatures fails the join / sync."
+        }
+      }
+    },
+    "v1ListAllServicesRequest": {
+      "type": "object"
+    },
+    "v1ListAllServicesResponse": {
+      "type": "object",
+      "properties": {
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Service"
+          }
+        },
+        "unreachableDevices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Roster device names that could not be reached (offline or timed\nout): their services are absent from services, not an error."
+        },
+        "queriedAtUnix": {
+          "type": "string",
+          "format": "int64"
         }
       }
     },
@@ -1391,6 +1777,47 @@
         "rosterVersion": {
           "type": "string",
           "format": "uint64"
+        }
+      }
+    },
+    "v1ListPathsRequest": {
+      "type": "object",
+      "properties": {
+        "peerId": {
+          "type": "string",
+          "format": "byte",
+          "description": "Empty = this node to every roster device; set = only to that device."
+        }
+      }
+    },
+    "v1ListPathsResponse": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Path"
+          }
+        },
+        "localViewOnly": {
+          "type": "boolean",
+          "description": "Local view only: the server can only measure paths it initiates.\nCross-pairs (other devices talking to each other) are not in this\nresponse; a missing row means \"not measured from here\", never \"down\"."
+        }
+      }
+    },
+    "v1ListRelaysRequest": {
+      "type": "object"
+    },
+    "v1ListRelaysResponse": {
+      "type": "object",
+      "properties": {
+        "relays": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1RelayStatus"
+          }
         }
       }
     },
@@ -1516,6 +1943,36 @@
     "v1PutSecretResponse": {
       "type": "object"
     },
+    "v1RelayStatus": {
+      "type": "object",
+      "properties": {
+        "peerId": {
+          "type": "string",
+          "format": "byte"
+        },
+        "addrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "title": "candidate addresses (string form)"
+        },
+        "lastRttMs": {
+          "type": "string",
+          "format": "int64",
+          "title": "last probe RTT, 0 = never probed"
+        },
+        "lastProbeUnix": {
+          "type": "string",
+          "format": "int64",
+          "title": "last probe time, 0 = never probed"
+        },
+        "online": {
+          "type": "boolean",
+          "title": "roster online bit (last known state, not a probe verdict)"
+        }
+      }
+    },
     "v1ResizeRequest": {
       "type": "object",
       "properties": {
@@ -1587,6 +2044,24 @@
     "v1RevokeServiceResponse": {
       "type": "object"
     },
+    "v1RollbackPolicyRequest": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
+    "v1RollbackPolicyResponse": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string",
+          "format": "uint64"
+        }
+      }
+    },
     "v1RotateRootRequest": {
       "type": "object"
     },
@@ -1621,6 +2096,22 @@
         "priority": {
           "type": "integer",
           "format": "int32"
+        },
+        "exact": {
+          "type": "boolean",
+          "description": "exact matches only this hostname, not its subdomains (R100)."
+        },
+        "viaTarget": {
+          "type": "string",
+          "description": "via_target is the exit of a VIA rule (R107): socks5://host:port\n(upstream SOCKS5) or exit:\u003cdevice\u003e (a roster device exit; the\nexit-forward protocol is I5 — until then the engine selects it\nbut the SOCKS5 layer refuses it, never drifting). Empty for\nnon-VIA rules."
+        },
+        "region": {
+          "type": "string",
+          "description": "region is an opaque exit-region constraint name (R107); empty\nmeans no constraint."
+        },
+        "fixed": {
+          "type": "boolean",
+          "description": "fixed: when true the constraint must be met or the traffic is\nblocked — never drift to another exit (R107)."
         }
       },
       "description": "Rule: app x domain/CIDR cross rule with a four-layer priority (R150)."
@@ -1644,6 +2135,26 @@
       }
     },
     "v1RunChecksResponse": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "$ref": "#/definitions/v1CheckEvent"
+        }
+      }
+    },
+    "v1RunRemoteChecksRequest": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string",
+          "title": "roster device name or peer-id hex"
+        },
+        "includeRemote": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1RunRemoteChecksResponse": {
       "type": "object",
       "properties": {
         "check": {

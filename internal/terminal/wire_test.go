@@ -226,6 +226,32 @@ func TestAttachDetachClosesPumpAndConn(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("underlying connection was not closed within 2s of detach (pump/conn leak)")
 	}
+	// m1 (fix-i4-review1): the server-side session must return to
+	// Detached once the last subscriber leaves — the old defer order
+	// ran the state reset while the subscriber was still counted,
+	// so the session stayed Attached forever after detach.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		server.mu.Lock()
+		sess, ok := server.sessions[string(id)]
+		state := core.SessionState("")
+		if ok {
+			sess.mu.Lock()
+			state = sess.rec.State
+			sess.mu.Unlock()
+		}
+		server.mu.Unlock()
+		if !ok {
+			t.Fatal("server lost the session record after detach")
+		}
+		if state == core.SessionDetached {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server session state = %q after detach, want detached", state)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // TestAttachSendInputAfterPumpEnds (Mn5): once the pump has ended

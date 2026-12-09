@@ -11,6 +11,12 @@ option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
 service DirectoryService {
   // ListServices returns all published services.
   rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
+  // ListAllServices returns every published service in the network
+  // (P3, I4): the local registry plus a best-effort fan-out to roster
+  // members over the QUIC control plane. Members that cannot be
+  // reached are named in unreachable_devices instead of failing the
+  // call. ListServices keeps its local-only meaning.
+  rpc ListAllServices(ListAllServicesRequest) returns (ListAllServicesResponse);
   // PublishService publishes a local service (R37).
   rpc PublishService(PublishServiceRequest) returns (PublishServiceResponse);
   // RevokeService withdraws a published service (R37).
@@ -23,6 +29,16 @@ message ListServicesRequest {}
 
 message ListServicesResponse {
   repeated Service services = 1;
+}
+
+message ListAllServicesRequest {}
+
+message ListAllServicesResponse {
+  repeated Service services = 1;
+  // Roster device names that could not be reached (offline or timed
+  // out): their services are absent from services, not an error.
+  repeated string unreachable_devices = 2;
+  int64 queried_at_unix = 3;
 }
 
 message PublishServiceRequest {

@@ -15,6 +15,20 @@ service TerminalService {
   rpc Attach(stream AttachRequest) returns (stream AttachResponse);
   // Exec runs one command and returns structured output (R09, R19).
   rpc Exec(ExecRequest) returns (ExecResponse);
+  // ExecStream is Exec with live output (I4 M4 polish): one message
+  // per output chunk, and a final message with done=true carrying
+  // the final exit_code/timeout/truncated/json. Closing the stream
+  // cancels the execution (the process group is killed), like
+  // agent Cancel. The unary Exec stays for compatibility.
+  // Its request/response types are separate from Exec's (buf lint
+  // RPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.
+  rpc ExecStream(ExecStreamRequest) returns (stream ExecStreamResponse);
+  // CloseSession ends a session: kill=true kills its process group
+  // (same as TerminatePeer), kill=false hangs up gracefully (SIGHUP
+  // via the pty master; a process that ignores it keeps running and
+  // the caller retries with kill=true). A closed session keeps its
+  // scrollback; it can still be re-attached to read it.
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
   // Resize changes a session's terminal size.
   rpc Resize(ResizeRequest) returns (ResizeResponse);
 }
@@ -52,7 +66,51 @@ message ExecResponse {
   bytes stderr = 2;
   int32 exit_code = 3;
   string json = 4; // structured JSON output (R19)
+  // done, when true, marks the last message of an ExecStream: the
+  // exit_code/timeout/truncated/json on it are final. Earlier
+  // messages carry only stdout/stderr. Unary Exec always sends a
+  // single message with done unset (its result is final by shape).
+  // (Numbering note: the M9 proposal sketch had done=4, but json
+  // already occupies 4 in the frozen proto — new fields only append.)
+  bool done = 5;
+  bool timeout = 6;
+  bool truncated = 7;
 }
+
+// ExecStreamRequest mirrors ExecRequest field-for-field (same
+// numbers): a separate message so ExecStream does not reuse Exec's
+// request type (buf lint RPC_REQUEST_RESPONSE_UNIQUE).
+message ExecStreamRequest {
+  string device = 1;
+  repeated string argv = 2;
+  map<string, string> env = 3;
+  int64 timeout_ms = 4;
+}
+
+// ExecStreamResponse mirrors ExecResponse field-for-field (same
+// numbers): a separate message so ExecStream does not reuse Exec's
+// response type. done=true marks the last message of a stream;
+// earlier messages carry only stdout/stderr.
+message ExecStreamResponse {
+  bytes stdout = 1;
+  bytes stderr = 2;
+  int32 exit_code = 3;
+  string json = 4; // structured JSON output (R19)
+  bool done = 5;
+  bool timeout = 6;
+  bool truncated = 7;
+}
+
+message CloseSessionRequest {
+  string session_id = 1;
+  // kill, when true, kills the session process group (SIGKILL).
+  // When false, hangs up gracefully (SIGHUP via the pty master);
+  // a process that ignores SIGHUP keeps running — retry with
+  // kill=true.
+  bool kill = 2;
+}
+
+message CloseSessionResponse {}
 
 message ResizeRequest {
   string session_id = 1;

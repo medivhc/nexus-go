@@ -101,6 +101,104 @@ func (x *ListServicesResponse) GetServices() []*Service {
 	return nil
 }
 
+type ListAllServicesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListAllServicesRequest) Reset() {
+	*x = ListAllServicesRequest{}
+	mi := &file_nexus_v1_directory_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAllServicesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAllServicesRequest) ProtoMessage() {}
+
+func (x *ListAllServicesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_directory_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAllServicesRequest.ProtoReflect.Descriptor instead.
+func (*ListAllServicesRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{2}
+}
+
+type ListAllServicesResponse struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Services []*Service             `protobuf:"bytes,1,rep,name=services,proto3" json:"services,omitempty"`
+	// Roster device names that could not be reached (offline or timed
+	// out): their services are absent from services, not an error.
+	UnreachableDevices []string `protobuf:"bytes,2,rep,name=unreachable_devices,json=unreachableDevices,proto3" json:"unreachable_devices,omitempty"`
+	QueriedAtUnix      int64    `protobuf:"varint,3,opt,name=queried_at_unix,json=queriedAtUnix,proto3" json:"queried_at_unix,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *ListAllServicesResponse) Reset() {
+	*x = ListAllServicesResponse{}
+	mi := &file_nexus_v1_directory_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAllServicesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAllServicesResponse) ProtoMessage() {}
+
+func (x *ListAllServicesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_directory_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAllServicesResponse.ProtoReflect.Descriptor instead.
+func (*ListAllServicesResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ListAllServicesResponse) GetServices() []*Service {
+	if x != nil {
+		return x.Services
+	}
+	return nil
+}
+
+func (x *ListAllServicesResponse) GetUnreachableDevices() []string {
+	if x != nil {
+		return x.UnreachableDevices
+	}
+	return nil
+}
+
+func (x *ListAllServicesResponse) GetQueriedAtUnix() int64 {
+	if x != nil {
+		return x.QueriedAtUnix
+	}
+	return 0
+}
+
 type PublishServiceRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Service       *Service               `protobuf:"bytes,1,opt,name=service,proto3" json:"service,omitempty"`
@@ -110,7 +208,7 @@ type PublishServiceRequest struct {
 
 func (x *PublishServiceRequest) Reset() {
 	*x = PublishServiceRequest{}
-	mi := &file_nexus_v1_directory_proto_msgTypes[2]
+	mi := &file_nexus_v1_directory_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -122,7 +220,7 @@ func (x *PublishServiceRequest) String() string {
 func (*PublishServiceRequest) ProtoMessage() {}
 
 func (x *PublishServiceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_directory_proto_msgTypes[2]
+	mi := &file_nexus_v1_directory_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -135,7 +233,7 @@ func (x *PublishServiceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublishServiceRequest.ProtoReflect.Descriptor instead.
 func (*PublishServiceRequest) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{2}
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *PublishServiceRequest) GetService() *Service {
@@ -153,7 +251,7 @@ type PublishServiceResponse struct {
 
 func (x *PublishServiceResponse) Reset() {
 	*x = PublishServiceResponse{}
-	mi := &file_nexus_v1_directory_proto_msgTypes[3]
+	mi := &file_nexus_v1_directory_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -165,7 +263,7 @@ func (x *PublishServiceResponse) String() string {
 func (*PublishServiceResponse) ProtoMessage() {}
 
 func (x *PublishServiceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_directory_proto_msgTypes[3]
+	mi := &file_nexus_v1_directory_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -178,7 +276,7 @@ func (x *PublishServiceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PublishServiceResponse.ProtoReflect.Descriptor instead.
 func (*PublishServiceResponse) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{3}
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{5}
 }
 
 type RevokeServiceRequest struct {
@@ -190,7 +288,7 @@ type RevokeServiceRequest struct {
 
 func (x *RevokeServiceRequest) Reset() {
 	*x = RevokeServiceRequest{}
-	mi := &file_nexus_v1_directory_proto_msgTypes[4]
+	mi := &file_nexus_v1_directory_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -202,7 +300,7 @@ func (x *RevokeServiceRequest) String() string {
 func (*RevokeServiceRequest) ProtoMessage() {}
 
 func (x *RevokeServiceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_directory_proto_msgTypes[4]
+	mi := &file_nexus_v1_directory_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -215,7 +313,7 @@ func (x *RevokeServiceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeServiceRequest.ProtoReflect.Descriptor instead.
 func (*RevokeServiceRequest) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{4}
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *RevokeServiceRequest) GetName() string {
@@ -233,7 +331,7 @@ type RevokeServiceResponse struct {
 
 func (x *RevokeServiceResponse) Reset() {
 	*x = RevokeServiceResponse{}
-	mi := &file_nexus_v1_directory_proto_msgTypes[5]
+	mi := &file_nexus_v1_directory_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -245,7 +343,7 @@ func (x *RevokeServiceResponse) String() string {
 func (*RevokeServiceResponse) ProtoMessage() {}
 
 func (x *RevokeServiceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_directory_proto_msgTypes[5]
+	mi := &file_nexus_v1_directory_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -258,7 +356,7 @@ func (x *RevokeServiceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeServiceResponse.ProtoReflect.Descriptor instead.
 func (*RevokeServiceResponse) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{5}
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{7}
 }
 
 type ResolveRequest struct {
@@ -270,7 +368,7 @@ type ResolveRequest struct {
 
 func (x *ResolveRequest) Reset() {
 	*x = ResolveRequest{}
-	mi := &file_nexus_v1_directory_proto_msgTypes[6]
+	mi := &file_nexus_v1_directory_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -282,7 +380,7 @@ func (x *ResolveRequest) String() string {
 func (*ResolveRequest) ProtoMessage() {}
 
 func (x *ResolveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_directory_proto_msgTypes[6]
+	mi := &file_nexus_v1_directory_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -295,7 +393,7 @@ func (x *ResolveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveRequest.ProtoReflect.Descriptor instead.
 func (*ResolveRequest) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{6}
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ResolveRequest) GetName() string {
@@ -315,7 +413,7 @@ type ResolveResponse struct {
 
 func (x *ResolveResponse) Reset() {
 	*x = ResolveResponse{}
-	mi := &file_nexus_v1_directory_proto_msgTypes[7]
+	mi := &file_nexus_v1_directory_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -327,7 +425,7 @@ func (x *ResolveResponse) String() string {
 func (*ResolveResponse) ProtoMessage() {}
 
 func (x *ResolveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nexus_v1_directory_proto_msgTypes[7]
+	mi := &file_nexus_v1_directory_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -340,7 +438,7 @@ func (x *ResolveResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveResponse.ProtoReflect.Descriptor instead.
 func (*ResolveResponse) Descriptor() ([]byte, []int) {
-	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{7}
+	return file_nexus_v1_directory_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ResolveResponse) GetService() *Service {
@@ -364,7 +462,12 @@ const file_nexus_v1_directory_proto_rawDesc = "" +
 	"\x18nexus/v1/directory.proto\x12\bnexus.v1\x1a\x15nexus/v1/common.proto\"\x15\n" +
 	"\x13ListServicesRequest\"E\n" +
 	"\x14ListServicesResponse\x12-\n" +
-	"\bservices\x18\x01 \x03(\v2\x11.nexus.v1.ServiceR\bservices\"D\n" +
+	"\bservices\x18\x01 \x03(\v2\x11.nexus.v1.ServiceR\bservices\"\x18\n" +
+	"\x16ListAllServicesRequest\"\xa1\x01\n" +
+	"\x17ListAllServicesResponse\x12-\n" +
+	"\bservices\x18\x01 \x03(\v2\x11.nexus.v1.ServiceR\bservices\x12/\n" +
+	"\x13unreachable_devices\x18\x02 \x03(\tR\x12unreachableDevices\x12&\n" +
+	"\x0fqueried_at_unix\x18\x03 \x01(\x03R\rqueriedAtUnix\"D\n" +
 	"\x15PublishServiceRequest\x12+\n" +
 	"\aservice\x18\x01 \x01(\v2\x11.nexus.v1.ServiceR\aservice\"\x18\n" +
 	"\x16PublishServiceResponse\"*\n" +
@@ -375,9 +478,10 @@ const file_nexus_v1_directory_proto_rawDesc = "" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"d\n" +
 	"\x0fResolveResponse\x12+\n" +
 	"\aservice\x18\x01 \x01(\v2\x11.nexus.v1.ServiceR\aservice\x12$\n" +
-	"\x05paths\x18\x02 \x03(\v2\x0e.nexus.v1.PathR\x05paths2\xc8\x02\n" +
+	"\x05paths\x18\x02 \x03(\v2\x0e.nexus.v1.PathR\x05paths2\xa0\x03\n" +
 	"\x10DirectoryService\x12M\n" +
-	"\fListServices\x12\x1d.nexus.v1.ListServicesRequest\x1a\x1e.nexus.v1.ListServicesResponse\x12S\n" +
+	"\fListServices\x12\x1d.nexus.v1.ListServicesRequest\x1a\x1e.nexus.v1.ListServicesResponse\x12V\n" +
+	"\x0fListAllServices\x12 .nexus.v1.ListAllServicesRequest\x1a!.nexus.v1.ListAllServicesResponse\x12S\n" +
 	"\x0ePublishService\x12\x1f.nexus.v1.PublishServiceRequest\x1a .nexus.v1.PublishServiceResponse\x12P\n" +
 	"\rRevokeService\x12\x1e.nexus.v1.RevokeServiceRequest\x1a\x1f.nexus.v1.RevokeServiceResponse\x12>\n" +
 	"\aResolve\x12\x18.nexus.v1.ResolveRequest\x1a\x19.nexus.v1.ResolveResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
@@ -394,37 +498,42 @@ func file_nexus_v1_directory_proto_rawDescGZIP() []byte {
 	return file_nexus_v1_directory_proto_rawDescData
 }
 
-var file_nexus_v1_directory_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_nexus_v1_directory_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_nexus_v1_directory_proto_goTypes = []any{
-	(*ListServicesRequest)(nil),    // 0: nexus.v1.ListServicesRequest
-	(*ListServicesResponse)(nil),   // 1: nexus.v1.ListServicesResponse
-	(*PublishServiceRequest)(nil),  // 2: nexus.v1.PublishServiceRequest
-	(*PublishServiceResponse)(nil), // 3: nexus.v1.PublishServiceResponse
-	(*RevokeServiceRequest)(nil),   // 4: nexus.v1.RevokeServiceRequest
-	(*RevokeServiceResponse)(nil),  // 5: nexus.v1.RevokeServiceResponse
-	(*ResolveRequest)(nil),         // 6: nexus.v1.ResolveRequest
-	(*ResolveResponse)(nil),        // 7: nexus.v1.ResolveResponse
-	(*Service)(nil),                // 8: nexus.v1.Service
-	(*Path)(nil),                   // 9: nexus.v1.Path
+	(*ListServicesRequest)(nil),     // 0: nexus.v1.ListServicesRequest
+	(*ListServicesResponse)(nil),    // 1: nexus.v1.ListServicesResponse
+	(*ListAllServicesRequest)(nil),  // 2: nexus.v1.ListAllServicesRequest
+	(*ListAllServicesResponse)(nil), // 3: nexus.v1.ListAllServicesResponse
+	(*PublishServiceRequest)(nil),   // 4: nexus.v1.PublishServiceRequest
+	(*PublishServiceResponse)(nil),  // 5: nexus.v1.PublishServiceResponse
+	(*RevokeServiceRequest)(nil),    // 6: nexus.v1.RevokeServiceRequest
+	(*RevokeServiceResponse)(nil),   // 7: nexus.v1.RevokeServiceResponse
+	(*ResolveRequest)(nil),          // 8: nexus.v1.ResolveRequest
+	(*ResolveResponse)(nil),         // 9: nexus.v1.ResolveResponse
+	(*Service)(nil),                 // 10: nexus.v1.Service
+	(*Path)(nil),                    // 11: nexus.v1.Path
 }
 var file_nexus_v1_directory_proto_depIdxs = []int32{
-	8, // 0: nexus.v1.ListServicesResponse.services:type_name -> nexus.v1.Service
-	8, // 1: nexus.v1.PublishServiceRequest.service:type_name -> nexus.v1.Service
-	8, // 2: nexus.v1.ResolveResponse.service:type_name -> nexus.v1.Service
-	9, // 3: nexus.v1.ResolveResponse.paths:type_name -> nexus.v1.Path
-	0, // 4: nexus.v1.DirectoryService.ListServices:input_type -> nexus.v1.ListServicesRequest
-	2, // 5: nexus.v1.DirectoryService.PublishService:input_type -> nexus.v1.PublishServiceRequest
-	4, // 6: nexus.v1.DirectoryService.RevokeService:input_type -> nexus.v1.RevokeServiceRequest
-	6, // 7: nexus.v1.DirectoryService.Resolve:input_type -> nexus.v1.ResolveRequest
-	1, // 8: nexus.v1.DirectoryService.ListServices:output_type -> nexus.v1.ListServicesResponse
-	3, // 9: nexus.v1.DirectoryService.PublishService:output_type -> nexus.v1.PublishServiceResponse
-	5, // 10: nexus.v1.DirectoryService.RevokeService:output_type -> nexus.v1.RevokeServiceResponse
-	7, // 11: nexus.v1.DirectoryService.Resolve:output_type -> nexus.v1.ResolveResponse
-	8, // [8:12] is the sub-list for method output_type
-	4, // [4:8] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	10, // 0: nexus.v1.ListServicesResponse.services:type_name -> nexus.v1.Service
+	10, // 1: nexus.v1.ListAllServicesResponse.services:type_name -> nexus.v1.Service
+	10, // 2: nexus.v1.PublishServiceRequest.service:type_name -> nexus.v1.Service
+	10, // 3: nexus.v1.ResolveResponse.service:type_name -> nexus.v1.Service
+	11, // 4: nexus.v1.ResolveResponse.paths:type_name -> nexus.v1.Path
+	0,  // 5: nexus.v1.DirectoryService.ListServices:input_type -> nexus.v1.ListServicesRequest
+	2,  // 6: nexus.v1.DirectoryService.ListAllServices:input_type -> nexus.v1.ListAllServicesRequest
+	4,  // 7: nexus.v1.DirectoryService.PublishService:input_type -> nexus.v1.PublishServiceRequest
+	6,  // 8: nexus.v1.DirectoryService.RevokeService:input_type -> nexus.v1.RevokeServiceRequest
+	8,  // 9: nexus.v1.DirectoryService.Resolve:input_type -> nexus.v1.ResolveRequest
+	1,  // 10: nexus.v1.DirectoryService.ListServices:output_type -> nexus.v1.ListServicesResponse
+	3,  // 11: nexus.v1.DirectoryService.ListAllServices:output_type -> nexus.v1.ListAllServicesResponse
+	5,  // 12: nexus.v1.DirectoryService.PublishService:output_type -> nexus.v1.PublishServiceResponse
+	7,  // 13: nexus.v1.DirectoryService.RevokeService:output_type -> nexus.v1.RevokeServiceResponse
+	9,  // 14: nexus.v1.DirectoryService.Resolve:output_type -> nexus.v1.ResolveResponse
+	10, // [10:15] is the sub-list for method output_type
+	5,  // [5:10] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_nexus_v1_directory_proto_init() }
@@ -439,7 +548,7 @@ func file_nexus_v1_directory_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nexus_v1_directory_proto_rawDesc), len(file_nexus_v1_directory_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

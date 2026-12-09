@@ -75,12 +75,26 @@ func (RuleAction) EnumDescriptor() ([]byte, []int) {
 
 // Rule: app x domain/CIDR cross rule with a four-layer priority (R150).
 type Rule struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	App           string                 `protobuf:"bytes,1,opt,name=app,proto3" json:"app,omitempty"`
-	Domain        string                 `protobuf:"bytes,2,opt,name=domain,proto3" json:"domain,omitempty"`
-	Cidr          string                 `protobuf:"bytes,3,opt,name=cidr,proto3" json:"cidr,omitempty"`
-	Action        RuleAction             `protobuf:"varint,4,opt,name=action,proto3,enum=nexus.v1.RuleAction" json:"action,omitempty"`
-	Priority      int32                  `protobuf:"varint,5,opt,name=priority,proto3" json:"priority,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	App      string                 `protobuf:"bytes,1,opt,name=app,proto3" json:"app,omitempty"`
+	Domain   string                 `protobuf:"bytes,2,opt,name=domain,proto3" json:"domain,omitempty"`
+	Cidr     string                 `protobuf:"bytes,3,opt,name=cidr,proto3" json:"cidr,omitempty"`
+	Action   RuleAction             `protobuf:"varint,4,opt,name=action,proto3,enum=nexus.v1.RuleAction" json:"action,omitempty"`
+	Priority int32                  `protobuf:"varint,5,opt,name=priority,proto3" json:"priority,omitempty"`
+	// exact matches only this hostname, not its subdomains (R100).
+	Exact bool `protobuf:"varint,6,opt,name=exact,proto3" json:"exact,omitempty"`
+	// via_target is the exit of a VIA rule (R107): socks5://host:port
+	// (upstream SOCKS5) or exit:<device> (a roster device exit; the
+	// exit-forward protocol is I5 — until then the engine selects it
+	// but the SOCKS5 layer refuses it, never drifting). Empty for
+	// non-VIA rules.
+	ViaTarget string `protobuf:"bytes,7,opt,name=via_target,json=viaTarget,proto3" json:"via_target,omitempty"`
+	// region is an opaque exit-region constraint name (R107); empty
+	// means no constraint.
+	Region string `protobuf:"bytes,8,opt,name=region,proto3" json:"region,omitempty"`
+	// fixed: when true the constraint must be met or the traffic is
+	// blocked — never drift to another exit (R107).
+	Fixed         bool `protobuf:"varint,9,opt,name=fixed,proto3" json:"fixed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -148,6 +162,34 @@ func (x *Rule) GetPriority() int32 {
 		return x.Priority
 	}
 	return 0
+}
+
+func (x *Rule) GetExact() bool {
+	if x != nil {
+		return x.Exact
+	}
+	return false
+}
+
+func (x *Rule) GetViaTarget() string {
+	if x != nil {
+		return x.ViaTarget
+	}
+	return ""
+}
+
+func (x *Rule) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
+}
+
+func (x *Rule) GetFixed() bool {
+	if x != nil {
+		return x.Fixed
+	}
+	return false
 }
 
 type ListRulesRequest struct {
@@ -319,8 +361,12 @@ func (x *SetRuleResponse) GetVersion() uint64 {
 }
 
 type ExplainRouteRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Dst           string                 `protobuf:"bytes,1,opt,name=dst,proto3" json:"dst,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Dst   string                 `protobuf:"bytes,1,opt,name=dst,proto3" json:"dst,omitempty"`
+	// app is the calling application, when known (R150 layer 1): an
+	// app-scoped rule only matches when it names this app. Empty means
+	// "any app" (the pre-I4 behaviour).
+	App           string `protobuf:"bytes,2,opt,name=app,proto3" json:"app,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -358,6 +404,13 @@ func (*ExplainRouteRequest) Descriptor() ([]byte, []int) {
 func (x *ExplainRouteRequest) GetDst() string {
 	if x != nil {
 		return x.Dst
+	}
+	return ""
+}
+
+func (x *ExplainRouteRequest) GetApp() string {
+	if x != nil {
+		return x.App
 	}
 	return ""
 }
@@ -526,26 +579,376 @@ func (x *SimulateResponse) GetSummary() string {
 	return ""
 }
 
+type ListPathsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Empty = this node to every roster device; set = only to that device.
+	PeerId        []byte `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListPathsRequest) Reset() {
+	*x = ListPathsRequest{}
+	mi := &file_nexus_v1_routing_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListPathsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListPathsRequest) ProtoMessage() {}
+
+func (x *ListPathsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_routing_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListPathsRequest.ProtoReflect.Descriptor instead.
+func (*ListPathsRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_routing_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ListPathsRequest) GetPeerId() []byte {
+	if x != nil {
+		return x.PeerId
+	}
+	return nil
+}
+
+type ListPathsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Paths []*Path                `protobuf:"bytes,1,rep,name=paths,proto3" json:"paths,omitempty"`
+	// Local view only: the server can only measure paths it initiates.
+	// Cross-pairs (other devices talking to each other) are not in this
+	// response; a missing row means "not measured from here", never "down".
+	LocalViewOnly bool `protobuf:"varint,2,opt,name=local_view_only,json=localViewOnly,proto3" json:"local_view_only,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListPathsResponse) Reset() {
+	*x = ListPathsResponse{}
+	mi := &file_nexus_v1_routing_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListPathsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListPathsResponse) ProtoMessage() {}
+
+func (x *ListPathsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_routing_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListPathsResponse.ProtoReflect.Descriptor instead.
+func (*ListPathsResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_routing_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ListPathsResponse) GetPaths() []*Path {
+	if x != nil {
+		return x.Paths
+	}
+	return nil
+}
+
+func (x *ListPathsResponse) GetLocalViewOnly() bool {
+	if x != nil {
+		return x.LocalViewOnly
+	}
+	return false
+}
+
+type ListRelaysRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRelaysRequest) Reset() {
+	*x = ListRelaysRequest{}
+	mi := &file_nexus_v1_routing_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRelaysRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRelaysRequest) ProtoMessage() {}
+
+func (x *ListRelaysRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_routing_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRelaysRequest.ProtoReflect.Descriptor instead.
+func (*ListRelaysRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_routing_proto_rawDescGZIP(), []int{11}
+}
+
+type ListRelaysResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Relays        []*RelayStatus         `protobuf:"bytes,1,rep,name=relays,proto3" json:"relays,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRelaysResponse) Reset() {
+	*x = ListRelaysResponse{}
+	mi := &file_nexus_v1_routing_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRelaysResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRelaysResponse) ProtoMessage() {}
+
+func (x *ListRelaysResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_routing_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRelaysResponse.ProtoReflect.Descriptor instead.
+func (*ListRelaysResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_routing_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListRelaysResponse) GetRelays() []*RelayStatus {
+	if x != nil {
+		return x.Relays
+	}
+	return nil
+}
+
+type RelayStatus struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PeerId        []byte                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	Addrs         []string               `protobuf:"bytes,2,rep,name=addrs,proto3" json:"addrs,omitempty"`                                         // candidate addresses (string form)
+	LastRttMs     int64                  `protobuf:"varint,3,opt,name=last_rtt_ms,json=lastRttMs,proto3" json:"last_rtt_ms,omitempty"`             // last probe RTT, 0 = never probed
+	LastProbeUnix int64                  `protobuf:"varint,4,opt,name=last_probe_unix,json=lastProbeUnix,proto3" json:"last_probe_unix,omitempty"` // last probe time, 0 = never probed
+	Online        bool                   `protobuf:"varint,5,opt,name=online,proto3" json:"online,omitempty"`                                      // roster online bit (last known state, not a probe verdict)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RelayStatus) Reset() {
+	*x = RelayStatus{}
+	mi := &file_nexus_v1_routing_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RelayStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RelayStatus) ProtoMessage() {}
+
+func (x *RelayStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_routing_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RelayStatus.ProtoReflect.Descriptor instead.
+func (*RelayStatus) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_routing_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *RelayStatus) GetPeerId() []byte {
+	if x != nil {
+		return x.PeerId
+	}
+	return nil
+}
+
+func (x *RelayStatus) GetAddrs() []string {
+	if x != nil {
+		return x.Addrs
+	}
+	return nil
+}
+
+func (x *RelayStatus) GetLastRttMs() int64 {
+	if x != nil {
+		return x.LastRttMs
+	}
+	return 0
+}
+
+func (x *RelayStatus) GetLastProbeUnix() int64 {
+	if x != nil {
+		return x.LastProbeUnix
+	}
+	return 0
+}
+
+func (x *RelayStatus) GetOnline() bool {
+	if x != nil {
+		return x.Online
+	}
+	return false
+}
+
+type RollbackPolicyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RollbackPolicyRequest) Reset() {
+	*x = RollbackPolicyRequest{}
+	mi := &file_nexus_v1_routing_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RollbackPolicyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RollbackPolicyRequest) ProtoMessage() {}
+
+func (x *RollbackPolicyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_routing_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RollbackPolicyRequest.ProtoReflect.Descriptor instead.
+func (*RollbackPolicyRequest) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_routing_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *RollbackPolicyRequest) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+type RollbackPolicyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Version       uint64                 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RollbackPolicyResponse) Reset() {
+	*x = RollbackPolicyResponse{}
+	mi := &file_nexus_v1_routing_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RollbackPolicyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RollbackPolicyResponse) ProtoMessage() {}
+
+func (x *RollbackPolicyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_nexus_v1_routing_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RollbackPolicyResponse.ProtoReflect.Descriptor instead.
+func (*RollbackPolicyResponse) Descriptor() ([]byte, []int) {
+	return file_nexus_v1_routing_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *RollbackPolicyResponse) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
 var File_nexus_v1_routing_proto protoreflect.FileDescriptor
 
 const file_nexus_v1_routing_proto_rawDesc = "" +
 	"\n" +
-	"\x16nexus/v1/routing.proto\x12\bnexus.v1\"\x8e\x01\n" +
+	"\x16nexus/v1/routing.proto\x12\bnexus.v1\x1a\x15nexus/v1/common.proto\"\xf1\x01\n" +
 	"\x04Rule\x12\x10\n" +
 	"\x03app\x18\x01 \x01(\tR\x03app\x12\x16\n" +
 	"\x06domain\x18\x02 \x01(\tR\x06domain\x12\x12\n" +
 	"\x04cidr\x18\x03 \x01(\tR\x04cidr\x12,\n" +
 	"\x06action\x18\x04 \x01(\x0e2\x14.nexus.v1.RuleActionR\x06action\x12\x1a\n" +
-	"\bpriority\x18\x05 \x01(\x05R\bpriority\"\x12\n" +
+	"\bpriority\x18\x05 \x01(\x05R\bpriority\x12\x14\n" +
+	"\x05exact\x18\x06 \x01(\bR\x05exact\x12\x1d\n" +
+	"\n" +
+	"via_target\x18\a \x01(\tR\tviaTarget\x12\x16\n" +
+	"\x06region\x18\b \x01(\tR\x06region\x12\x14\n" +
+	"\x05fixed\x18\t \x01(\bR\x05fixed\"\x12\n" +
 	"\x10ListRulesRequest\"9\n" +
 	"\x11ListRulesResponse\x12$\n" +
 	"\x05rules\x18\x01 \x03(\v2\x0e.nexus.v1.RuleR\x05rules\"4\n" +
 	"\x0eSetRuleRequest\x12\"\n" +
 	"\x04rule\x18\x01 \x01(\v2\x0e.nexus.v1.RuleR\x04rule\"+\n" +
 	"\x0fSetRuleResponse\x12\x18\n" +
-	"\aversion\x18\x01 \x01(\x04R\aversion\"'\n" +
+	"\aversion\x18\x01 \x01(\x04R\aversion\"9\n" +
 	"\x13ExplainRouteRequest\x12\x10\n" +
-	"\x03dst\x18\x01 \x01(\tR\x03dst\"y\n" +
+	"\x03dst\x18\x01 \x01(\tR\x03dst\x12\x10\n" +
+	"\x03app\x18\x02 \x01(\tR\x03app\"y\n" +
 	"\x14ExplainRouteResponse\x12 \n" +
 	"\vdestination\x18\x01 \x01(\tR\vdestination\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x10\n" +
@@ -555,18 +958,40 @@ const file_nexus_v1_routing_proto_rawDesc = "" +
 	"\x04rule\x18\x01 \x01(\v2\x0e.nexus.v1.RuleR\x04rule\"H\n" +
 	"\x10SimulateResponse\x12\x1a\n" +
 	"\baffected\x18\x01 \x03(\tR\baffected\x12\x18\n" +
-	"\asummary\x18\x02 \x01(\tR\asummary*m\n" +
+	"\asummary\x18\x02 \x01(\tR\asummary\"+\n" +
+	"\x10ListPathsRequest\x12\x17\n" +
+	"\apeer_id\x18\x01 \x01(\fR\x06peerId\"a\n" +
+	"\x11ListPathsResponse\x12$\n" +
+	"\x05paths\x18\x01 \x03(\v2\x0e.nexus.v1.PathR\x05paths\x12&\n" +
+	"\x0flocal_view_only\x18\x02 \x01(\bR\rlocalViewOnly\"\x13\n" +
+	"\x11ListRelaysRequest\"C\n" +
+	"\x12ListRelaysResponse\x12-\n" +
+	"\x06relays\x18\x01 \x03(\v2\x15.nexus.v1.RelayStatusR\x06relays\"\x9c\x01\n" +
+	"\vRelayStatus\x12\x17\n" +
+	"\apeer_id\x18\x01 \x01(\fR\x06peerId\x12\x14\n" +
+	"\x05addrs\x18\x02 \x03(\tR\x05addrs\x12\x1e\n" +
+	"\vlast_rtt_ms\x18\x03 \x01(\x03R\tlastRttMs\x12&\n" +
+	"\x0flast_probe_unix\x18\x04 \x01(\x03R\rlastProbeUnix\x12\x16\n" +
+	"\x06online\x18\x05 \x01(\bR\x06online\"1\n" +
+	"\x15RollbackPolicyRequest\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\x04R\aversion\"2\n" +
+	"\x16RollbackPolicyResponse\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\x04R\aversion*m\n" +
 	"\n" +
 	"RuleAction\x12\x1b\n" +
 	"\x17RULE_ACTION_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12RULE_ACTION_DIRECT\x10\x01\x12\x13\n" +
 	"\x0fRULE_ACTION_VIA\x10\x02\x12\x15\n" +
-	"\x11RULE_ACTION_BLOCK\x10\x032\xa8\x02\n" +
+	"\x11RULE_ACTION_BLOCK\x10\x032\x8c\x04\n" +
 	"\x0eRoutingService\x12D\n" +
 	"\tListRules\x12\x1a.nexus.v1.ListRulesRequest\x1a\x1b.nexus.v1.ListRulesResponse\x12>\n" +
 	"\aSetRule\x12\x18.nexus.v1.SetRuleRequest\x1a\x19.nexus.v1.SetRuleResponse\x12M\n" +
 	"\fExplainRoute\x12\x1d.nexus.v1.ExplainRouteRequest\x1a\x1e.nexus.v1.ExplainRouteResponse\x12A\n" +
-	"\bSimulate\x12\x19.nexus.v1.SimulateRequest\x1a\x1a.nexus.v1.SimulateResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
+	"\bSimulate\x12\x19.nexus.v1.SimulateRequest\x1a\x1a.nexus.v1.SimulateResponse\x12D\n" +
+	"\tListPaths\x12\x1a.nexus.v1.ListPathsRequest\x1a\x1b.nexus.v1.ListPathsResponse\x12G\n" +
+	"\n" +
+	"ListRelays\x12\x1b.nexus.v1.ListRelaysRequest\x1a\x1c.nexus.v1.ListRelaysResponse\x12S\n" +
+	"\x0eRollbackPolicy\x12\x1f.nexus.v1.RollbackPolicyRequest\x1a .nexus.v1.RollbackPolicyResponseB2Z0github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1b\x06proto3"
 
 var (
 	file_nexus_v1_routing_proto_rawDescOnce sync.Once
@@ -581,37 +1006,53 @@ func file_nexus_v1_routing_proto_rawDescGZIP() []byte {
 }
 
 var file_nexus_v1_routing_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_nexus_v1_routing_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_nexus_v1_routing_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_nexus_v1_routing_proto_goTypes = []any{
-	(RuleAction)(0),              // 0: nexus.v1.RuleAction
-	(*Rule)(nil),                 // 1: nexus.v1.Rule
-	(*ListRulesRequest)(nil),     // 2: nexus.v1.ListRulesRequest
-	(*ListRulesResponse)(nil),    // 3: nexus.v1.ListRulesResponse
-	(*SetRuleRequest)(nil),       // 4: nexus.v1.SetRuleRequest
-	(*SetRuleResponse)(nil),      // 5: nexus.v1.SetRuleResponse
-	(*ExplainRouteRequest)(nil),  // 6: nexus.v1.ExplainRouteRequest
-	(*ExplainRouteResponse)(nil), // 7: nexus.v1.ExplainRouteResponse
-	(*SimulateRequest)(nil),      // 8: nexus.v1.SimulateRequest
-	(*SimulateResponse)(nil),     // 9: nexus.v1.SimulateResponse
+	(RuleAction)(0),                // 0: nexus.v1.RuleAction
+	(*Rule)(nil),                   // 1: nexus.v1.Rule
+	(*ListRulesRequest)(nil),       // 2: nexus.v1.ListRulesRequest
+	(*ListRulesResponse)(nil),      // 3: nexus.v1.ListRulesResponse
+	(*SetRuleRequest)(nil),         // 4: nexus.v1.SetRuleRequest
+	(*SetRuleResponse)(nil),        // 5: nexus.v1.SetRuleResponse
+	(*ExplainRouteRequest)(nil),    // 6: nexus.v1.ExplainRouteRequest
+	(*ExplainRouteResponse)(nil),   // 7: nexus.v1.ExplainRouteResponse
+	(*SimulateRequest)(nil),        // 8: nexus.v1.SimulateRequest
+	(*SimulateResponse)(nil),       // 9: nexus.v1.SimulateResponse
+	(*ListPathsRequest)(nil),       // 10: nexus.v1.ListPathsRequest
+	(*ListPathsResponse)(nil),      // 11: nexus.v1.ListPathsResponse
+	(*ListRelaysRequest)(nil),      // 12: nexus.v1.ListRelaysRequest
+	(*ListRelaysResponse)(nil),     // 13: nexus.v1.ListRelaysResponse
+	(*RelayStatus)(nil),            // 14: nexus.v1.RelayStatus
+	(*RollbackPolicyRequest)(nil),  // 15: nexus.v1.RollbackPolicyRequest
+	(*RollbackPolicyResponse)(nil), // 16: nexus.v1.RollbackPolicyResponse
+	(*Path)(nil),                   // 17: nexus.v1.Path
 }
 var file_nexus_v1_routing_proto_depIdxs = []int32{
-	0, // 0: nexus.v1.Rule.action:type_name -> nexus.v1.RuleAction
-	1, // 1: nexus.v1.ListRulesResponse.rules:type_name -> nexus.v1.Rule
-	1, // 2: nexus.v1.SetRuleRequest.rule:type_name -> nexus.v1.Rule
-	1, // 3: nexus.v1.SimulateRequest.rule:type_name -> nexus.v1.Rule
-	2, // 4: nexus.v1.RoutingService.ListRules:input_type -> nexus.v1.ListRulesRequest
-	4, // 5: nexus.v1.RoutingService.SetRule:input_type -> nexus.v1.SetRuleRequest
-	6, // 6: nexus.v1.RoutingService.ExplainRoute:input_type -> nexus.v1.ExplainRouteRequest
-	8, // 7: nexus.v1.RoutingService.Simulate:input_type -> nexus.v1.SimulateRequest
-	3, // 8: nexus.v1.RoutingService.ListRules:output_type -> nexus.v1.ListRulesResponse
-	5, // 9: nexus.v1.RoutingService.SetRule:output_type -> nexus.v1.SetRuleResponse
-	7, // 10: nexus.v1.RoutingService.ExplainRoute:output_type -> nexus.v1.ExplainRouteResponse
-	9, // 11: nexus.v1.RoutingService.Simulate:output_type -> nexus.v1.SimulateResponse
-	8, // [8:12] is the sub-list for method output_type
-	4, // [4:8] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	0,  // 0: nexus.v1.Rule.action:type_name -> nexus.v1.RuleAction
+	1,  // 1: nexus.v1.ListRulesResponse.rules:type_name -> nexus.v1.Rule
+	1,  // 2: nexus.v1.SetRuleRequest.rule:type_name -> nexus.v1.Rule
+	1,  // 3: nexus.v1.SimulateRequest.rule:type_name -> nexus.v1.Rule
+	17, // 4: nexus.v1.ListPathsResponse.paths:type_name -> nexus.v1.Path
+	14, // 5: nexus.v1.ListRelaysResponse.relays:type_name -> nexus.v1.RelayStatus
+	2,  // 6: nexus.v1.RoutingService.ListRules:input_type -> nexus.v1.ListRulesRequest
+	4,  // 7: nexus.v1.RoutingService.SetRule:input_type -> nexus.v1.SetRuleRequest
+	6,  // 8: nexus.v1.RoutingService.ExplainRoute:input_type -> nexus.v1.ExplainRouteRequest
+	8,  // 9: nexus.v1.RoutingService.Simulate:input_type -> nexus.v1.SimulateRequest
+	10, // 10: nexus.v1.RoutingService.ListPaths:input_type -> nexus.v1.ListPathsRequest
+	12, // 11: nexus.v1.RoutingService.ListRelays:input_type -> nexus.v1.ListRelaysRequest
+	15, // 12: nexus.v1.RoutingService.RollbackPolicy:input_type -> nexus.v1.RollbackPolicyRequest
+	3,  // 13: nexus.v1.RoutingService.ListRules:output_type -> nexus.v1.ListRulesResponse
+	5,  // 14: nexus.v1.RoutingService.SetRule:output_type -> nexus.v1.SetRuleResponse
+	7,  // 15: nexus.v1.RoutingService.ExplainRoute:output_type -> nexus.v1.ExplainRouteResponse
+	9,  // 16: nexus.v1.RoutingService.Simulate:output_type -> nexus.v1.SimulateResponse
+	11, // 17: nexus.v1.RoutingService.ListPaths:output_type -> nexus.v1.ListPathsResponse
+	13, // 18: nexus.v1.RoutingService.ListRelays:output_type -> nexus.v1.ListRelaysResponse
+	16, // 19: nexus.v1.RoutingService.RollbackPolicy:output_type -> nexus.v1.RollbackPolicyResponse
+	13, // [13:20] is the sub-list for method output_type
+	6,  // [6:13] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_nexus_v1_routing_proto_init() }
@@ -619,13 +1060,14 @@ func file_nexus_v1_routing_proto_init() {
 	if File_nexus_v1_routing_proto != nil {
 		return
 	}
+	file_nexus_v1_common_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nexus_v1_routing_proto_rawDesc), len(file_nexus_v1_routing_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   9,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

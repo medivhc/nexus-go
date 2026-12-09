@@ -4,7 +4,7 @@
 // @ts-nocheck
 
 import type { BinaryReadOptions, FieldList, JsonReadOptions, JsonValue, PartialMessage, PlainMessage } from "@bufbuild/protobuf";
-import { Message, proto3 } from "@bufbuild/protobuf";
+import { Message, proto3, protoInt64 } from "@bufbuild/protobuf";
 import { Path, Service } from "./common_pb.js";
 
 /**
@@ -72,6 +72,89 @@ export class ListServicesResponse extends Message<ListServicesResponse> {
 
   static equals(a: ListServicesResponse | PlainMessage<ListServicesResponse> | undefined, b: ListServicesResponse | PlainMessage<ListServicesResponse> | undefined): boolean {
     return proto3.util.equals(ListServicesResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.ListAllServicesRequest
+ */
+export class ListAllServicesRequest extends Message<ListAllServicesRequest> {
+  constructor(data?: PartialMessage<ListAllServicesRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListAllServicesRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListAllServicesRequest {
+    return new ListAllServicesRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListAllServicesRequest {
+    return new ListAllServicesRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListAllServicesRequest {
+    return new ListAllServicesRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListAllServicesRequest | PlainMessage<ListAllServicesRequest> | undefined, b: ListAllServicesRequest | PlainMessage<ListAllServicesRequest> | undefined): boolean {
+    return proto3.util.equals(ListAllServicesRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.ListAllServicesResponse
+ */
+export class ListAllServicesResponse extends Message<ListAllServicesResponse> {
+  /**
+   * @generated from field: repeated nexus.v1.Service services = 1;
+   */
+  services: Service[] = [];
+
+  /**
+   * Roster device names that could not be reached (offline or timed
+   * out): their services are absent from services, not an error.
+   *
+   * @generated from field: repeated string unreachable_devices = 2;
+   */
+  unreachableDevices: string[] = [];
+
+  /**
+   * @generated from field: int64 queried_at_unix = 3;
+   */
+  queriedAtUnix = protoInt64.zero;
+
+  constructor(data?: PartialMessage<ListAllServicesResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListAllServicesResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "services", kind: "message", T: Service, repeated: true },
+    { no: 2, name: "unreachable_devices", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 3, name: "queried_at_unix", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListAllServicesResponse {
+    return new ListAllServicesResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListAllServicesResponse {
+    return new ListAllServicesResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListAllServicesResponse {
+    return new ListAllServicesResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListAllServicesResponse | PlainMessage<ListAllServicesResponse> | undefined, b: ListAllServicesResponse | PlainMessage<ListAllServicesResponse> | undefined): boolean {
+    return proto3.util.equals(ListAllServicesResponse, a, b);
   }
 }
 

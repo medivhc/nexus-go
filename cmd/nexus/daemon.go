@@ -3,31 +3,42 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/agent"
 	"github.com/medivhc/nexus-go/internal/console"
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/doctor"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/observe"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
+	"github.com/medivhc/nexus-go/internal/vault"
 )
 
 func init() { Register("daemon", cmdDaemon) }
 
-const daemonUsage = `usage: nexus daemon [--listen :4433]
+const daemonUsage = `usage: nexus daemon [--listen :4433] [--socks-port 1080] [--http-port 8080] [--internal-port 18081] [--upstream-socks5 host:port] [--policy-file path]
 
 Start the daemon: listen for QUIC connections and serve the network.
 
-  --listen <addr>   listen address (default :4433)
+  --listen <addr>         listen address (default :4433)
+  --socks-port <port>     unified entry SOCKS5+HTTP mixed port (default 1080)
+  --http-port <port>      unified entry HTTP proxy port (default 8080)
+  --internal-port <port>  internal SOCKS5 hand-off port (default 18081, reserved)
+  --upstream-socks5 <hp>  upstream SOCKS5 for public UDP / via rules (R111)
+  --policy-file <path>    JSON policy bundle (rules + exits + constraints) applied at start (R125)
 
 Accepted streams are dispatched by kind byte: 0x01 control goes to the
 control dispatcher (join, roster-sync, roster-notice by op byte; an
@@ -42,13 +53,22 @@ roster members only), 0x05 relay goes to the relay forwarder (roster
 members only). Other stream kinds are closed: their owners (file
 0x04) land in later iterations.
 
-Unified entry (M5, I2): the daemon also serves the loopback entry —
+Unified entry (M5): the daemon also serves the loopback entry —
 SOCKS5 :1080 + HTTP proxy :8080 (mihomo embedded, bound to 127.0.0.1
-only). .internal names resolve inside the network and never reach
-public DNS. If the entry fails to start (e.g. the ports are taken),
-the daemon keeps serving QUIC + roster sync and logs the failure
-loudly instead of dying: service access over QUIC still works, only
-the local entry is down.
+only; ports configurable with the flags above). .internal names resolve
+inside the network and never reach public DNS. If the entry fails to
+start (e.g. the ports are taken), the daemon keeps serving QUIC +
+roster sync and logs the failure loudly instead of dying — and
+daemon.json records entry_ok=false with the error, so the failure is
+visible instead of a daemon that claims to listen (遗留 22). The
+internal hand-off port 18081 is reserved (B8): it can never be a
+published service or an entry port, and the publish health probe
+refuses it outright.
+
+Rules (M5, I4): "nexus route set" writes rules to rules.json and the
+entry reloads mihomo live; --policy-file applies a whole bundle at
+start. A rule that names a device exit (exit:<device>) blocks instead
+of drifting — the exit-forward protocol is I5.
 
 Roster sync (I2 Phase 1): a member daemon pulls the roster from the
 manager on start, every 5 minutes, and whenever the manager notifies
@@ -87,21 +107,28 @@ func (v joinCodeVerifier) ConsumeCode(code string) error {
 
 // daemonStatus is the ~/.nexus/daemon.json file this daemon writes while
 // it runs. Format is owned by internal/doctor (see its package doc).
+// EntryOK/EntryError record the unified entry's start outcome
+// (遗留 22): a daemon whose entry failed to bind must not look like
+// one that is listening.
 type daemonStatus struct {
 	PID           int    `json:"pid"`
 	Version       string `json:"version"`
 	StartedAtUnix int64  `json:"started_at_unix"`
 	ListenAddr    string `json:"listen_addr"`
 	ControlAddr   string `json:"control_addr"`
+	EntryOK       bool   `json:"entry_ok"`
+	EntryError    string `json:"entry_error,omitempty"`
 }
 
-func writeDaemonStatus(dir, listenAddr, controlAddr string) (string, error) {
+func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryErr string) (string, error) {
 	st := daemonStatus{
 		PID:           os.Getpid(),
 		Version:       version,
 		StartedAtUnix: time.Now().Unix(),
 		ListenAddr:    listenAddr,
 		ControlAddr:   controlAddr,
+		EntryOK:       entryOK,
+		EntryError:    entryErr,
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
@@ -123,7 +150,7 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFlags(flags, "listen"); err != nil {
+	if err := checkFlags(flags, "listen", "socks-port", "http-port", "internal-port", "upstream-socks5", "policy-file"); err != nil {
 		return err
 	}
 	listen := flags["listen"]
@@ -134,12 +161,41 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return fmt.Errorf("bad --listen %q: %w", listen, err)
 	}
+	entryCfg := routing.DefaultEntryConfig()
+	if v := flags["socks-port"]; v != "" {
+		if n, err := parsePortFlag("socks-port", v); err != nil {
+			return err
+		} else {
+			entryCfg.MixedPort = n
+		}
+	}
+	if v := flags["http-port"]; v != "" {
+		if n, err := parsePortFlag("http-port", v); err != nil {
+			return err
+		} else {
+			entryCfg.HTTPPort = n
+		}
+	}
+	if v := flags["internal-port"]; v != "" {
+		if n, err := parsePortFlag("internal-port", v); err != nil {
+			return err
+		} else {
+			entryCfg.InternalSOCKS = n
+		}
+	}
+	if v := flags["upstream-socks5"]; v != "" {
+		entryCfg.UpstreamSOCKS5 = v
+	}
+	if err := entryCfg.Validate(); err != nil {
+		return err
+	}
+	policyFilePath := flags["policy-file"]
 
 	store, err := identity.DefaultStore()
 	if err != nil {
 		return err
 	}
-	self, _ := store.Self()
+	self, selfPriv := store.Self()
 	// The daemon needs the root public key (roster verification), not
 	// the private half: Root() fails with ErrNotManagingDevice on a
 	// joined member device, so check RootPublic() here. (Live-test
@@ -149,9 +205,26 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("state holds no root key; run `nexus init <name>` or `nexus join <code>` first")
 	}
 	deviceName := deviceNameFromRoster(store, self)
+	dir, err := identity.DefaultDir()
+	if err != nil {
+		return err
+	}
+	// M12: one observer for the whole daemon — transport, relay
+	// pool, terminal manager and routing engine all report to it
+	// (see internal/observe). A sink failure falls back to
+	// memory-only recording; the daemon never fails to start over it.
+	obs, closeObs := newObserver(dir)
+	defer closeObs()
 	tr, err := transport.New(transport.Options{
 		Credentials: store.Credentials(),
 		DeviceName:  deviceName,
+		Observe:     obs,
+		// Handshake-layer revocation (I4, legacy 5): a revoked
+		// peer's QUIC handshake is refused outright, so no TLS
+		// session is established. FileStore.IsRevoked is a local
+		// roster read under the store mutex — cheap enough to run
+		// inside the handshake.
+		Revoked: store.IsRevoked,
 	})
 	if err != nil {
 		return fmt.Errorf("build transport: %w", err)
@@ -160,12 +233,9 @@ func cmdDaemon(args []string) error {
 		return err
 	}
 
-	dir, err := identity.DefaultDir()
-	if err != nil {
-		return err
-	}
-
-	logger := log.New(os.Stderr, "nexus: ", log.LstdFlags)
+	// The shared logger redacts secrets/tokens on every line (M12):
+	// every module that logs through it is covered by the one rule.
+	logger := observe.NewLogger(log.New(os.Stderr, "nexus: ", log.LstdFlags))
 	adapted := relay.AdaptTransport(tr)
 	srv := &relay.Server{
 		Transport: adapted,
@@ -174,7 +244,60 @@ func cmdDaemon(args []string) error {
 		Self:      self,
 		Logger:    logger,
 	}
+	// R126 distribution (fix-i4-review1): the manager serves the
+	// signed connection config it holds, read fresh from disk per
+	// request, so `nexus connconfig issue` takes effect without a
+	// daemon restart. Members serve nothing (no file on disk).
+	srv.ConnConfig = func() *relay.SignedConnectionConfig {
+		signed, err := relay.LoadSignedConnConfig(dir)
+		if err != nil {
+			logger.Printf("connection config: read %s: %v (serving none)", relay.ConnConfigFileName, err)
+			return nil
+		}
+		return signed
+	}
 	pool := relay.NewPool(adapted, store, self)
+	pool.Observe = obs
+	// R126: apply the persisted connection config at startup — the
+	// file the syncer wrote on receipt, or the manager's last
+	// issued one — so the policy is in force before the first pull.
+	if signed, err := relay.LoadSignedConnConfig(dir); err != nil {
+		logger.Printf("connection config: read %s: %v (starting with the default policy)", relay.ConnConfigFileName, err)
+	} else if signed != nil {
+		if err := pool.ApplyConnectionConfig(*signed); err != nil {
+			logger.Printf("connection config: apply v%d failed: %v (starting with the default policy)", signed.Config.Version, err)
+		} else {
+			logger.Printf("connection config: applied v%d (%d relay(s) allowed, transit=%v, max-hops=%d)", signed.Config.Version, len(signed.Config.Relays), signed.Config.TransitAllowed, signed.Config.MaxHopsEffective())
+		}
+	}
+	// Re-advertise the listen addresses (I4 m5-rules, the
+	// :4433/:14533 fix): init/join recorded the --listen flag
+	// (default :4433), and a daemon started on another port would
+	// otherwise leave the roster lying forever — every cross-device
+	// dial goes to the recorded port, not the listening one. The
+	// manager rewrites its own entry (re-signed, version bumped);
+	// a member announces to the manager (op 0x09), which re-signs
+	// it. A failed announce is logged, not fatal: the syncer
+	// retries it after each successful pull while the roster still
+	// shows stale addresses for this device.
+	advertised := parseAddrStrings(localAddrs(int(addr.Port())))
+	if changed, version, err := relay.RefreshOwnEntry(store, self, advertised); err != nil {
+		logger.Printf("roster: re-advertise own listen addresses failed: %v (roster keeps the recorded addresses)", err)
+	} else if changed {
+		logger.Printf("roster: re-advertised listen addresses %v (roster version %d)", advertised, version)
+	} else if _, err := store.Root(); err != nil {
+		// Member (no root key): announce to the manager.
+		if rec, merr := store.Manager(); merr == nil && rec.Peer != self {
+			actx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			version, aerr := relay.AnnounceAddrs(actx, adapted, pool, rec.Peer, relay.ResolveManagerAddrs(store, rec), advertised, self, selfPriv)
+			cancel()
+			if aerr != nil {
+				logger.Printf("roster: announce listen addresses to manager failed: %v (will retry after the next roster pull)", aerr)
+			} else {
+				logger.Printf("roster: manager updated our listen addresses (roster version %d)", version)
+			}
+		}
+	}
 	// The control plane (Connect services over loopback + QUIC 0x01)
 	// is wired after the engine below: all four services register
 	// on one mux before ListenLoopback starts serving, so no
@@ -194,6 +317,7 @@ func cmdDaemon(args []string) error {
 	// loadFailed), so the operator sees the error, fixes or moves
 	// the file, and restarts; nothing is silently dropped.
 	termMgr := newTerminalManager(dir, store, tr, pool, self, deviceName)
+	termMgr.Observe = obs
 	if err := termMgr.Load(); err != nil {
 		logger.Printf("terminal: load sessions: %v (starting with no sessions)", err)
 	}
@@ -221,12 +345,53 @@ func cmdDaemon(args []string) error {
 		Store:     store,
 		Pool:      pool,
 		Self:      self,
-		Logger:    logger,
-		OnRevoked: terminateRevoked,
+		// Re-advertise retry (see above): after each successful
+		// pull the syncer announces the listen addresses again
+		// while the roster still shows stale ones for this device.
+		AdvertiseAddrs: advertised,
+		SelfKey:        selfPriv,
+		Logger:         logger,
+		OnRevoked:      terminateRevoked,
+		// R126: persist a received connection config to disk — the
+		// file the next daemon start loads before the first pull,
+		// and the file this daemon's own poller re-reads.
+		OnConnectionConfig: func(signed relay.SignedConnectionConfig) {
+			if err := relay.SaveSignedConnConfig(dir, signed); err != nil {
+				logger.Printf("connection config: persist v%d failed: %v", signed.Config.Version, err)
+				return
+			}
+			logger.Printf("connection config: persisted v%d", signed.Config.Version)
+		},
 		OnStatus: func(st relay.SyncStatus) {
 			if err := writeSyncStatus(dir, st); err != nil {
 				logger.Printf("write sync status: %v", err)
 			}
+		},
+	}
+	// M8 (Vault, I4): the local encrypted store + the syncer that
+	// carries secrets to the owner's other devices over their control
+	// planes (control.DialPeer). A local Put pushes out through the
+	// VaultService OnPut hook (registered with the control plane
+	// below); a roster change triggers a pull via OnRosterNotice.
+	// A vault that cannot initialise fails the daemon start: a
+	// state directory that cannot hold a key cannot hold daemon
+	// state either, so failing fast with a clear error beats
+	// serving a network whose Vault silently answers nothing.
+	vaultStore, err := vault.New(dir)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	vaultSyncer := &vault.Syncer{
+		Store:  store,
+		Vault:  vaultStore,
+		Self:   self,
+		Logger: logger,
+		DialPeer: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (vault.RemoteVault, func(), error) {
+			c, closeFn, err := control.DialPeer(ctx, adapted, peer, addrs)
+			if err != nil {
+				return nil, nil, err
+			}
+			return c.RemoteVault(), closeFn, nil
 		},
 	}
 	if rec, err := store.Manager(); err == nil {
@@ -235,31 +400,62 @@ func cmdDaemon(args []string) error {
 	srv.OnManagerConn = syncer.Trigger
 	srv.OnRosterNotice = func(version uint64) {
 		syncer.Trigger()
+		vaultSyncer.Trigger()
 	}
 	watcher := &relay.RosterWatcher{
 		Transport: adapted,
 		Store:     store,
 		Self:      self,
 		Terminate: terminateRevoked,
+		// Primary revocation push (I4, legacy 6): broadcast each new
+		// version to live control-channel subscribers; the watcher
+		// still dials out op 0x03 notices for unsubscribed members.
+		Broadcast: srv.Broadcast,
 		Logger:    logger,
 	}
 
-	// M5 (I2): routing engine + service dispatcher + unified entry.
+	// M5 (I4): routing engine + service dispatcher + unified entry.
 	// The engine owns the published-service registry and name
 	// resolution; the dispatcher serves inbound 0x03 service streams
-	// (direct and relayed); the entry serves SOCKS5 :1080 + HTTP
-	// :8080 on loopback only. The entry is best-effort: if its ports
-	// are taken it logs loudly and the daemon keeps serving QUIC.
+	// (direct and relayed); the entry serves SOCKS5 + HTTP on
+	// loopback only, with ports from the daemon flags. The entry is
+	// best-effort: if its ports are taken it logs loudly and the
+	// daemon keeps serving QUIC — but daemon.json records
+	// entry_ok=false, so nothing claims to listen that does not
+	// (遗留 22). Remote service queries (ListAllServices / remote
+	// Resolve) go over the QUIC control plane via remoteServiceLister.
 	engine := routing.NewEngine(dir, store, self, routing.NewRelayDialer(adapted, pool))
 	engine.Logger = logger
+	engine.Observe = obs
+	engine.RemoteLister = &remoteServiceLister{store: store, dialer: routing.NewRelayDialer(adapted, pool)}
+	if policyFilePath != "" {
+		pf, err := loadPolicyFile(policyFilePath)
+		if err != nil {
+			return err
+		}
+		if _, err := engine.ApplyPolicyBundle(pf.Rules, pf.Exits, pf.Policy); err != nil {
+			return fmt.Errorf("apply policy file %s: %w", policyFilePath, err)
+		}
+		logger.Printf("policy file %s applied (%d rules, %d exits)", policyFilePath, len(pf.Rules), len(pf.Exits))
+	}
 	dispatcher := &routing.ServiceDispatcher{Engine: engine, Logger: logger}
 	srv.ServiceHandler = dispatcher.Handle
-	entry := routing.NewEntry(engine, routing.DefaultEntryConfig())
+	entry := routing.NewEntry(engine, entryCfg)
+	// Rule changes (SetRule / policy apply / rollback) reload the
+	// mihomo entry live; a failed reload is logged loudly, never
+	// silently swallowed.
+	engine.OnRulesChanged = func(rules []routing.Rule) {
+		if err := entry.Reload(rules); err != nil {
+			logger.Printf("mihomo rule reload failed: %v (previous rules still in effect)", err)
+		}
+	}
+	entryOK, entryErr := true, ""
 	if err := entry.Start(); err != nil {
-		logger.Printf("unified entry (SOCKS5 :1080 / HTTP :8080) failed to start: %v (QUIC service access still works)", err)
+		entryOK, entryErr = false, err.Error()
+		logger.Printf("unified entry (SOCKS5 :%d / HTTP :%d) failed to start: %v", entryCfg.MixedPort, entryCfg.HTTPPort, err)
 	} else {
 		defer entry.Stop()
-		logger.Printf("unified entry listening on 127.0.0.1:1080 (SOCKS5) and 127.0.0.1:8080 (HTTP)")
+		logger.Printf("unified entry listening on 127.0.0.1:%d (SOCKS5) and 127.0.0.1:%d (HTTP)", entryCfg.MixedPort, entryCfg.HTTPPort)
 	}
 
 	// Control plane (I2 integration): one Connect handler serves the
@@ -289,7 +485,7 @@ func cmdDaemon(args []string) error {
 	ctrlSrv.RegisterNode(control.NewNodeService(store).WithJoiner(adapted, pool, self, deviceName, localAddrs(int(addr.Port()))))
 	ctrlSrv.RegisterTerminal(control.NewTerminalService(termMgr))
 	ctrlSrv.RegisterDirectory(control.NewDirectoryService(engine))
-	ctrlSrv.RegisterRouting(control.NewRoutingService(engine))
+	ctrlSrv.RegisterRouting(control.NewRoutingService(engine).WithPaths(adapted, pool, store))
 	doctorRunner, err := doctor.NewRunner(doctor.Options{
 		HomeDir:   dir,
 		Store:     store,
@@ -298,7 +494,46 @@ func cmdDaemon(args []string) error {
 	if err != nil {
 		return fmt.Errorf("doctor runner: %w", err)
 	}
-	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner))
+	ctrlSrv.RegisterDoctor(control.NewDoctorService(doctorRunner,
+		// P4 (M12): remote diagnosis dials a roster peer over the
+		// same adapted transport and relay pool the daemon already
+		// uses, resolving the peer against this daemon's roster.
+		control.WithRemoteDoctor(control.NewRemoteDoctorDialer(adapted, pool, store))))
+	// M8 (Vault, I4): the VaultService serves the local store; its
+	// OnPut hook pushes each stored secret to the owner's other
+	// devices (best-effort, in its own goroutine — a slow or offline
+	// peer must never stall the PutSecret response; the peer's
+	// periodic pull is the backstop).
+	vaultSvc := control.NewVaultService(vaultStore)
+	vaultSvc.OnPut = func(name string) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			// PushSecretWithRetry (M-1): bounded exponential
+			// backoff, never a hot retry — a failing peer backs
+			// off per attempt and the call gives up after 5
+			// rounds, leaving the peer's periodic pull as the
+			// backstop.
+			if err := vaultSyncer.PushSecretWithRetry(ctx, name); err != nil {
+				logger.Printf("vault: push secret to peers failed: %v", err)
+			}
+		}()
+	}
+	ctrlSrv.RegisterVault(vaultSvc)
+	// M9 (I4): the agent runtime. The Runner executes tasks on this
+	// daemon (terminal_exec via the terminal Manager, service_query
+	// via the routing Engine); its question store is the ask_human
+	// mailbox. Tasks from a previous daemon run are reconciled by
+	// NewRunner (a "running" record becomes failed, honestly).
+	agentDir := filepath.Join(dir, "agent")
+	agentQuestions := agent.NewQuestionStore(filepath.Join(agentDir, "questions"))
+	agentQuestions.Logger = logger
+	agentRunner, err := agent.NewRunner(agentDir, termMgr, engine, agentQuestions)
+	if err != nil {
+		return fmt.Errorf("agent runtime: %w", err)
+	}
+	agentRunner.Logger = logger
+	ctrlSrv.RegisterAgent(control.NewAgentService(agentRunner, agentQuestions))
 	// Web console (M10, I3 integration): the daemon serves the built
 	// console at "/" on the loopback listener. Static files are not
 	// token-gated (see control.Server.SetConsoleHandler); every API
@@ -309,7 +544,7 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("control plane loopback: %w", err)
 	}
 	srv.ControlHTTP = ctrlSrv.ServeStream
-	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr)
+	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr, entryOK, entryErr)
 	if err != nil {
 		return fmt.Errorf("write daemon status: %w", err)
 	}
@@ -327,8 +562,39 @@ func cmdDaemon(args []string) error {
 	// The syncer pulls on start and every 5 minutes (and on trigger);
 	// the watcher only acts on the managing device (it logs once and
 	// returns elsewhere), so starting both unconditionally is safe.
+	// The control channel is the member side of the persistent push
+	// (I4, legacy 6): it subscribes to the manager and triggers a
+	// pull on every version frame, so revocations converge in
+	// seconds instead of on the next 5-minute pull. It runs only on
+	// non-managing devices — the manager already knows its own
+	// version, and subscribing to itself would be a loopback no-op.
 	go syncer.Run(ctx)
 	go watcher.Run(ctx)
+	// R126 live reload: the manager's CLI writes connconfig.json
+	// while the daemon runs — re-read it every 10s and apply newer
+	// versions, so an issued config reaches this daemon's own pool
+	// without a restart. On a member the file only changes when the
+	// syncer persists a received config, so the poll is a no-op
+	// there (a version that is not newer is skipped).
+	go applyConnConfigPoller(ctx, dir, pool, logger)
+	if _, err := store.Root(); err != nil {
+		channel := &relay.ControlChannel{
+			Transport: adapted,
+			Store:     store,
+			Pool:      pool,
+			Self:      self,
+			Logger:    logger,
+			OnVersion: func(uint64) { syncer.Trigger() },
+		}
+		go channel.Run(ctx)
+	}
+	// The vault syncer pulls on the same cadence (start + 5 minutes +
+	// trigger): secrets converge the same way the roster does.
+	go vaultSyncer.Run(ctx)
+	// M9: the question watcher wakes AskHuman waiters whose question
+	// was answered by another process (`nexus agent answer` writes
+	// the answer file; the RPC waiter lives here).
+	go agentQuestions.Watch(ctx)
 
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)
@@ -336,6 +602,47 @@ func cmdDaemon(args []string) error {
 	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err
+}
+
+// applyConnConfigPoller re-reads connconfig.json every 10s and applies
+// newer versions to the pool (R126 live reload for the manager's
+// CLI-issued configs). A version that is not newer is the steady
+// state, not an error; any other apply failure is logged loudly.
+func applyConnConfigPoller(ctx context.Context, dir string, pool *relay.PoolImpl, logger *log.Logger) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			signed, err := relay.LoadSignedConnConfig(dir)
+			if err != nil {
+				logger.Printf("connection config: read %s: %v", relay.ConnConfigFileName, err)
+				continue
+			}
+			if signed == nil || signed.Config.Version <= pool.ConnectionConfig().Version {
+				continue
+			}
+			if err := pool.ApplyConnectionConfig(*signed); err != nil {
+				if errors.Is(err, relay.ErrConnConfigNotNewer) {
+					continue // a syncer apply landed first; steady state
+				}
+				logger.Printf("connection config: apply v%d failed: %v", signed.Config.Version, err)
+				continue
+			}
+			logger.Printf("connection config: applied v%d (%d relay(s) allowed, transit=%v, max-hops=%d)", signed.Config.Version, len(signed.Config.Relays), signed.Config.TransitAllowed, signed.Config.MaxHopsEffective())
+		}
+	}
+}
+
+// parsePortFlag parses a --<name> <port> daemon flag value.
+func parsePortFlag(name, v string) (int, error) {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, fmt.Errorf("bad --%s %q: want a port 1-65535", name, v)
+	}
+	return n, nil
 }
 
 // deviceNameFromRoster returns this device's roster name, falling back

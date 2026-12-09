@@ -16,8 +16,10 @@ import (
 
 // RevocationChecker is the optional Store extension consulted by
 // handleConn: a store that implements it (FileStore does, via
-// IsRevoked) has its revocation list enforced on inbound connections.
-// A store without it keeps the old behaviour (no check).
+// IsRevoked) has its revocation list enforced on inbound connections
+// as defence in depth — since I4 the primary enforcement is the
+// transport's Revoked callback, which refuses the QUIC handshake
+// itself. A store without it keeps the old behaviour (no check).
 type RevocationChecker interface {
 	IsRevoked(core.PeerID) bool
 }
@@ -26,8 +28,9 @@ type RevocationChecker interface {
 // accepts streams on each and routes by the first kind byte (DESIGN §4):
 //
 //	0x01 control -> control dispatcher (op byte: join / roster-sync /
-//	                  roster-notice; see roster_sync.go). Since I2
-//	                  Phase 2 the dispatcher first peeks one byte:
+//	                  roster-notice / identify / subscribe; see
+//	                  roster_sync.go). Since I2 Phase 2 the dispatcher
+//	                  first peeks one byte:
 //	                  an HTTP method start (GET/POST) goes to
 //	                  ControlHTTP (M3 Connect over the stream),
 //	                  op bytes go to the op handlers.
@@ -62,6 +65,14 @@ type Server struct {
 	// connection from ManagerPeer is accepted. It must never block:
 	// the daemon wires it to the roster syncer's Trigger.
 	OnManagerConn func()
+	// ConnConfig, when set, returns the signed connection config
+	// this device currently holds (R126): the daemon sets it to a
+	// closure reading connconfig.json from the state dir, so the
+	// roster-sync handler serves a CLI-issued config without a
+	// daemon restart and members pull it on their next sync. Read
+	// at request time (the handler holds a closure over this
+	// field), so it must be set before Serve starts.
+	ConnConfig func() *SignedConnectionConfig
 	// OnRosterNotice, when set, runs when a roster-notice (op 0x03)
 	// arrives naming a new roster version. It runs on the stream
 	// handler's goroutine and must never block; the daemon wires it
@@ -103,11 +114,21 @@ type Server struct {
 	// streams) and may run long: an attach lives as long as the
 	// client stays attached.
 	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
+	// Rendezvous is the hole-punch coordination registry (R130, op
+	// 0x07). Nil means a fresh registry is created by init().
+	Rendezvous *RendezvousRegistry
+	// Reachability is the reachability-advert store (R133, op 0x08).
+	// Nil means a fresh store is created by init().
+	Reachability *ReachabilityStore
 
-	join    *JoinHandler
-	sync    *RosterSyncHandler
-	forward *Forwarder
-	once    sync.Once
+	join      *JoinHandler
+	sync      *RosterSyncHandler
+	identify  *IdentifyHandler
+	subscribe *SubscribeHandler
+	subs      *SubscriberRegistry
+	announce  *AddrAnnounceHandler
+	forward   *Forwarder
+	once      sync.Once
 
 	// conns is the live inbound connection registry, keyed by peer:
 	// revocation propagation (I2-TASK.md §1 (b)) closes a newly
@@ -126,7 +147,26 @@ func (s *Server) logf(format string, args ...any) {
 func (s *Server) init() {
 	s.once.Do(func() {
 		s.join = &JoinHandler{Store: s.Store, Verifier: s.Verifier, Logger: s.Logger}
-		s.sync = &RosterSyncHandler{Store: s.Store, Logger: s.Logger}
+		s.sync = &RosterSyncHandler{Store: s.Store, Logger: s.Logger, ConnConfig: func() *SignedConnectionConfig {
+			// Read the field at request time, not init time: the
+			// daemon sets Server.ConnConfig before Serve starts,
+			// and a closure over the field (not the value) keeps
+			// the handler serving whatever the daemon installed.
+			if s.ConnConfig == nil {
+				return nil
+			}
+			return s.ConnConfig()
+		}}
+		s.identify = &IdentifyHandler{Store: s.Store, Logger: s.Logger}
+		s.subs = NewSubscriberRegistry()
+		s.subscribe = &SubscribeHandler{Store: s.Store, Subs: s.subs, Logger: s.Logger}
+		s.announce = &AddrAnnounceHandler{Store: s.Store, Logger: s.Logger}
+		if s.Rendezvous == nil {
+			s.Rendezvous = NewRendezvousRegistry()
+		}
+		if s.Reachability == nil {
+			s.Reachability = NewReachabilityStore()
+		}
 		s.conns = map[core.PeerID]map[Conn]struct{}{}
 		// Local delivery for relay streams addressed to this node. An
 		// explicit Endpoint (tests, M4/M5 later) wins; otherwise the
@@ -184,15 +224,18 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) handleConn(ctx context.Context, conn Conn) {
 	defer conn.Close()
 	// Revocation is enforced here, before any stream is served: a
-	// revoked peer's connection is closed without dispatch. Boundary,
-	// stated plainly: the QUIC handshake already completed before
-	// Accept returned, so this does NOT stop a revoked peer's TLS
-	// session from being established — it only withholds all stream
-	// service (0x01 join, 0x05 relay) on this node. Refusing the
-	// handshake itself is a transport-level hook and I4 work. (A
-	// revoked peer is also absent from the roster, so the Forwarder's
-	// membership check would refuse it anyway; this closes the door
-	// one step earlier, at the connection.)
+	// revoked peer's connection is closed without dispatch. Since I4
+	// this is defence in depth, not the enforcement point: when the
+	// transport was built with a Revoked callback (the daemon wires
+	// store.IsRevoked), the QUIC handshake itself already refused
+	// the revoked peer and Accept never saw the connection. This
+	// check still matters for transports built without the callback
+	// (tests, other callers) and for a peer revoked after its
+	// session was established — the live-connection registry below
+	// (TerminatePeers) cuts those off. (A revoked peer is also
+	// absent from the roster, so the Forwarder's membership check
+	// would refuse it anyway; this closes the door one step earlier,
+	// at the connection.)
 	peer, err := conn.PeerID()
 	if err == nil {
 		if rc, ok := s.Store.(RevocationChecker); ok && rc.IsRevoked(peer) {
@@ -290,7 +333,7 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 			s.logf("control stream: unauthenticated peer: %v", err)
 			return
 		}
-		if err := s.dispatchControl(ctx, peer, stream); err != nil {
+		if err := s.dispatchControl(ctx, conn, peer, stream); err != nil {
 			s.logf("control stream: %v", err)
 		}
 	case transport.StreamService:
@@ -361,7 +404,7 @@ func isAdmittedMember(store identity.Store, peer core.PeerID) bool {
 // and roster-sync (0x02) reads its request frame first, then checks
 // membership, because a refusal frame must follow the client's
 // already-written request on a synchronous transport.
-func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream Stream) error {
+func (s *Server) dispatchControl(ctx context.Context, conn Conn, peer core.PeerID, stream Stream) error {
 	s.init()
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	b, err := ReadKind(stream)
@@ -387,7 +430,7 @@ func (s *Server) dispatchControl(ctx context.Context, peer core.PeerID, stream S
 		s.ControlHTTP(ps)
 		return nil
 	}
-	return s.handleControlOp(ctx, peer, ps)
+	return s.handleControlOpConn(ctx, conn, peer, ps)
 }
 
 // handleTerminalStream routes one 0x02 terminal stream to the M4
@@ -409,10 +452,24 @@ func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, str
 // handleControlOp routes one 0x01 control stream by its op byte (see
 // roster_sync.go for the op table): join (0x01) to the JoinHandler,
 // roster-sync (0x02) to the RosterSyncHandler, roster-notice (0x03) to
-// the notice callback. The op byte is read here, so the join handler's
-// own layout (Handshake first) is unchanged, and the relayed control
-// endpoint routes through this same function with the originator peer.
+// the notice callback, identify (0x04) to the IdentifyHandler,
+// subscribe (0x05) to the SubscribeHandler, NAT probe (0x06) to the
+// NAT probe handler, rendezvous (0x07) to the rendezvous handler,
+// reachability advert (0x08) to the reachability handler, and address
+// announce (0x09) to the AddrAnnounceHandler. The op byte is read
+// here, so the join handler's own layout (Handshake first) is
+// unchanged, and the relayed control endpoint routes through this same
+// function with the originator peer.
+//
+// conn is nil on the relayed path (the endpoint has no direct
+// connection to the requester): ops that need the transport-level
+// connection — the NAT probe, which reports the observed address —
+// refuse there instead of inventing an address.
 func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream Stream) error {
+	return s.handleControlOpConn(ctx, nil, peer, stream)
+}
+
+func (s *Server) handleControlOpConn(ctx context.Context, conn Conn, peer core.PeerID, stream Stream) error {
 	s.init()
 	setReadDeadline(stream, time.Now().Add(joinReadTimeout))
 	op, err := ReadKind(stream)
@@ -427,10 +484,32 @@ func (s *Server) handleControlOp(ctx context.Context, peer core.PeerID, stream S
 		return s.sync.HandleAs(ctx, peer, stream)
 	case controlOpRosterNotice:
 		return s.handleRosterNotice(peer, stream)
+	case controlOpIdentify:
+		return s.identify.Handle(ctx, stream)
+	case controlOpSubscribe:
+		return s.subscribe.HandleAs(ctx, peer, stream)
+	case controlOpNATProbe:
+		return s.handleNATProbe(conn, peer, stream)
+	case controlOpRendezvous:
+		return s.handleRendezvous(peer, stream)
+	case controlOpReachability:
+		return s.handleReachability(peer, stream)
+	case controlOpAnnounceAddrs:
+		return s.announce.HandleAs(ctx, peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)
 	}
+}
+
+// Broadcast sends a roster version to every live control-channel
+// subscriber (I4, legacy 6). It is safe to call before Serve (the
+// registry is created lazily) and from any goroutine; a failed write
+// drops that subscriber. The RosterWatcher calls it on every roster
+// change, alongside the dial-out notice fallback.
+func (s *Server) Broadcast(version uint64) {
+	s.init()
+	s.subs.Broadcast(version)
 }
 
 // handleRosterNotice reads one roster-notice (op 0x03): an 8-byte

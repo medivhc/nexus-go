@@ -2,9 +2,12 @@
 // proto responses. Used to develop the four pages before M3 is complete
 // (DoctorService server, real ExplainRoute RTT) and as the offline demo.
 // Data mirrors the Stitch v2 design screens (stitch-*-v2.png): the same
-// six devices, eight services, three live tunnels, relay pool and the
+// seven devices, eight services, relay pool and the
 // "10 项通过、2 项提示" doctor report — including the rules-telemetry
 // warning that the overview page shows as its bottom banner.
+// racknerd-1e8245e is a roster device here (it is a real mesh member in
+// production): ListRelays names relays via the roster, so a relay that
+// is not in the roster could not be named on the paths page.
 //
 // Scenarios (query param ?mock=...):
 //   default — the full design-screen dataset.
@@ -18,7 +21,12 @@ import {
   Service,
 } from "../gen/nexus/v1/common_pb.js";
 import { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
-import { Rule } from "../gen/nexus/v1/routing_pb.js";
+import {
+  ListPathsResponse,
+  RelayStatus,
+  Rule,
+  RuleAction,
+} from "../gen/nexus/v1/routing_pb.js";
 import type {
   Api,
   DoctorReport,
@@ -95,6 +103,37 @@ function path(
   });
 }
 
+/** Server id format (internal/relay/paths.go): "<via>:<hex peer[:4]>".
+ *  The paths page attributes a ListPaths row to its destination device
+ *  by this prefix — no other Path field names the destination. */
+function pathId(via: string, deviceName: string): string {
+  return `${via}:${hex(peerId(deviceName).slice(0, 4))}`;
+}
+
+/** Paths from this node to one device, mirroring the resolve() values
+ *  for that device. The design screen's per-service rows collapse to
+ *  one row per destination device under ListPaths. */
+function pathsTo(deviceName: string): Path[] {
+  switch (deviceName) {
+    case "NU-SH-1217":
+      return [path(pathId("direct", deviceName), "direct", undefined, 18, 0, 93)];
+    case "手机":
+      return [path(pathId("direct", deviceName), "direct", undefined, 24, 0, 90)];
+    case "MacBook Pro":
+      return [path(pathId("relay", deviceName), "relay", "sg-relay-01", 142, 0, 55)];
+    case "nas-home":
+      // Offline: the direct dial fails, so no direct row; the relay row
+      // survives from the probe cache with RTT 0 ("未测得", never 0 ms).
+      return [path(pathId("relay", deviceName), "relay", "sg-relay-01", 0, 0, 20)];
+    case "sg-relay-01":
+      return [path(pathId("direct", deviceName), "direct", undefined, 142, 0, 55)];
+    case "racknerd-1e8245e":
+      return [path(pathId("direct", deviceName), "direct", undefined, 161, 0, 50)];
+    default:
+      return [];
+  }
+}
+
 function check(
   name: string,
   status: string,
@@ -104,16 +143,6 @@ function check(
   return new CheckEvent({ name, status, detail, hint });
 }
 
-/** Relay-pool entry. The proto has no ListRelays RPC; the live client
- *  derives the pool from ExplainRoute/Resolve responses (see connect.ts),
- *  so the mock carries the same shape the pages render. */
-export interface MockRelay {
-  name: string;
-  rttMs: number | null;
-  online: boolean;
-  lastProbeAgoSec: number | null;
-}
-
 const DEFAULT_DEVICES: Device[] = [
   device("xc-pc-linux", true, { terminal: "1", service: "1", exit: "1" }, 0),
   device("NU-SH-1217", true, { terminal: "1", service: "1" }, 0),
@@ -121,6 +150,7 @@ const DEFAULT_DEVICES: Device[] = [
   device("MacBook Pro", true, { terminal: "1", service: "1" }, 0),
   device("nas-home", false, { service: "1" }, 2 * 3600),
   device("sg-relay-01", true, { relay: "1", service: "1" }, 0),
+  device("racknerd-1e8245e", true, { relay: "1" }, 0),
 ];
 
 const DEFAULT_SERVICES: Service[] = [
@@ -132,11 +162,6 @@ const DEFAULT_SERVICES: Service[] = [
   service("Grafana", "sg-relay-01", "http", 3000, Health.DEGRADED),
   service("files", "手机", "tcp", 8080, Health.OK),
   service("notes", "MacBook Pro", "http", 3000, Health.OK),
-];
-
-const DEFAULT_RELAYS: MockRelay[] = [
-  { name: "sg-relay-01", rttMs: 142, online: true, lastProbeAgoSec: 12 },
-  { name: "racknerd-1e8245e", rttMs: null, online: true, lastProbeAgoSec: 8 },
 ];
 
 /** Per-destination canned ExplainRoute answers (design-screen values).
@@ -203,6 +228,49 @@ const DEFAULT_CHECKS: CheckEvent[] = [
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** First-match-wins decision for the mock's Simulate, mirroring the
+ *  engine's R150 order (layer, then priority, then specificity).
+ *  Exactness is the Rule.exact field. */
+function mockDecide(rules: Rule[], dst: string, app = ""): string {
+  const layer = (r: Rule): number => {
+    if (r.app && (r.domain || r.cidr)) return 0;
+    if (r.app) return 1;
+    if (r.domain || r.cidr) return 2;
+    return 3;
+  };
+  const matches = (r: Rule): boolean => {
+    if (r.app && app && r.app.toLowerCase() !== app.toLowerCase()) {
+      return false;
+    }
+    if (r.domain) {
+      const d = dst.toLowerCase();
+      const want = r.domain.toLowerCase();
+      if (r.exact ? d !== want : !(d === want || d.endsWith(`.${want}`))) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const specificity = (r: Rule): number =>
+    (r.exact ? 1000 : 0) + r.domain.length;
+  const sorted = [...rules]
+    .filter(matches)
+    .sort(
+      (a, b) =>
+        layer(a) - layer(b) ||
+        b.priority - a.priority ||
+        specificity(b) - specificity(a),
+    );
+  if (sorted.length === 0) return "direct (内置默认)";
+  const action =
+    sorted[0].action === RuleAction.BLOCK
+      ? "block"
+      : sorted[0].action === RuleAction.VIA
+        ? "via"
+        : "direct";
+  return `${action} (规则)`;
+}
+
 function hex(bytes: Uint8Array): string {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -210,17 +278,30 @@ function hex(bytes: Uint8Array): string {
 export class MockApi implements Api {
   private devices: Device[];
   private services: Service[];
-  readonly relays: MockRelay[];
   private checks: CheckEvent[];
+  private secrets: Map<string, string>;
   private rosterVersion = 6n;
   private empty: boolean;
+  /** User rules (the built-in default is appended by listRules). */
+  private rules: Rule[] = [];
+  private rulesVersion = 0n;
+  /** Policy snapshots by version (R125 rollback in the mock). */
+  private rulesHistory = new Map<bigint, Rule[]>();
 
   constructor(scenario = "default") {
     this.empty = scenario === "empty";
     this.devices = this.empty ? [] : DEFAULT_DEVICES.map((d) => d);
     this.services = this.empty ? [] : DEFAULT_SERVICES.map((s) => s);
-    this.relays = this.empty ? [] : DEFAULT_RELAYS.map((r) => ({ ...r }));
     this.checks = this.empty ? [] : DEFAULT_CHECKS.map((c) => c);
+    // Demo vault entries (fake values, same shape as the real store).
+    this.secrets = new Map(
+      this.empty
+        ? []
+        : [
+            ["github-token", "ghp-demo-only-not-a-real-token"],
+            ["wifi-password", "demo-wifi-password"],
+          ],
+    );
   }
 
   private async lag(): Promise<void> {
@@ -284,6 +365,13 @@ export class MockApi implements Api {
     return [...this.services];
   }
 
+  async listAllServices() {
+    await this.lag();
+    // The mock has one registry for all devices, so the fan-out
+    // always answers; unreachable stays empty.
+    return { services: [...this.services], unreachableDevices: [] as string[] };
+  }
+
   async publishService(svc: Service) {
     await this.lag();
     if (this.services.some((s) => s.name === svc.name)) {
@@ -326,7 +414,59 @@ export class MockApi implements Api {
     return { service: svc, paths };
   }
 
-  async explainRoute(dst: string): Promise<RouteExplanation> {
+  async listPaths(peerId?: Uint8Array<ArrayBuffer>): Promise<ListPathsResponse> {
+    await this.lag();
+    // Self is the first device (design screen: 本机 · xc-pc-linux); the
+    // real server skips self for an empty peer_id, so the mock does too.
+    const self = this.devices[0];
+    const targets = this.devices.filter(
+      (d) => !self || hex(d.peerId) !== hex(self.peerId),
+    );
+    if (peerId && peerId.length > 0) {
+      const hit = targets.find((d) => hex(d.peerId) === hex(peerId));
+      if (!hit) {
+        throw new ConnectError("设备不在名册中", Code.NotFound);
+      }
+      return new ListPathsResponse({
+        paths: pathsTo(hit.name),
+        localViewOnly: true,
+      });
+    }
+    return new ListPathsResponse({
+      paths: targets.flatMap((d) => pathsTo(d.name)),
+      localViewOnly: true,
+    });
+  }
+
+  async listRelays(): Promise<RelayStatus[]> {
+    await this.lag();
+    if (this.empty) return [];
+    // Design-screen pool: sg-relay-01 probed 12s ago at 142 ms;
+    // racknerd-1e8245e probed 8s ago with no RTT (last_rtt_ms 0 =
+    // unprobed — the page renders "未探测", never "0 ms").
+    const now = Math.floor(Date.now() / 1000);
+    const byName = new Map(this.devices.map((d) => [d.name, d]));
+    const relay = (
+      name: string,
+      lastRttMs: number,
+      lastProbeAgoSec: number,
+    ): RelayStatus => {
+      const d = byName.get(name);
+      return new RelayStatus({
+        peerId: peerId(name),
+        addrs: d ? [...d.addrs] : [],
+        lastRttMs: BigInt(lastRttMs),
+        lastProbeUnix: BigInt(now - lastProbeAgoSec),
+        online: d ? d.online : true,
+      });
+    };
+    return [
+      relay("sg-relay-01", 142, 12),
+      relay("racknerd-1e8245e", 0, 8),
+    ];
+  }
+
+  async explainRoute(dst: string, app = ""): Promise<RouteExplanation> {
     await this.lag();
     const key = dst.trim();
     const hit = EXPLAINS[key];
@@ -336,12 +476,16 @@ export class MockApi implements Api {
     // No canned `.internal` answer. Mirror the real engine contract
     // (internal/routing/engine.go Explain): a bare name is a public
     // name — default direct exit, never probed, RTT 0. An unknown
-    // `.internal` name is NotFound, as before.
+    // `.internal` name is NotFound, as before. An app-scoped rule
+    // only matches when the app matches (mockDecide takes app).
     if (!key.endsWith(".internal")) {
+      const decided = mockDecide(this.rules, key, app);
       return {
         destination: key,
-        reason: "公网名：默认直连出口",
-        via: "direct",
+        reason: decided.startsWith("direct (内置默认)")
+          ? "公网名：默认直连出口"
+          : `公网名：${decided}`,
+        via: decided.startsWith("block") ? "blocked" : decided.startsWith("via") ? "via" : "direct",
         rttMs: 0n,
       };
     }
@@ -353,10 +497,104 @@ export class MockApi implements Api {
 
   async listRules(): Promise<Rule[]> {
     await this.lag();
-    // I2: the rule engine is not implemented; the built-in default rule only.
+    // I4: the rule engine is live; user rules first (R150 order is
+    // the server's job — the mock keeps insertion order), then the
+    // built-in default (.internal -> direct) last.
+    const sorted = [...this.rules].sort((a, b) => b.priority - a.priority);
     return [
-      new Rule({ app: "", domain: "", cidr: "", priority: 0 }),
+      ...sorted,
+      new Rule({
+        domain: ".internal",
+        action: RuleAction.DIRECT,
+        priority: 0,
+      }),
     ];
+  }
+
+  async setRule(rule: Rule): Promise<bigint> {
+    await this.lag();
+    if (!rule.app && !rule.domain && !rule.cidr) {
+      throw new ConnectError(
+        "规则至少需要 app、域名或地址段中的一个",
+        Code.InvalidArgument,
+      );
+    }
+    const i = this.rules.findIndex(
+      (r) =>
+        r.app === rule.app &&
+        r.domain === rule.domain &&
+        r.cidr === rule.cidr,
+    );
+    if (i >= 0) this.rules[i] = rule;
+    else this.rules.push(rule);
+    this.rulesVersion += 1n;
+    this.rulesHistory.set(this.rulesVersion, [...this.rules]);
+    return this.rulesVersion;
+  }
+
+  async rollbackPolicy(version: bigint): Promise<bigint> {
+    await this.lag();
+    const snap = this.rulesHistory.get(version);
+    if (snap === undefined) {
+      throw new ConnectError(
+        `没有策略版本 ${version}`,
+        Code.NotFound,
+      );
+    }
+    this.rules = [...snap];
+    this.rulesVersion = version;
+    return this.rulesVersion;
+  }
+
+  async simulate(
+    rule: Rule,
+  ): Promise<{ affected: string[]; summary: string }> {
+    await this.lag();
+    // Same first-match-wins reading as the engine (R150, simplified
+    // to the mock's sample set): destinations whose decision changes
+    // when the candidate is added. The mock's samples are the
+    // services, the roster .internal names and one public name.
+    const samples = new Set<string>();
+    for (const s of this.services) samples.add(s.name);
+    for (const d of this.devices) samples.add(`${d.name}.internal`);
+    samples.add("example.com");
+    const before = [...this.rules];
+    const after = [...this.rules, rule];
+    const affected: string[] = [];
+    for (const dst of samples) {
+      const b = mockDecide(before, dst);
+      const a = mockDecide(after, dst);
+      if (b !== a) affected.push(`${dst}: ${b} -> ${a}`);
+    }
+    return {
+      affected,
+      summary: `在 ${samples.size} 个已知目标上模拟；${affected.length} 个改变决策`,
+    };
+  }
+
+  // Vault (M8, mock): same method shape as the live client. R145 is
+  // enforced server-side in production; the mock stores what it is
+  // given — the demo values above are fake by construction.
+  async listSecrets() {
+    await this.lag();
+    return [...this.secrets.keys()].sort();
+  }
+
+  async putSecret(name: string, secret: string) {
+    await this.lag();
+    if (!name.trim() || !secret) {
+      throw new ConnectError("名称与秘密值不能为空", Code.InvalidArgument);
+    }
+    this.secrets.set(name, secret);
+  }
+
+  async getSecret(name: string) {
+    await this.lag();
+    const value = this.secrets.get(name);
+    if (value === undefined) {
+      throw new ConnectError(`没有名为 ${name} 的秘密`, Code.NotFound);
+    }
+    return value;
   }
 
   async runChecks(
@@ -372,6 +610,15 @@ export class MockApi implements Api {
     if (this.empty) {
       await sleep(200);
     }
+  }
+
+  async runRemoteChecks(
+    _peer: string,
+    onEvent: (event: CheckEvent) => void,
+  ): Promise<void> {
+    // Mock remote diagnosis (P4): the same canned checks, streamed
+    // the same way — the mock has no second daemon to dial.
+    await this.runChecks(true, onEvent);
   }
 
   async getReport(): Promise<DoctorReport> {

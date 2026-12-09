@@ -40,6 +40,12 @@ const (
 	TerminalServiceAttachProcedure = "/nexus.v1.TerminalService/Attach"
 	// TerminalServiceExecProcedure is the fully-qualified name of the TerminalService's Exec RPC.
 	TerminalServiceExecProcedure = "/nexus.v1.TerminalService/Exec"
+	// TerminalServiceExecStreamProcedure is the fully-qualified name of the TerminalService's
+	// ExecStream RPC.
+	TerminalServiceExecStreamProcedure = "/nexus.v1.TerminalService/ExecStream"
+	// TerminalServiceCloseSessionProcedure is the fully-qualified name of the TerminalService's
+	// CloseSession RPC.
+	TerminalServiceCloseSessionProcedure = "/nexus.v1.TerminalService/CloseSession"
 	// TerminalServiceResizeProcedure is the fully-qualified name of the TerminalService's Resize RPC.
 	TerminalServiceResizeProcedure = "/nexus.v1.TerminalService/Resize"
 )
@@ -53,6 +59,20 @@ type TerminalServiceClient interface {
 	Attach(context.Context) *connect.BidiStreamForClient[v1.AttachRequest, v1.AttachResponse]
 	// Exec runs one command and returns structured output (R09, R19).
 	Exec(context.Context, *connect.Request[v1.ExecRequest]) (*connect.Response[v1.ExecResponse], error)
+	// ExecStream is Exec with live output (I4 M4 polish): one message
+	// per output chunk, and a final message with done=true carrying
+	// the final exit_code/timeout/truncated/json. Closing the stream
+	// cancels the execution (the process group is killed), like
+	// agent Cancel. The unary Exec stays for compatibility.
+	// Its request/response types are separate from Exec's (buf lint
+	// RPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.
+	ExecStream(context.Context, *connect.Request[v1.ExecStreamRequest]) (*connect.ServerStreamForClient[v1.ExecStreamResponse], error)
+	// CloseSession ends a session: kill=true kills its process group
+	// (same as TerminatePeer), kill=false hangs up gracefully (SIGHUP
+	// via the pty master; a process that ignores it keeps running and
+	// the caller retries with kill=true). A closed session keeps its
+	// scrollback; it can still be re-attached to read it.
+	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
 	// Resize changes a session's terminal size.
 	Resize(context.Context, *connect.Request[v1.ResizeRequest]) (*connect.Response[v1.ResizeResponse], error)
 }
@@ -86,6 +106,18 @@ func NewTerminalServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(terminalServiceMethods.ByName("Exec")),
 			connect.WithClientOptions(opts...),
 		),
+		execStream: connect.NewClient[v1.ExecStreamRequest, v1.ExecStreamResponse](
+			httpClient,
+			baseURL+TerminalServiceExecStreamProcedure,
+			connect.WithSchema(terminalServiceMethods.ByName("ExecStream")),
+			connect.WithClientOptions(opts...),
+		),
+		closeSession: connect.NewClient[v1.CloseSessionRequest, v1.CloseSessionResponse](
+			httpClient,
+			baseURL+TerminalServiceCloseSessionProcedure,
+			connect.WithSchema(terminalServiceMethods.ByName("CloseSession")),
+			connect.WithClientOptions(opts...),
+		),
 		resize: connect.NewClient[v1.ResizeRequest, v1.ResizeResponse](
 			httpClient,
 			baseURL+TerminalServiceResizeProcedure,
@@ -97,10 +129,12 @@ func NewTerminalServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 
 // terminalServiceClient implements TerminalServiceClient.
 type terminalServiceClient struct {
-	openSession *connect.Client[v1.OpenSessionRequest, v1.OpenSessionResponse]
-	attach      *connect.Client[v1.AttachRequest, v1.AttachResponse]
-	exec        *connect.Client[v1.ExecRequest, v1.ExecResponse]
-	resize      *connect.Client[v1.ResizeRequest, v1.ResizeResponse]
+	openSession  *connect.Client[v1.OpenSessionRequest, v1.OpenSessionResponse]
+	attach       *connect.Client[v1.AttachRequest, v1.AttachResponse]
+	exec         *connect.Client[v1.ExecRequest, v1.ExecResponse]
+	execStream   *connect.Client[v1.ExecStreamRequest, v1.ExecStreamResponse]
+	closeSession *connect.Client[v1.CloseSessionRequest, v1.CloseSessionResponse]
+	resize       *connect.Client[v1.ResizeRequest, v1.ResizeResponse]
 }
 
 // OpenSession calls nexus.v1.TerminalService.OpenSession.
@@ -118,6 +152,16 @@ func (c *terminalServiceClient) Exec(ctx context.Context, req *connect.Request[v
 	return c.exec.CallUnary(ctx, req)
 }
 
+// ExecStream calls nexus.v1.TerminalService.ExecStream.
+func (c *terminalServiceClient) ExecStream(ctx context.Context, req *connect.Request[v1.ExecStreamRequest]) (*connect.ServerStreamForClient[v1.ExecStreamResponse], error) {
+	return c.execStream.CallServerStream(ctx, req)
+}
+
+// CloseSession calls nexus.v1.TerminalService.CloseSession.
+func (c *terminalServiceClient) CloseSession(ctx context.Context, req *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error) {
+	return c.closeSession.CallUnary(ctx, req)
+}
+
 // Resize calls nexus.v1.TerminalService.Resize.
 func (c *terminalServiceClient) Resize(ctx context.Context, req *connect.Request[v1.ResizeRequest]) (*connect.Response[v1.ResizeResponse], error) {
 	return c.resize.CallUnary(ctx, req)
@@ -132,6 +176,20 @@ type TerminalServiceHandler interface {
 	Attach(context.Context, *connect.BidiStream[v1.AttachRequest, v1.AttachResponse]) error
 	// Exec runs one command and returns structured output (R09, R19).
 	Exec(context.Context, *connect.Request[v1.ExecRequest]) (*connect.Response[v1.ExecResponse], error)
+	// ExecStream is Exec with live output (I4 M4 polish): one message
+	// per output chunk, and a final message with done=true carrying
+	// the final exit_code/timeout/truncated/json. Closing the stream
+	// cancels the execution (the process group is killed), like
+	// agent Cancel. The unary Exec stays for compatibility.
+	// Its request/response types are separate from Exec's (buf lint
+	// RPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.
+	ExecStream(context.Context, *connect.Request[v1.ExecStreamRequest], *connect.ServerStream[v1.ExecStreamResponse]) error
+	// CloseSession ends a session: kill=true kills its process group
+	// (same as TerminatePeer), kill=false hangs up gracefully (SIGHUP
+	// via the pty master; a process that ignores it keeps running and
+	// the caller retries with kill=true). A closed session keeps its
+	// scrollback; it can still be re-attached to read it.
+	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
 	// Resize changes a session's terminal size.
 	Resize(context.Context, *connect.Request[v1.ResizeRequest]) (*connect.Response[v1.ResizeResponse], error)
 }
@@ -161,6 +219,18 @@ func NewTerminalServiceHandler(svc TerminalServiceHandler, opts ...connect.Handl
 		connect.WithSchema(terminalServiceMethods.ByName("Exec")),
 		connect.WithHandlerOptions(opts...),
 	)
+	terminalServiceExecStreamHandler := connect.NewServerStreamHandler(
+		TerminalServiceExecStreamProcedure,
+		svc.ExecStream,
+		connect.WithSchema(terminalServiceMethods.ByName("ExecStream")),
+		connect.WithHandlerOptions(opts...),
+	)
+	terminalServiceCloseSessionHandler := connect.NewUnaryHandler(
+		TerminalServiceCloseSessionProcedure,
+		svc.CloseSession,
+		connect.WithSchema(terminalServiceMethods.ByName("CloseSession")),
+		connect.WithHandlerOptions(opts...),
+	)
 	terminalServiceResizeHandler := connect.NewUnaryHandler(
 		TerminalServiceResizeProcedure,
 		svc.Resize,
@@ -175,6 +245,10 @@ func NewTerminalServiceHandler(svc TerminalServiceHandler, opts ...connect.Handl
 			terminalServiceAttachHandler.ServeHTTP(w, r)
 		case TerminalServiceExecProcedure:
 			terminalServiceExecHandler.ServeHTTP(w, r)
+		case TerminalServiceExecStreamProcedure:
+			terminalServiceExecStreamHandler.ServeHTTP(w, r)
+		case TerminalServiceCloseSessionProcedure:
+			terminalServiceCloseSessionHandler.ServeHTTP(w, r)
 		case TerminalServiceResizeProcedure:
 			terminalServiceResizeHandler.ServeHTTP(w, r)
 		default:
@@ -196,6 +270,14 @@ func (UnimplementedTerminalServiceHandler) Attach(context.Context, *connect.Bidi
 
 func (UnimplementedTerminalServiceHandler) Exec(context.Context, *connect.Request[v1.ExecRequest]) (*connect.Response[v1.ExecResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.Exec is not implemented"))
+}
+
+func (UnimplementedTerminalServiceHandler) ExecStream(context.Context, *connect.Request[v1.ExecStreamRequest], *connect.ServerStream[v1.ExecStreamResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.ExecStream is not implemented"))
+}
+
+func (UnimplementedTerminalServiceHandler) CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.CloseSession is not implemented"))
 }
 
 func (UnimplementedTerminalServiceHandler) Resize(context.Context, *connect.Request[v1.ResizeRequest]) (*connect.Response[v1.ResizeResponse], error) {

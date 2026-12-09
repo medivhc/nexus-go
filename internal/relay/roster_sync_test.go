@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -49,9 +50,21 @@ type syncNet struct {
 	memberBDev   core.Device
 	memberBAddr  netip.AddrPort
 	memberBSrv   *Server
+
+	// setConnConfig swaps the signed connection config the manager
+	// serves (R126 tests): the provider is mutex-guarded, so a
+	// test can bump the config mid-test without restarting the
+	// manager.
+	setConnConfig func(*SignedConnectionConfig)
 }
 
 func setupSyncNet(t *testing.T) *syncNet {
+	return setupSyncNetWithConnConfig(t, nil)
+}
+
+// setupSyncNetWithConnConfig is setupSyncNet with the manager serving
+// an initial signed connection config (R126 tests).
+func setupSyncNetWithConnConfig(t *testing.T, initial *SignedConnectionConfig) *syncNet {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	hub := newFakeHub()
@@ -76,7 +89,17 @@ func setupSyncNet(t *testing.T) *syncNet {
 	codes.Issue(codeA, 10*time.Minute)
 	codes.Issue(codeB, 10*time.Minute)
 	mgrLog := &testLogger{}
-	mgrSrv := &Server{Transport: mgrTr, Store: mgrStore, Verifier: codes, Self: mgrTr.self, Logger: mgrLog}
+	// The manager serves the config through a mutex-guarded
+	// provider (R126): tests bump it with setConnConfig and the
+	// next query/pull sees the new version without a restart.
+	var cfgMu sync.Mutex
+	mgrCfg := initial
+	provider := func() *SignedConnectionConfig {
+		cfgMu.Lock()
+		defer cfgMu.Unlock()
+		return mgrCfg
+	}
+	mgrSrv := &Server{Transport: mgrTr, Store: mgrStore, Verifier: codes, Self: mgrTr.self, Logger: mgrLog, ConnConfig: provider}
 	go func() { _ = mgrSrv.Serve(ctx) }()
 
 	joinMember := func(code, name string, addr netip.AddrPort) (*fakeTransport, *memStore, core.Device) {
@@ -116,6 +139,11 @@ func setupSyncNet(t *testing.T) *syncNet {
 		mgrTr: mgrTr, mgrStore: mgrStore, mgrDev: mgrDev, mgrAddr: mgrAddr, mgrSrv: mgrSrv, mgrLog: mgrLog,
 		memberATr: memberATr, memberAStore: memberAStore, memberADev: memberADev, memberAAddr: mustAddr("127.0.0.1:14501"), memberASrv: memberASrv, memberALog: memberALog,
 		memberBTr: memberBTr, memberBStore: memberBStore, memberBDev: memberBDev, memberBAddr: mustAddr("127.0.0.1:14502"), memberBSrv: memberBSrv,
+		setConnConfig: func(c *SignedConnectionConfig) {
+			cfgMu.Lock()
+			defer cfgMu.Unlock()
+			mgrCfg = c
+		},
 	}
 }
 
@@ -158,8 +186,178 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestSyncQueryReturnsManagerVersion: the cheap version query reports
-// the manager's version without a pull.
+// signedConnConfig signs a connection config with the fixture root
+// (R126 tests): version v, allowlist relays.
+func signedConnConfig(t *testing.T, root identity.RootKey, v uint64, relays []core.PeerID) *SignedConnectionConfig {
+	t.Helper()
+	cfg := ConnectionConfig{Version: v, Relays: relays, TransitAllowed: true, MaxHops: 2}
+	sig, err := SignConnectionConfig(root, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &SignedConnectionConfig{Config: cfg, Signature: sig}
+}
+
+// pullBodyWithConnConfig is pullBody with a trailing R126 section
+// (uvarint len + JSON SignedConnectionConfig, or raw bytes for the
+// corrupt case).
+func pullBodyWithConnConfig(t *testing.T, resp *nexusv1.JoinResponse, revoked []core.PeerID, cfgBytes []byte) []byte {
+	t.Helper()
+	body := pullBody(t, resp, revoked)
+	if cfgBytes == nil {
+		return body
+	}
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(cfgBytes)))
+	body = append(body, lenBuf[:n]...)
+	return append(body, cfgBytes...)
+}
+
+// TestSyncQueryVersionsReturnsConfigVersion: the 0x02 query-versions
+// request reports both versions, and the old plain query still works
+// against the new manager.
+func TestSyncQueryVersionsReturnsConfigVersion(t *testing.T) {
+	n := setupSyncNet(t)
+	ctx := context.Background()
+	addrs := []netip.AddrPort{n.mgrAddr}
+	// No config served yet: query-versions reports config version 0.
+	rv, cv, err := FetchManagerVersions(ctx, n.memberATr, nil, n.mgrTr.self, addrs)
+	if err != nil {
+		t.Fatalf("query-versions: %v", err)
+	}
+	if rv != 3 || cv != 0 {
+		t.Fatalf("versions = (%d, %d), want (3, 0)", rv, cv)
+	}
+	// The old plain query still works against the new manager.
+	v, err := FetchManagerVersion(ctx, n.memberATr, nil, n.mgrTr.self, addrs)
+	if err != nil {
+		t.Fatalf("old query: %v", err)
+	}
+	if v != 3 {
+		t.Fatalf("old query version = %d, want 3", v)
+	}
+	// Serve a v2 config: the version query must now see it, without
+	// a manager restart.
+	n.setConnConfig(signedConnConfig(t, n.root, 2, []core.PeerID{n.mgrDev.PeerID}))
+	rv, cv, err = FetchManagerVersions(ctx, n.memberATr, nil, n.mgrTr.self, addrs)
+	if err != nil {
+		t.Fatalf("query-versions after issue: %v", err)
+	}
+	if rv != 3 || cv != 2 {
+		t.Fatalf("versions = (%d, %d), want (3, 2)", rv, cv)
+	}
+}
+
+// TestParsePullResponseWithConnConfig: a pull body with a trailing
+// signed config decodes it alongside the roster.
+func TestParsePullResponseWithConnConfig(t *testing.T) {
+	f := setupSignFixture(t)
+	signed := signedConnConfig(t, f.root, 2, []core.PeerID{f.manager.PeerID})
+	cfgBytes, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch, err := parsePullResponse(pullBodyWithConnConfig(t, f.signed(t), nil, cfgBytes), f.other.PeerID, f.manager.PeerID)
+	if err != nil {
+		t.Fatalf("pull with connection config rejected: %v", err)
+	}
+	if fetch.ConnConfig == nil {
+		t.Fatal("pull carried a connection config but fetch.ConnConfig is nil")
+	}
+	if fetch.ConnConfig.Config.Version != 2 {
+		t.Fatalf("config version = %d, want 2", fetch.ConnConfig.Config.Version)
+	}
+	if len(fetch.ConnConfig.Config.Relays) != 1 || fetch.ConnConfig.Config.Relays[0] != f.manager.PeerID {
+		t.Fatalf("config relays = %v, want [%x]", fetch.ConnConfig.Config.Relays, f.manager.PeerID)
+	}
+}
+
+// TestParsePullResponseRejectsCorruptConnConfig: a present-but-broken
+// trailing section fails the pull (fail-closed), and a trailing
+// length beyond the body is refused instead of allocating.
+func TestParsePullResponseRejectsCorruptConnConfig(t *testing.T) {
+	f := setupSignFixture(t)
+	if _, err := parsePullResponse(pullBodyWithConnConfig(t, f.signed(t), nil, []byte("{not json")), f.other.PeerID, f.manager.PeerID); err == nil {
+		t.Fatal("pull with corrupt connection config accepted")
+	} else if !strings.Contains(err.Error(), "connection config") {
+		t.Fatalf("error = %v, want a connection-config complaint", err)
+	}
+	var lenBuf [binary.MaxVarintLen64]byte
+	overflow := binary.PutUvarint(lenBuf[:], 1<<20)
+	body := append(pullBody(t, f.signed(t), nil), lenBuf[:overflow]...)
+	if _, err := parsePullResponse(body, f.other.PeerID, f.manager.PeerID); err == nil {
+		t.Fatal("pull with overflowing connection-config length accepted")
+	} else if !strings.Contains(err.Error(), "connection config") {
+		t.Fatalf("error = %v, want a connection-config complaint", err)
+	}
+}
+
+// TestSyncPullCarriesConnConfig: a stale member pulls the roster and
+// the signed config in one round trip, and the pool applies it.
+func TestSyncPullCarriesConnConfig(t *testing.T) {
+	n := setupSyncNet(t)
+	n.setConnConfig(signedConnConfig(t, n.root, 2, []core.PeerID{n.mgrDev.PeerID}))
+	pool := NewPool(n.memberATr, n.memberAStore, n.memberATr.self)
+	res, err := RefreshOnce(context.Background(), n.memberATr, n.memberAStore, pool, n.memberATr.self)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if res.Current {
+		t.Fatal("refresh reported current, want a pull (member A is stale)")
+	}
+	if res.ConnConfig == nil {
+		t.Fatal("pull carried a connection config but res.ConnConfig is nil")
+	}
+	if res.ConnConfig.Config.Version != 2 {
+		t.Fatalf("config version = %d, want 2", res.ConnConfig.Config.Version)
+	}
+	if got := pool.ConnectionConfig().Version; got != 2 {
+		t.Fatalf("pool config version = %d, want 2 (the pulled config was not applied)", got)
+	}
+}
+
+// TestSyncRefreshConfigOnlyChange: the pull gate is the OR of both
+// versions — a config bump with no roster change still pulls and
+// applies, and the next refresh is current again.
+func TestSyncRefreshConfigOnlyChange(t *testing.T) {
+	n := setupSyncNet(t)
+	n.setConnConfig(signedConnConfig(t, n.root, 2, []core.PeerID{n.mgrDev.PeerID}))
+	pool := NewPool(n.memberATr, n.memberAStore, n.memberATr.self)
+	ctx := context.Background()
+	if _, err := RefreshOnce(ctx, n.memberATr, n.memberAStore, pool, n.memberATr.self); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	if got := pool.ConnectionConfig().Version; got != 2 {
+		t.Fatalf("pool config version = %d, want 2", got)
+	}
+	// Config-only change: roster stays at v3, config goes v2 -> v3.
+	n.setConnConfig(signedConnConfig(t, n.root, 3, []core.PeerID{n.mgrDev.PeerID}))
+	res, err := RefreshOnce(ctx, n.memberATr, n.memberAStore, pool, n.memberATr.self)
+	if err != nil {
+		t.Fatalf("config-only refresh: %v", err)
+	}
+	if res.Current {
+		t.Fatal("config-only refresh reported current: the version gate missed the config bump")
+	}
+	if res.ConnConfig == nil || res.ConnConfig.Config.Version != 3 {
+		t.Fatalf("res.ConnConfig = %+v, want version 3", res.ConnConfig)
+	}
+	if got := pool.ConnectionConfig().Version; got != 3 {
+		t.Fatalf("pool config version = %d, want 3", got)
+	}
+	// Nothing changed since: the next refresh is current, no pull.
+	res, err = RefreshOnce(ctx, n.memberATr, n.memberAStore, pool, n.memberATr.self)
+	if err != nil {
+		t.Fatalf("third refresh: %v", err)
+	}
+	if !res.Current {
+		t.Fatal("third refresh pulled, want current (nothing changed)")
+	}
+	if res.ConnConfig != nil {
+		t.Fatalf("current refresh carried a config %+v, want nil", res.ConnConfig)
+	}
+}
+
 func TestSyncQueryReturnsManagerVersion(t *testing.T) {
 	n := setupSyncNet(t)
 	// A joined first (version 2), B second (version 3): A is stale.
@@ -700,7 +898,7 @@ func TestFirstJoinViaRelay(t *testing.T) {
 	n := setupFirstJoinNet(t)
 	relayAddr := n.relayAddr
 	entry, err := JoinWithOptions(context.Background(), n.reqTr, []netip.AddrPort{n.mgrAddr}, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14522"}, n.reqTr.self, JoinOptions{
-		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: &relayAddr,
+		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: []netip.AddrPort{relayAddr},
 	})
 	if err != nil {
 		t.Fatalf("first join via relay failed: %v", err)
@@ -733,7 +931,7 @@ func TestFirstJoinViaRelayBadCode(t *testing.T) {
 	n := setupFirstJoinNet(t)
 	relayAddr := n.relayAddr
 	if _, err := JoinWithOptions(context.Background(), n.reqTr, []netip.AddrPort{n.mgrAddr}, "CCCCCC-CCCCCC", "laptop", []string{"127.0.0.1:14522"}, n.reqTr.self, JoinOptions{
-		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: &relayAddr,
+		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: []netip.AddrPort{relayAddr},
 	}); err == nil {
 		t.Fatal("expected a first join via relay with a bad code to fail")
 	} else if !strings.Contains(err.Error(), "code rejected") && !strings.Contains(err.Error(), "unknown join code") {
@@ -864,5 +1062,117 @@ func TestSyncUnknownOpRefused(t *testing.T) {
 		t.Fatal("expected the stream to close on an unknown op")
 	} else if !errors.Is(err, net.ErrClosed) && !strings.Contains(err.Error(), "closed") && !strings.Contains(err.Error(), "EOF") {
 		t.Fatalf("read error = %v, want a close", err)
+	}
+}
+
+// TestSyncerSkipsOnManager (legacy 21): the managing device holds the
+// root private key and has no manager to pull from. Its syncer must
+// not attempt a pull — no "no manager recorded" failure in the log,
+// no failed status written to sync.json — and members must keep
+// syncing normally.
+func TestSyncerSkipsOnManager(t *testing.T) {
+	n := setupSyncNet(t)
+	log := &testLogger{}
+	statusCalls := 0
+	syncer := &Syncer{
+		Transport: n.mgrTr,
+		Store:     n.mgrStore,
+		Self:      n.mgrTr.self,
+		Interval:  time.Hour,
+		Logger:    log,
+		OnStatus: func(st SyncStatus) {
+			statusCalls++
+		},
+	}
+	syncer.SyncOnce(context.Background())
+	if statusCalls != 0 {
+		t.Fatalf("manager syncer wrote %d status update(s), want 0 (nothing to sync)", statusCalls)
+	}
+	if got := log.String(); got != "" {
+		t.Fatalf("manager syncer logged %q, want silence", got)
+	}
+	if got := syncer.Status(); got.LastError != "" || got.LastSyncUnix != 0 {
+		t.Fatalf("manager syncer status = %+v, want the zero status", got)
+	}
+	// And a member syncer on the same net still pulls fine.
+	member := &Syncer{
+		Transport: n.memberATr,
+		Store:     n.memberAStore,
+		Self:      n.memberATr.self,
+		Interval:  time.Hour,
+	}
+	member.SyncOnce(context.Background())
+	if got := member.Status(); got.LastError != "" {
+		t.Fatalf("member syncer status error = %q, want a clean pull", got.LastError)
+	}
+}
+
+// ---- pull response signatures (I4, legacy 3) ----
+
+// pullBody marshals resp + revoked list in the handler's framing:
+// uvarint len + JoinResponse + uvarint count + count x 32-byte PeerIDs.
+func pullBody(t *testing.T, resp *nexusv1.JoinResponse, revoked []core.PeerID) []byte {
+	t.Helper()
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(respBytes)))
+	body.Write(lenBuf[:n])
+	body.Write(respBytes)
+	n = binary.PutUvarint(lenBuf[:], uint64(len(revoked)))
+	body.Write(lenBuf[:n])
+	for _, p := range revoked {
+		body.Write(p[:])
+	}
+	return body.Bytes()
+}
+
+func TestParsePullResponseVerifiesSigned(t *testing.T) {
+	f := setupSignFixture(t)
+	fetch, err := parsePullResponse(pullBody(t, f.signed(t), nil), f.other.PeerID, f.manager.PeerID)
+	if err != nil {
+		t.Fatalf("signed pull rejected: %v", err)
+	}
+	if fetch.UnsignedResponse {
+		t.Fatal("signed pull reported as unsigned")
+	}
+	if len(fetch.Entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(fetch.Entry.Roster))
+	}
+}
+
+func TestParsePullResponseRejectsTampered(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.Roster[0].Name = "mallory"
+	if _, err := parsePullResponse(pullBody(t, resp, nil), f.other.PeerID, f.manager.PeerID); err == nil {
+		t.Fatal("tampered pull accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("tamper error = %v, want a signature complaint", err)
+	}
+}
+
+func TestParsePullResponseRejectsSwappedSignatures(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.RosterSignatures[0], resp.RosterSignatures[1] = resp.RosterSignatures[1], resp.RosterSignatures[0]
+	if _, err := parsePullResponse(pullBody(t, resp, nil), f.other.PeerID, f.manager.PeerID); err == nil {
+		t.Fatal("pull with swapped signatures accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("swap error = %v, want a signature complaint", err)
+	}
+}
+
+func TestParsePullResponseAcceptsUnsigned(t *testing.T) {
+	f := setupSignFixture(t)
+	fetch, err := parsePullResponse(pullBody(t, f.unsigned(t), nil), f.other.PeerID, f.manager.PeerID)
+	if err != nil {
+		t.Fatalf("unsigned pull rejected: %v", err)
+	}
+	if !fetch.UnsignedResponse {
+		t.Fatal("unsigned pull not reported as unsigned")
 	}
 }

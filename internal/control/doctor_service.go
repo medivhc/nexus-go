@@ -14,6 +14,7 @@ package control
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -34,8 +35,20 @@ const doctorReportCacheTTL = 60 * time.Second
 // doctor.Runner. The Runner is built by the daemon from the same store
 // and transport the CLI doctor uses, so the service and the CLI report
 // identical checks.
+//
+// Remote diagnosis (P4, I4, M12): RunRemoteChecks dials a roster
+// peer's DoctorService through the RemoteDoctor dialer the daemon
+// wires (remote_doctor.go). The dialer is injected by functional
+// option so the handler keeps its constructor shape.
 type DoctorService struct {
 	runner *doctor.Runner
+	// remote dials a peer's DoctorService for RunRemoteChecks; nil
+	// means remote diagnosis is not wired (the handler reports
+	// Unimplemented rather than pretending it works).
+	remote RemoteDoctor
+	// remoteTimeout bounds one RunRemoteChecks run end to end; zero
+	// means DefaultRemoteRunTimeout.
+	remoteTimeout time.Duration
 
 	mu sync.Mutex
 	// report is the latest completed run, nil until the first.
@@ -47,14 +60,32 @@ type DoctorService struct {
 	inflight chan struct{}
 }
 
+// DoctorServiceOption configures a DoctorService.
+type DoctorServiceOption func(*DoctorService)
+
+// WithRemoteDoctor wires remote diagnosis (P4): the dialer the
+// handler uses to reach a peer's DoctorService.
+func WithRemoteDoctor(d RemoteDoctor) DoctorServiceOption {
+	return func(s *DoctorService) { s.remote = d }
+}
+
+// DefaultRemoteRunTimeout bounds one RunRemoteChecks run end to end:
+// the peer's own RunChecks can take up to its own budget, plus dial
+// and streaming overhead.
+const DefaultRemoteRunTimeout = 60 * time.Second
+
 // NewDoctorService builds the handler M3 registers. The runner must be
 // non-nil; a nil runner panics the same way a nil Manager would in the
 // M4/M5 constructors.
-func NewDoctorService(runner *doctor.Runner) nexusv1connect.DoctorServiceHandler {
+func NewDoctorService(runner *doctor.Runner, opts ...DoctorServiceOption) nexusv1connect.DoctorServiceHandler {
 	if runner == nil {
 		panic("control: NewDoctorService with nil runner")
 	}
-	return &DoctorService{runner: runner}
+	s := &DoctorService{runner: runner}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
 // checkToProto converts one doctor check to its proto event. The status
@@ -96,6 +127,71 @@ func (s *DoctorService) RunChecks(ctx context.Context, req *connect.Request[nexu
 	s.report = &report
 	s.mu.Unlock()
 	return sendErr
+}
+
+// remoteTimeoutOrDefault returns the configured remote run bound.
+func (s *DoctorService) remoteTimeoutOrDefault() time.Duration {
+	if s.remoteTimeout > 0 {
+		return s.remoteTimeout
+	}
+	return DefaultRemoteRunTimeout
+}
+
+// RunRemoteChecks (P4) dials a roster peer's DoctorService and
+// streams its RunChecks events back to the caller, in the peer's
+// order. The peer's own RunChecks runs on the peer, so peer-dial
+// checks inside it measure the peer's view of the network; the
+// include_remote flag is passed through as-is.
+//
+// Errors are reported as events, not RPC errors: a dial failure or a
+// mid-stream failure sends one fail CheckEvent (name "remote-dial")
+// and returns nil, so the console and the CLI show the cause with
+// the next step instead of a bare error code. An unwired dialer is
+// the one exception — that is a server configuration error and is
+// reported as Unimplemented. A client disconnect mid-stream returns
+// the send error, like RunChecks.
+func (s *DoctorService) RunRemoteChecks(ctx context.Context, req *connect.Request[nexusv1.RunRemoteChecksRequest], stream *connect.ServerStream[nexusv1.RunRemoteChecksResponse]) error {
+	if s.remote == nil {
+		return connect.NewError(connect.CodeUnimplemented, fmt.Errorf("control: remote diagnosis is not wired on this daemon"))
+	}
+	peer := req.Msg.GetPeer()
+	if peer == "" {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("control: RunRemoteChecks needs a device name or peer id"))
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.remoteTimeoutOrDefault())
+	defer cancel()
+
+	sendFail := func(detail, hint string) error {
+		if err := stream.Send(&nexusv1.RunRemoteChecksResponse{Check: &nexusv1.CheckEvent{
+			Name:   "remote-dial",
+			Status: string(doctor.StatusFail),
+			Detail: detail,
+			Hint:   hint,
+		}}); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	client, closeClient, err := s.remote.DialDoctor(ctx, peer)
+	if err != nil {
+		return sendFail(fmt.Sprintf("could not reach %q: %v", peer, err), "check the device is online (nexus devices) and the local daemon can reach it, then retry")
+	}
+	defer closeClient()
+
+	rstream, err := client.RunChecks(ctx, connect.NewRequest(&nexusv1.RunChecksRequest{IncludeRemote: req.Msg.GetIncludeRemote()}))
+	if err != nil {
+		return sendFail(fmt.Sprintf("could not start checks on %q: %v", peer, err), "the peer answered the dial but its doctor service refused the run; check the peer's daemon log")
+	}
+	for rstream.Receive() {
+		if err := stream.Send(&nexusv1.RunRemoteChecksResponse{Check: rstream.Msg().GetCheck()}); err != nil {
+			return err
+		}
+	}
+	if err := rstream.Err(); err != nil {
+		return sendFail(fmt.Sprintf("checks on %q stopped early: %v", peer, err), "the peer's doctor run was interrupted; the events already shown are valid, retry for the rest")
+	}
+	return nil
 }
 
 // GetReport returns the latest completed report. When no run has

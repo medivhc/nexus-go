@@ -28,6 +28,13 @@ call form (R24): nexus run <device> <cmd> behaves like
 ssh <device> <cmd>, without passwords or keys (R04, R20) — the daemon
 dialed the device, not you.
 
+Output streams live as the command runs (ExecStream): stdout and
+stderr arrive on their own lanes while the command is still
+running, and the exit code arrives with the final message — no
+session is opened, and no exit marker is involved. --live was the
+old flag for this behaviour; it is retired (output streams by
+default now) and passing it is an error.
+
   <device>        device name from nexus devices (empty means this device)
   <command...>    argv to run; anything after -- is literal, so
                   nexus run <device> -- ls -la works, while a dash-led
@@ -105,7 +112,7 @@ func parseRunArgs(args []string) (runOptions, error) {
 			}
 			o.env[k] = v2
 		case strings.HasPrefix(a, "--"):
-			return o, fmt.Errorf("unknown flag %q (flags: --json, --timeout, --env; use -- to pass dash-led args to the command)", a)
+			return o, fmt.Errorf("unknown flag %q (flags: --json, --timeout, --env; --live is retired, output streams by default; use -- to pass dash-led args to the command)", a)
 		case !seenDevice:
 			o.device = a
 			seenDevice = true
@@ -167,12 +174,14 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	client := c.Terminal
-	// The context outlives the exec timeout by 30s so a slow dial
-	// does not eat the command's own budget.
+	// Output streams live (ExecStream): each chunk is printed on
+	// its own lane as it arrives, and the final message (done)
+	// carries the exit code and the JSON document. The context
+	// outlives the exec timeout by 30s so a slow dial does not eat
+	// the command's own budget.
 	ctx, cancel := context.WithTimeout(context.Background(), o.timeout+30*time.Second)
 	defer cancel()
-	resp, err := client.Exec(ctx, connect.NewRequest(&nexusv1.ExecRequest{
+	stream, err := c.Terminal.ExecStream(ctx, connect.NewRequest(&nexusv1.ExecStreamRequest{
 		Device:    o.device,
 		Argv:      o.argv,
 		Env:       o.env,
@@ -181,49 +190,75 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	var stdout, stderr []byte
+	var final *nexusv1.ExecStreamResponse
+	for stream.Receive() {
+		msg := stream.Msg()
+		if len(msg.Stdout) > 0 {
+			stdout = append(stdout, msg.Stdout...)
+			if !o.jsonOut {
+				if _, err := os.Stdout.Write(msg.Stdout); err != nil {
+					return err
+				}
+			}
+		}
+		if len(msg.Stderr) > 0 {
+			stderr = append(stderr, msg.Stderr...)
+			if !o.jsonOut {
+				if _, err := os.Stderr.Write(msg.Stderr); err != nil {
+					return err
+				}
+			}
+		}
+		if msg.Done {
+			final = msg
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return err
+	}
+	if final == nil {
+		// The server always ends with a done message; a stream
+		// that ends without one ended for a reason the error above
+		// should have carried — but if it did not, say so plainly
+		// instead of guessing an exit code.
+		return fmt.Errorf("run ended without a final result (outcome unknown)")
+	}
 	if o.jsonOut {
-		// The service's JSON carries timeout/truncated; the lanes
-		// are added here so one --json object holds the whole
+		// The final message's JSON carries timeout/truncated; the
+		// lanes are added here so one --json object holds the whole
 		// result (R19: a script should not have to reassemble it).
 		var doc struct {
 			Timeout   bool `json:"timeout"`
 			Truncated bool `json:"truncated"`
 		}
-		_ = json.Unmarshal([]byte(resp.Msg.Json), &doc)
+		_ = json.Unmarshal([]byte(final.Json), &doc)
 		out := map[string]any{
 			"argv":      o.argv,
-			"exit_code": resp.Msg.ExitCode,
+			"exit_code": final.ExitCode,
 			"timeout":   doc.Timeout,
 			"truncated": doc.Truncated,
-			"stdout":    string(resp.Msg.Stdout),
-			"stderr":    string(resp.Msg.Stderr),
+			"stdout":    string(stdout),
+			"stderr":    string(stderr),
 		}
 		b, err := json.Marshal(out)
 		if err != nil {
 			return err
 		}
 		fmt.Println(string(b))
-	} else {
-		if _, err := os.Stdout.Write(resp.Msg.Stdout); err != nil {
-			return err
-		}
-		if _, err := os.Stderr.Write(resp.Msg.Stderr); err != nil {
-			return err
-		}
 	}
-	if resp.Msg.ExitCode != 0 {
-		return &exitCodeError{code: mapRunExitCode(resp.Msg)}
+	if final.ExitCode != 0 {
+		return &exitCodeError{code: mapRunExitCode(final)}
 	}
 	return nil
 }
 
-// mapRunExitCode maps an Exec result to the CLI exit code. A timeout
 // kill carries exit code -1 ("the process never produced one"); it
 // maps to 124, like timeout(1), so a script can tell "killed for
 // time" from "exited 255" (os.Exit(-1) would surface as 255). A -1
 // without the timeout flag — a result that never should have
 // happened — is clamped to 1 rather than leaking -1 to the shell.
-func mapRunExitCode(resp *nexusv1.ExecResponse) int {
+func mapRunExitCode(resp *nexusv1.ExecStreamResponse) int {
 	code := int(resp.ExitCode)
 	if code >= 0 {
 		return code

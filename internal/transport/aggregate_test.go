@@ -288,3 +288,42 @@ func TestAggregateWithRealConns(t *testing.T) {
 		t.Fatal("no primary with 2 members")
 	}
 }
+
+// TestAggregateSurvivesPrimaryDisconnect is the fault-injection
+// evidence for "single path disconnect" (I4-TASK §4, m6 track): the
+// primary member is removed mid-session and the Aggregate keeps
+// serving streams on the remaining path — the session (the Aggregate)
+// does not drop with the path.
+func TestAggregateSurvivesPrimaryDisconnect(t *testing.T) {
+	agg := NewAggregate()
+	fast := &stubConn{paths: []core.Path{stubPath("fast", core.PathDirect, 20*time.Millisecond, 0, false)}}
+	slow := &stubConn{paths: []core.Path{stubPath("slow", core.PathDirect, 120*time.Millisecond, 0, false)}}
+	if _, err := agg.Add(fast, AddOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agg.Add(slow, AddOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agg.OpenStream(StreamControl); err != nil {
+		t.Fatalf("open before disconnect: %v", err)
+	}
+	if len(fast.opened) != 1 {
+		t.Fatalf("primary did not serve before disconnect (opened=%v)", fast.opened)
+	}
+	// The path dies: remove the primary member (the caller closes the
+	// underlying Conn; removal itself does not close it).
+	if !agg.Remove("fast") {
+		t.Fatal("Remove(fast) reported absent")
+	}
+	_ = fast.Close()
+	// The session survives: the next stream goes to the remaining path.
+	if _, err := agg.OpenStream(StreamTerminal); err != nil {
+		t.Fatalf("open after primary disconnect: %v", err)
+	}
+	if len(slow.opened) != 1 || slow.opened[0] != StreamTerminal {
+		t.Fatalf("slow opened = %v, want one terminal open after failover", slow.opened)
+	}
+	if len(fast.opened) != 1 {
+		t.Fatalf("dead primary was used after removal (opened=%v)", fast.opened)
+	}
+}

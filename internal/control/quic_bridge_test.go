@@ -199,7 +199,7 @@ func TestQUICBridgeDispatchRefusals(t *testing.T) {
 	dir := t.TempDir()
 	store, self := newManagerStore(t, dir, "mgrnode")
 
-	// Unknown op 0x09.
+	// Unknown op 0xFF (0x09 is taken now: announce-addrs, I4 m5).
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	clientConn, relaySrv := newBridge(t, store, self, nil, nil)
@@ -208,7 +208,7 @@ func TestQUICBridgeDispatchRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stream.Write([]byte{byte(transport.StreamControl), 0x09}); err != nil {
+	if _, err := stream.Write([]byte{byte(transport.StreamControl), 0xFF}); err != nil {
 		t.Fatal(err)
 	}
 	if err := expectStreamClosed(t, stream); err != nil {
@@ -380,6 +380,17 @@ func (c *memConn) AcceptStream(ctx context.Context) (relay.Stream, error) {
 func (c *memConn) PeerID() (core.PeerID, error) { return c.peer, nil }
 
 func (c *memConn) Paths() []core.Path { return nil }
+
+// Datagrams are not available on the memConn fake: it carries
+// streams only, like a relayed connection (see relayConn). Callers
+// must get an explicit error, never silence.
+func (c *memConn) SendDatagram([]byte) error {
+	return errors.New("memConn: datagrams are not available on this fake connection")
+}
+
+func (c *memConn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return nil, errors.New("memConn: datagrams are not available on this fake connection")
+}
 
 func (c *memConn) Close() error {
 	c.once.Do(func() {
