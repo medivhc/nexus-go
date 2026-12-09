@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"sync"
-	"syscall"
 
 	"connectrpc.com/connect"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
@@ -273,18 +271,12 @@ func attachLoop(client nexusv1connect.TerminalServiceClient, id string) error {
 		return err
 	}
 
-	// Window resizes follow the local terminal (TTY only).
+	// Window resizes follow the local terminal (TTY only). The
+	// mechanism is per-platform (SIGWINCH on Unix, polling on
+	// Windows) — see resize_unix.go / resize_windows.go.
 	if isTTY {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGWINCH)
-		defer signal.Stop(sigCh)
-		go func() {
-			for range sigCh {
-				if c, r, err := term.GetSize(stdinFD); err == nil {
-					_ = send(&nexusv1.AttachRequest{SessionId: id, Cols: int32(c), Rows: int32(r)})
-				}
-			}
-		}()
+		stopResize := watchResize(stdinFD, id, send)
+		defer stopResize()
 	}
 
 	// Stdin pump: bytes to the session. Ctrl-] (0x1d) detaches in
