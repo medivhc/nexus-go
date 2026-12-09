@@ -181,7 +181,7 @@ func cmdRun(args []string) error {
 	// the command's own budget.
 	ctx, cancel := context.WithTimeout(context.Background(), o.timeout+30*time.Second)
 	defer cancel()
-	stream, err := c.Terminal.ExecStream(ctx, connect.NewRequest(&nexusv1.ExecRequest{
+	stream, err := c.Terminal.ExecStream(ctx, connect.NewRequest(&nexusv1.ExecStreamRequest{
 		Device:    o.device,
 		Argv:      o.argv,
 		Env:       o.env,
@@ -191,7 +191,7 @@ func cmdRun(args []string) error {
 		return err
 	}
 	var stdout, stderr []byte
-	var final *nexusv1.ExecResponse
+	var final *nexusv1.ExecStreamResponse
 	for stream.Receive() {
 		msg := stream.Msg()
 		if len(msg.Stdout) > 0 {
@@ -258,7 +258,7 @@ func cmdRun(args []string) error {
 // time" from "exited 255" (os.Exit(-1) would surface as 255). A -1
 // without the timeout flag — a result that never should have
 // happened — is clamped to 1 rather than leaking -1 to the shell.
-func mapRunExitCode(resp *nexusv1.ExecResponse) int {
+func mapRunExitCode(resp *nexusv1.ExecStreamResponse) int {
 	code := int(resp.ExitCode)
 	if code >= 0 {
 		return code

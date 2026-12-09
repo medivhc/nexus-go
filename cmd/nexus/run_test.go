@@ -241,12 +241,12 @@ func TestParseRunArgsRejectsLive(t *testing.T) {
 }
 
 func TestMapRunExitCode(t *testing.T) {
-	resp := func(code int32, json string) *nexusv1.ExecResponse {
-		return &nexusv1.ExecResponse{ExitCode: code, Json: json}
+	resp := func(code int32, json string) *nexusv1.ExecStreamResponse {
+		return &nexusv1.ExecStreamResponse{ExitCode: code, Json: json}
 	}
 	cases := []struct {
 		name string
-		resp *nexusv1.ExecResponse
+		resp *nexusv1.ExecStreamResponse
 		want int
 	}{
 		{"zero", resp(0, `{}`), 0},

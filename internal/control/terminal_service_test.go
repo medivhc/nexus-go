@@ -259,7 +259,7 @@ func TestServiceExecStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
-	stream, err := client.ExecStream(ctx, connect.NewRequest(&nexusv1.ExecRequest{
+	stream, err := client.ExecStream(ctx, connect.NewRequest(&nexusv1.ExecStreamRequest{
 		Device: "", Argv: []string{"sh", "-c", "echo first; echo err >&2; sleep 1; echo second; exit 3"},
 	}))
 	if err != nil {
@@ -267,7 +267,7 @@ func TestServiceExecStream(t *testing.T) {
 	}
 	var stdout, stderr string
 	var firstAt, doneAt time.Duration
-	var final *nexusv1.ExecResponse
+	var final *nexusv1.ExecStreamResponse
 	for stream.Receive() {
 		msg := stream.Msg()
 		if msg.Done {
@@ -304,7 +304,7 @@ func TestServiceExecStream(t *testing.T) {
 // TestServiceExecStreamUnknownDevice maps to NotFound.
 func TestServiceExecStreamUnknownDevice(t *testing.T) {
 	client, _ := testTerminalClient(t)
-	stream, err := client.ExecStream(context.Background(), connect.NewRequest(&nexusv1.ExecRequest{
+	stream, err := client.ExecStream(context.Background(), connect.NewRequest(&nexusv1.ExecStreamRequest{
 		Device: "ghost", Argv: []string{"true"},
 	}))
 	if err != nil {
