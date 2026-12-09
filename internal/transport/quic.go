@@ -107,6 +107,20 @@ type Options struct {
 	// dial (M12). Nil means no observation. Observing never fails a
 	// dial or an accept.
 	Observe observe.Observe
+	// Revoked, when set, reports whether a PeerID is revoked in the
+	// local roster. It is consulted at the QUIC handshake layer
+	// (I4, legacy 5): the server refuses a revoked client's
+	// certificate in VerifyPeerCertificate, so no TLS session is
+	// established at all; the client refuses a revoked peer's
+	// certificate the same way, and Dial fails fast before any
+	// network attempt when the expected peer is locally revoked.
+	// Nil means no revocation enforcement at this layer (the
+	// previous behaviour: the application layer withholds stream
+	// service after the handshake). The callback must be cheap and
+	// non-blocking — it runs inside the TLS handshake — and must not
+	// call back into the transport. FileStore.IsRevoked (a local
+	// roster-file read under the store mutex) satisfies this.
+	Revoked func(core.PeerID) bool
 }
 
 // New creates a transport. It does not bind a socket yet: the socket is
@@ -259,6 +273,14 @@ func (t *quicTransport) clientTLSConfig(peer core.PeerID) (*tls.Config, error) {
 			if peer != (core.PeerID{}) && got != peer {
 				return fmt.Errorf("transport: peer certificate PeerID %x != expected %x", got, peer)
 			}
+			// Handshake-layer revocation (I4, legacy 5): refuse a
+			// revoked peer's certificate before the session exists.
+			// This also covers zero-PeerID (join) dials, where the
+			// peer is learned from the certificate: a locally
+			// revoked manager cannot be joined through.
+			if t.opts.Revoked != nil && t.opts.Revoked(got) {
+				return fmt.Errorf("transport: peer %x is revoked", got)
+			}
 			return nil
 		},
 	}, nil
@@ -266,9 +288,13 @@ func (t *quicTransport) clientTLSConfig(peer core.PeerID) (*tls.Config, error) {
 
 // serverTLSConfig builds the listen-side TLS config. The client must
 // present a certificate (RequireAnyClientCert); VerifyPeerCertificate
-// enforces that it carries a usable ed25519 PeerID. Which PeerID that is
-// — roster membership — is M2/M6's decision, not M1's: M1 only proves the
-// certificate is bound to *some* PeerID, and Accept records which one.
+// enforces that it carries a usable ed25519 PeerID, and — when
+// Options.Revoked is set — that the PeerID is not revoked (I4,
+// legacy 5). A revoked client fails the QUIC handshake itself, so no
+// TLS session is established and Accept never sees the connection.
+// Which PeerID that is — roster membership — is otherwise M2/M6's
+// decision, not M1's: M1 only proves the certificate is bound to
+// *some* PeerID, and Accept records which one.
 func (t *quicTransport) serverTLSConfig() (*tls.Config, error) {
 	cert, err := t.creds.Certificate()
 	if err != nil {
@@ -289,8 +315,17 @@ func (t *quicTransport) serverTLSConfig() (*tls.Config, error) {
 			if err != nil {
 				return fmt.Errorf("transport: parse peer certificate: %w", err)
 			}
-			if _, err := t.creds.PeerIDFromCertificate(leaf); err != nil {
+			got, err := t.creds.PeerIDFromCertificate(leaf)
+			if err != nil {
 				return fmt.Errorf("transport: peer certificate carries no PeerID: %w", err)
+			}
+			// Handshake-layer revocation (I4, legacy 5): refuse a
+			// revoked peer before the session exists. The relay
+			// server's post-handshake check (handleConn) remains as
+			// defence in depth for transports built without a
+			// Revoked callback.
+			if t.opts.Revoked != nil && t.opts.Revoked(got) {
+				return fmt.Errorf("transport: peer %x is revoked", got)
 			}
 			return nil
 		},
@@ -402,6 +437,16 @@ func (t *quicTransport) Dial(ctx context.Context, peer core.PeerID, addrs []neti
 func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort, via core.PathVia, relay core.PeerID) (Conn, error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("transport: dial requires at least one address")
+	}
+	// Fail fast on a locally revoked peer (I4, legacy 5): never spend
+	// a handshake on a peer the local roster already revoked. The
+	// error names the revocation so callers (e.g. the doctor's
+	// peer-dial probe) can tell a revoked peer from an unreachable
+	// one. Zero-PeerID (join) dials cannot fail fast — the peer is
+	// unknown until its certificate arrives — but the client TLS
+	// check above refuses its certificate then.
+	if peer != (core.PeerID{}) && t.opts.Revoked != nil && t.opts.Revoked(peer) {
+		return nil, fmt.Errorf("transport: dial refused: peer %x is revoked", peer)
 	}
 	tlsConf, err := t.clientTLSConfig(peer)
 	if err != nil {

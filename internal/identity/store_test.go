@@ -1,8 +1,10 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -136,6 +138,62 @@ func TestAddDeviceVerifiesRootSignature(t *testing.T) {
 	tampered.Name = "attacker"
 	if err := mgr.AddDevice(tampered, sig); !errors.Is(err, ErrBadRosterSignature) {
 		t.Fatalf("AddDevice with tampered entry = %v, want ErrBadRosterSignature", err)
+	}
+}
+
+// TestDeviceSigningBytesCoversAddrsAndCaps (I4, N8): a root signature
+// over a roster entry covers its candidate addresses and capabilities,
+// not just PeerID/name/version. Swapping either after signing must
+// invalidate the signature, so a signed entry cannot be re-aimed at a
+// different address or re-capped as a relay without a fresh root
+// signature. The same entry signed twice must produce identical bytes
+// (caps are a map: the canonical form sorts keys).
+func TestDeviceSigningBytesCoversAddrsAndCaps(t *testing.T) {
+	mgr := openTestStore(t)
+	root, err := mgr.InitAsManager()
+	if err != nil {
+		t.Fatalf("InitAsManager: %v", err)
+	}
+	peerID, _, err := GenerateKey()
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	dev := core.Device{
+		PeerID:  peerID,
+		Name:    "laptop",
+		Version: "0.1.0",
+		Addrs:   []netip.AddrPort{netip.MustParseAddrPort("10.0.0.4:4433")},
+		Caps:    core.CapabilitySet{"relay": "1", "multipath": "app-agg-1"},
+	}
+	sig, err := SignDevice(root, dev)
+	if err != nil {
+		t.Fatalf("SignDevice: %v", err)
+	}
+	// Deterministic: the same entry signs to the same bytes (caps map
+	// order must not leak into the canonical form).
+	if got, want := DeviceSigningBytes(dev), DeviceSigningBytes(dev); !bytes.Equal(got, want) {
+		t.Fatal("DeviceSigningBytes is not deterministic for the same entry")
+	}
+	// Re-aiming the entry at another address invalidates the signature.
+	reaimed := dev
+	reaimed.Addrs = []netip.AddrPort{netip.MustParseAddrPort("10.0.0.99:4433")}
+	if err := mgr.AddDevice(reaimed, sig); !errors.Is(err, ErrBadRosterSignature) {
+		t.Fatalf("AddDevice with re-aimed entry = %v, want ErrBadRosterSignature", err)
+	}
+	// Re-capping the entry (relay off, or a new capability) does too.
+	recapped := dev
+	recapped.Caps = core.CapabilitySet{"relay": "0", "multipath": "app-agg-1"}
+	if err := mgr.AddDevice(recapped, sig); !errors.Is(err, ErrBadRosterSignature) {
+		t.Fatalf("AddDevice with re-capped entry = %v, want ErrBadRosterSignature", err)
+	}
+	added := dev
+	added.Caps = core.CapabilitySet{"relay": "1", "multipath": "app-agg-1", "files": "1"}
+	if err := mgr.AddDevice(added, sig); !errors.Is(err, ErrBadRosterSignature) {
+		t.Fatalf("AddDevice with extra capability = %v, want ErrBadRosterSignature", err)
+	}
+	// The unmodified entry still verifies.
+	if err := mgr.AddDevice(dev, sig); err != nil {
+		t.Fatalf("AddDevice with good sig: %v", err)
 	}
 }
 

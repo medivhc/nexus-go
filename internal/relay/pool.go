@@ -161,13 +161,32 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 		p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), 0, "failed", err)
 		return nil, err
 	}
-	rc, err := establishRelayConn(ctx, conn, relayID, target, false)
+	// Self-stamp (Mj1): the dialer signs its own originator stamp, so
+	// every hop can verify who the stream is from without trusting a
+	// bare PeerID in the payload. A signing failure degrades to an
+	// unstamped stream — the first hop then attributes it to its
+	// authenticated immediate peer (which is this dialer) and attests
+	// it onward, so the failure mode is safe attribution, never a
+	// forged one.
+	stamp, _ := p.originatorStamp(target)
+	rc, err := establishRelayConn(ctx, conn, relayID, target, false, stamp)
 	if err != nil {
 		p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), 0, "failed", err)
 		return nil, err
 	}
 	p.observeRelayed(target, relayID, addrsString(relayDev.Addrs), time.Since(start), "ok", nil)
 	return rc, nil
+}
+
+// originatorStamp signs this node's self-stamp for target (Mj1): the
+// stamp proves the stream comes from this device, verifiable by any hop
+// under this device's PeerID (= its ed25519 public key).
+func (p *PoolImpl) originatorStamp(target core.PeerID) ([]byte, error) {
+	self, priv := p.store.Self()
+	if len(priv) == 0 {
+		return nil, errors.New("relay: no local private key to sign the originator stamp")
+	}
+	return SignOriginatorStamp(priv, self, target, self, time.Now()), nil
 }
 
 // DialViaAddr dials target via the relay at relayAddr, without any roster
@@ -183,8 +202,14 @@ func (p *PoolImpl) dialVia(ctx context.Context, relayID core.PeerID, target core
 // path, false for general relayed connections — a non-member must never
 // be able to open an arbitrary relayed connection through this
 // primitive.
+//
+// The dialer self-stamps the establishment frame (Mj1), so the stream's
+// originator is verifiable end to end; DialViaAddrJoin passes no stamp
+// (the join marker takes the payload instead, and the first hop attests
+// the joiner onward).
 func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
-	return dialViaAddr(ctx, p.tr, relayAddr, target, false)
+	stamp, _ := p.originatorStamp(target)
+	return dialViaAddr(ctx, p.tr, relayAddr, target, false, stamp, core.PeerID{})
 }
 
 // DialViaAddrJoin is DialViaAddr for a first join through a relay: the
@@ -192,15 +217,22 @@ func (p *PoolImpl) DialViaAddr(ctx context.Context, relayAddr netip.AddrPort, ta
 // not-yet-member joiner. Admission itself is still decided by the
 // manager on the join code.
 func (p *PoolImpl) DialViaAddrJoin(ctx context.Context, relayAddr netip.AddrPort, target core.PeerID) (Conn, error) {
-	return dialViaAddr(ctx, p.tr, relayAddr, target, true)
+	return dialViaAddr(ctx, p.tr, relayAddr, target, true, nil, core.PeerID{})
 }
 
-// dialViaAddr is DialViaAddr over an explicit transport.
-func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID, joinAttempt bool) (Conn, error) {
+// dialViaAddr is DialViaAddr over an explicit transport. stamp, when
+// non-nil, is the dialer's self-signed originator stamp for the
+// establishment frame (Mj1); nil sends the frame unstamped (the join
+// path, where the join marker takes the payload). expectRelay, when
+// non-zero, is the relay PeerID the dialer expects: the dial passes
+// it to the transport, so the relay's TLS certificate must carry it
+// (I4, legacy 7 — a bundle names its relay). Zero learns the relay's
+// identity from its certificate, as before.
+func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, target core.PeerID, joinAttempt bool, stamp []byte, expectRelay core.PeerID) (Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
-	conn, err := tr.Dial(ctx, core.PeerID{}, []netip.AddrPort{relayAddr})
+	conn, err := tr.Dial(ctx, expectRelay, []netip.AddrPort{relayAddr})
 	if err != nil {
 		return nil, fmt.Errorf("relay: dial relay %s: %w", relayAddr, err)
 	}
@@ -209,7 +241,7 @@ func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, ta
 		conn.Close()
 		return nil, fmt.Errorf("relay: relay %s has no identity: %w", relayAddr, err)
 	}
-	return establishRelayConn(ctx, conn, relayID, target, joinAttempt)
+	return establishRelayConn(ctx, conn, relayID, target, joinAttempt, stamp)
 }
 
 // establishRelayConn opens a 0x05 stream on an already-dialed connection
@@ -221,7 +253,15 @@ func dialViaAddr(ctx context.Context, tr Transport, relayAddr netip.AddrPort, ta
 // (relayJoinMarker, see roster_sync.go): the first relay hop admits a
 // requester that is not (yet) a roster member for a join stream only.
 // The join path passes true; every other caller passes false.
-func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, target core.PeerID, joinAttempt bool) (Conn, error) {
+//
+// stamp, when non-nil, is the dialer's self-signed originator stamp for
+// the establishment frame (Mj1, see stamp.go): the first hop verifies it
+// and every later hop forwards it verbatim, so the terminating node
+// learns a verified originator. Nil sends the frame unstamped — the
+// first hop then attributes the stream to its authenticated immediate
+// peer and attests it onward itself. The join path passes nil (the join
+// marker takes the payload instead).
+func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, target core.PeerID, joinAttempt bool, stamp []byte) (Conn, error) {
 	stream, err := conn.OpenStream(transport.StreamRelay)
 	if err != nil {
 		conn.Close()
@@ -232,12 +272,16 @@ func establishRelayConn(ctx context.Context, conn Conn, relayID core.PeerID, tar
 		stream.Close()
 		return nil, fmt.Errorf("relay: write stream kind: %w", err)
 	}
-	// Establishment frame: empty payload for a member (the originator
-	// is the immediate peer); the join marker for a first-join
-	// attempt, consumed by the first relay hop (see Forwarder.Handle).
+	// Establishment frame: a self-signed originator stamp for a
+	// member (the originator is the immediate peer); the join marker
+	// for a first-join attempt, consumed by the first relay hop (see
+	// Forwarder.Handle); empty otherwise (the first hop attributes
+	// the stream to its authenticated peer and attests it onward).
 	var payload []byte
 	if joinAttempt {
 		payload = []byte{relayJoinMarker}
+	} else if stamp != nil {
+		payload = stamp
 	}
 	if err := WriteFrame(stream, &nexusv1.RelayFrame{TargetPeerId: append([]byte(nil), target[:]...), Payload: payload}); err != nil {
 		conn.Close()

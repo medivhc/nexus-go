@@ -35,27 +35,27 @@ type Endpoint interface {
 //	then RelayFrames flow both ways until either side closes.
 //
 // The establishment frame's payload names the originator: the requester
-// sends it empty, and each relay stamps in the originator it resolved
-// (a 32-byte PeerID) before forwarding, so the terminating node learns
-// who the stream is from — its QUIC peer is only the previous hop. An
-// empty payload means the immediate peer is the originator. Since the
-// I2 review-1 fix (Mj1) a 32-byte stamp is believed ONLY from a
-// relay-capable immediate peer (roster caps relay=1): a non-relay
-// member's stamp is ignored and the originator is forced to the
-// authenticated peer.
+// sends a verifiable stamp (see stamp.go), and each relay verifies it
+// and forwards it verbatim, so the terminating node learns a verified
+// originator — its QUIC peer is only the previous hop. An empty payload
+// means the immediate peer is the originator. Since I4 (Mj1) a stamp is
+// believed ONLY when its signature verifies under the signer's key and
+// the signer is a roster member: a member can no longer stamp another
+// member's PeerID, because only the originator holds its device key.
+// The old bare 32-byte stamp is never believed any more (treated as
+// unstamped). The production-default proof is
+// TestForwarderAcceptsValidSelfStampEndToEnd: every member carries
+// DefaultCaps (relay=1 for all), a forger's stamp is refused, and a
+// normal relayed stream still terminates with the true originator.
 //
-// Honest boundary — Mj1 is still OPEN, the gate does not discriminate
-// in production today: DefaultCaps() gives EVERY member relay=1, so
-// a forged stamp from any member is still believed. The gate is real
-// logic (TestForwarderIgnoresForgedOriginatorFromMember proves it
-// with synthetic caps), but it only bites once roster caps actually
-// differentiate relay capability. Until the I4 verifiable-stamp
-// protocol lands, a member CAN impersonate another member over a
-// relay, and TerminatePeer attribution can be evaded that way. A
-// literal "always force originator = requester" would break multi-hop
-// relaying and first-join-via-relay (on the second hop the immediate
-// peer IS the relay), so the gate stays as the least-bad interim
-// shape — not as a fix.
+// Residual trust (honest boundary): a relay on the path is trusted for
+// the attestation of its own direct peer — it terminates TLS from that
+// peer, so its word about who connected to it is the only word there
+// is. A relay that observed a valid stamp can also replay it to another
+// relay inside the stamp's ±120s window (see stamp.go). Neither lets a
+// member as *requester* fabricate another member's stamp, which is what
+// Mj1 closes; both are inside the relay-trust boundary, because a relay
+// on the path can already read and modify the victim's traffic.
 //
 // Admission (R129): the requester AND the target must both be roster
 // members. A non-member request is refused (status frame + log line) and
@@ -149,54 +149,77 @@ func (f *Forwarder) Handle(ctx context.Context, conn Conn, stream Stream) error 
 	}
 
 	// Originator: the device this relayed stream ultimately comes from.
-	// The rule is "only a relay may stamp": a 32-byte payload is
-	// believed ONLY when the authenticated immediate peer is itself a
-	// relay (its roster entry carries caps relay=1) — i.e. this frame
-	// was stamped by a previous hop forwarding someone else's stream,
-	// which is how a multi-hop originator reaches the terminating
-	// node (and how a first join via relay reaches the manager with
-	// the joiner's identity, not the relay's). In every other case
-	// the originator is forced to the authenticated immediate peer
-	// (requester) and a client-supplied 32-byte stamp is ignored: a
-	// member could otherwise stamp another member's PeerID and have
-	// the terminating node attribute the stream to that member
-	// (session Owner, TerminatePeer, roster-sync caller identity).
-	// "No gates after entry" (SCOPE §2) means no roles/approvals
-	// inside the network — it does not mean members may impersonate
-	// each other.
+	// The rule is "only a verifiable stamp is believed": a stampLen
+	// payload must carry a signature that verifies under the signer's
+	// key with the signer in the roster (stamp.go) — a member cannot
+	// fabricate another member's stamp, because only the originator
+	// holds its device key. In every other case the originator is the
+	// authenticated immediate peer (requester): an empty payload, a
+	// first-join marker, or a legacy bare 32-byte stamp (never
+	// believed any more) all resolve to the peer the TLS handshake
+	// authenticated. "No gates after entry" (SCOPE §2) means no
+	// roles/approvals inside the network — it does not mean members
+	// may impersonate each other.
 	//
-	// Residual trust (honest boundary): a relay-capable member
-	// stamping a false originator is still believed, because a relay
-	// is trusted to attest the originator it forwards — that is the
-	// relay trust model itself. Telling a relay's stamp from a
-	// relay-capable member's forgery needs a verifiable stamp in the
-	// RelayFrame protocol (I4 item). In production today there are
-	// no non-relay members at all (DefaultCaps gives every member
-	// relay=1), so this rule closes the hole for nobody yet — it is
-	// interim shape, kept so multi-hop relaying and
-	// first-join-via-relay keep working until the I4 protocol
-	// arrives. A literal "always force originator = requester"
-	// would break both: on the second hop the immediate peer IS the
-	// relay, so the manager would roster the relay as the joiner.
+	// A valid stamp is forwarded verbatim to the next hop (no
+	// re-signing: the terminating node verifies the same signature).
+	// When no valid stamp arrived, this relay attests the resolved
+	// originator with its own key before forwarding, so a multi-hop
+	// originator still reaches the terminating node (and a first join
+	// via relay still reaches the manager with the joiner's identity,
+	// not the relay's — the I2 regression this preserves). The
+	// attestation is built on the forward path only; a terminating hop
+	// needs no outgoing frame.
 	originator := requester
-	if len(fr.GetPayload()) == 32 {
-		if dev, ok := findRoster(f.Store, requester); ok && dev.Caps["relay"] == "1" {
-			copy(originator[:], fr.GetPayload())
-		} else {
-			f.logf("relay: ignoring originator stamp from non-relay requester %x", requester)
+	stamped := false
+	switch {
+	case len(fr.GetPayload()) == 0:
+		// Unstamped: originator is the authenticated immediate peer.
+	case len(fr.GetPayload()) == 1 && fr.GetPayload()[0] == relayJoinMarker:
+		// First-join marker: consumed at this hop. The originator is
+		// the immediate peer (the joiner); the marker grants passage
+		// only, never admission (JoinHandler still decides on the
+		// code). The outgoing frame carries this relay's attestation
+		// instead (stamped stays false).
+	case len(fr.GetPayload()) == stampLen:
+		// Verifiable stamp: fail-closed on any verification failure.
+		verified, err := verifyStamp(fr.GetPayload(), target, func(p core.PeerID) bool {
+			_, ok := findRoster(f.Store, p)
+			return ok
+		}, time.Now())
+		if err != nil {
+			return f.refuse(stream, requester, err.Error())
 		}
-	}
-	// Stamp the resolved originator into the frame the next hop sees,
-	// so it can resolve the same identity (a re-marshal of the frame
-	// just parsed; it cannot fail).
-	fr.Payload = append([]byte(nil), originator[:]...)
-	first, err = proto.Marshal(&fr)
-	if err != nil {
-		return fmt.Errorf("relay: marshal stamped establishment frame: %w", err)
+		originator = verified
+		stamped = true
+	case len(fr.GetPayload()) == 32:
+		// Legacy bare stamp (pre-I4): never believed. Treated as
+		// unstamped — the originator is the authenticated peer — and
+		// replaced by this relay's attestation on the forward path,
+		// so a forger's bare stamp dies here instead of travelling
+		// onward.
+		f.logf("relay: ignoring legacy 32-byte originator stamp from %x", requester)
+	default:
+		return f.refuse(stream, requester, fmt.Sprintf("malformed establishment payload (%d bytes)", len(fr.GetPayload())))
 	}
 
 	if target == f.Self {
 		return f.terminate(ctx, conn, stream, originator, target)
+	}
+	// Forwarding: the next hop needs a verifiable stamp for the
+	// originator. A valid stamp that arrived is forwarded verbatim;
+	// otherwise this relay attests the resolved originator itself
+	// (a re-marshal of the frame just parsed; it cannot fail).
+	if !stamped {
+		self, priv := f.Store.Self()
+		if len(priv) == 0 {
+			return f.refuse(stream, requester, "cannot attest originator: no local key")
+		}
+		fr.Payload = SignOriginatorStamp(priv, self, target, originator, time.Now())
+	}
+	first, err = proto.Marshal(&fr)
+	if err != nil {
+		return fmt.Errorf("relay: marshal stamped establishment frame: %w", err)
 	}
 	return f.forward(ctx, stream, requester, target, first)
 }

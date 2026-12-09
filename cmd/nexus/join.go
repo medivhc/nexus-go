@@ -20,11 +20,20 @@ import (
 func init() { Register("join", cmdJoin) }
 
 const joinUsage = `usage: nexus join <code> [--via <addr>] [--via-relay <addr>] [--name <device-name>] [--listen :4433]
+       nexus join <bundle> [--via <addr>] [--via-relay <addr>] ...
 
 Join a network with a short join code (R02, R62). The code is the only
 way in; inside the network there are no further gates.
 
   <code>            join code from the managing device (6+6 characters)
+  <bundle>          invite bundle from nexus invite
+                    (nexus://join/<code>?manager=...&addr=...[&relay=...]):
+                    the bundle supplies the code, the manager's PeerID
+                    (as --expect-peer) and address (as --via), and a
+                    relay (as --via-relay, with its PeerID verified at
+                    dial time). An explicit --via / --via-relay /
+                    --expect-peer overrides the bundle; a conflicting
+                    --expect-peer is an error.
   --via <addr>      managing device address, host:port (default :4433
                     port when omitted). Also read from NEXUS_MANAGER.
                     The host may be a hostname or an IP address. I1
@@ -43,27 +52,27 @@ way in; inside the network there are no further gates.
                     target and the join is refused.
   --expect-peer <hex>
                     expect the manager to be this PeerID (64 hex
-                    characters). On a direct dial the join checks the
-                    authenticated connection peer (the manager's TLS
-                    certificate) right after dialing, before the join
-                    code is presented: a mismatch fails fast, the
-                    code stays usable and the manager admits nobody.
-                    On a relayed dial there is no authenticated peer
-                    (TLS ends at the relay), so the check is nominal
-                    and runs after the exchange instead — see the
-                    fingerprint flag below for the cost that implies.
+                    characters). Before the join code is presented,
+                    the joiner asks the manager to sign a fresh nonce
+                    with its device key (the identify pre-flight) and
+                    verifies the signature under the expected PeerID
+                    — on both the direct and the relayed dial, so the
+                    relay path is authenticated end to end even
+                    though TLS ends at the relay. A mismatch fails
+                    fast: the code stays usable and the manager
+                    admits nobody.
   --expect-root-fingerprint <hex>
                     expect the manager's network to have this root
                     public key fingerprint (64 hex characters, as
                     printed by nexus init / nexus invite on the
-                    managing device). It is checked against the root
-                    key in the manager's answer, so it can only run
-                    after the code has been presented: a mismatch
-                    still fails the join before anything is persisted
-                    locally, but the manager has already admitted
-                    this device (a phantom roster entry) and spent
-                    the code. Prefer --expect-peer on a direct dial;
-                    use this flag when only the fingerprint is known.
+                    managing device). Like --expect-peer, it is
+                    checked by the identify pre-flight before the
+                    code is presented: the manager reports its root
+                    public key under its device-key signature, and a
+                    mismatch fails the join with the code unspent and
+                    no phantom roster entry. Prefer --expect-peer
+                    when the manager's PeerID is known; use this flag
+                    when only the fingerprint is known.
                     The fingerprint is a public value, so this form
                     is only as strong as comparing it by hand: it
                     stops the joiner persisting a wrong network's
@@ -103,24 +112,46 @@ func cmdJoin(args []string) error {
 	if code == "" {
 		return fmt.Errorf("missing join code\n%s", joinUsage)
 	}
+	// Invite bundle (I4, legacy 7): nexus://join/<code>?manager=...
+	// supplies the code, the manager's PeerID and addresses, and
+	// optionally a relay. A bare code keeps the previous behaviour.
+	var bundle *JoinBundle
+	if strings.HasPrefix(code, "nexus://") {
+		b, err := parseJoinBundle(code)
+		if err != nil {
+			return err
+		}
+		bundle = b
+		code = b.Code
+	}
 	manager := flags["via"]
 	if manager == "" {
 		manager = os.Getenv("NEXUS_MANAGER")
 	}
-	if manager == "" {
+	var managerAddrs []netip.AddrPort
+	if manager != "" {
+		addrs, err := parseManagerAddrs(manager)
+		if err != nil {
+			return fmt.Errorf("bad manager address %q: %w", manager, err)
+		}
+		managerAddrs = addrs
+	} else if bundle != nil {
+		managerAddrs = bundle.ManagerAddrs
+	} else {
 		return fmt.Errorf("no manager address: pass --via <addr> or set NEXUS_MANAGER")
 	}
-	managerAddr, err := parseManagerAddr(manager)
-	if err != nil {
-		return fmt.Errorf("bad manager address %q: %w", manager, err)
-	}
-	var viaRelay *netip.AddrPort
+	managerAddr := managerAddrs[0]
+	var viaRelay []netip.AddrPort
+	var expectRelay core.PeerID
 	if flags["via-relay"] != "" {
-		ra, err := parseManagerAddr(flags["via-relay"])
+		addrs, err := parseManagerAddrs(flags["via-relay"])
 		if err != nil {
 			return fmt.Errorf("bad --via-relay address %q: %w", flags["via-relay"], err)
 		}
-		viaRelay = &ra
+		viaRelay = addrs
+	} else if bundle != nil && bundle.HasRelay {
+		viaRelay = []netip.AddrPort{bundle.RelayAddr}
+		expectRelay = bundle.Relay
 	}
 	// --expect-peer: 64 hex characters, the manager's PeerID.
 	// --expect-root-fingerprint: 64 hex characters, the root public
@@ -141,6 +172,13 @@ func cmdJoin(args []string) error {
 	expectRootFingerprint, err := parseExpectFlag(flags, "expect-root-fingerprint")
 	if err != nil {
 		return err
+	}
+	if bundle != nil {
+		if expectPeer == (core.PeerID{}) {
+			expectPeer = bundle.Manager
+		} else if expectPeer != bundle.Manager {
+			return fmt.Errorf("--expect-peer %x conflicts with the bundle's manager %x", expectPeer, bundle.Manager)
+		}
 	}
 
 	deviceName := flags["name"]
@@ -185,17 +223,30 @@ func cmdJoin(args []string) error {
 	// operator supplied the manager's identity with --expect-peer:
 	// that is the manager PeerID asserted out of band, and it names
 	// the relay target for a first join via relay (I2 Phase 1).
-	managerPeer := managerPeerFromRoster(store, managerAddr)
+	// A bundle supplies the same identity (see above).
+	managerPeer := core.PeerID{}
+	for _, a := range managerAddrs {
+		if p := managerPeerFromRoster(store, a); p != (core.PeerID{}) {
+			managerPeer = p
+			break
+		}
+	}
 	if managerPeer == (core.PeerID{}) {
 		managerPeer = expectPeer
 	}
 	adapted := relay.AdaptTransport(tr)
-	entry, err := relay.JoinWithOptions(ctx, adapted, []netip.AddrPort{managerAddr}, code, deviceName, localAddrs(int(listenAddr.Port())), self, relay.JoinOptions{
+	entry, err := relay.JoinWithOptions(ctx, adapted, managerAddrs, code, deviceName, localAddrs(int(listenAddr.Port())), self, relay.JoinOptions{
 		Pool:                  relay.NewPool(adapted, store, self),
 		ManagerPeer:           managerPeer,
 		ViaRelay:              viaRelay,
+		ExpectRelay:           expectRelay,
 		ExpectPeer:            expectPeer,
 		ExpectRootFingerprint: expectRootFingerprint,
+		// Downgrade notes (e.g. an unsigned response accepted
+		// from an old manager) print to the operator.
+		Logf: func(format string, args ...any) {
+			fmt.Printf("  note: "+format+"\n", args...)
+		},
 	})
 	if err != nil {
 		return err
@@ -235,13 +286,14 @@ func cmdJoin(args []string) error {
 		fmt.Printf("  manager identity verified against %s\n", verified)
 		return nil
 	}
-	// I1 does not verify the manager's identity cryptographically
-	// (zero-PeerID dial trusts the returned root key), so the
-	// operator must compare this fingerprint with the one shown on
-	// the managing device before trusting the network; pass
-	// --expect-peer with the manager's PeerID (or
-	// --expect-root-fingerprint with the fingerprint) to have the
-	// join check it before persisting anything.
+	// Without an expectation the join accepts an unsigned response
+	// from an old manager per the legacy trust model (a "note:"
+	// line above says so when that happens); a signed response is
+	// verified regardless. So the operator must still compare this
+	// fingerprint with the one shown on the managing device before
+	// trusting the network; pass --expect-peer with the manager's
+	// PeerID (or --expect-root-fingerprint with the fingerprint)
+	// to have the join refuse an unsigned answer outright.
 	fmt.Println("  verify: compare this fingerprint with the one shown on the managing device (nexus init / nexus invite) and only continue using the network if they match")
 	return nil
 }
@@ -320,30 +372,66 @@ func managerPeerFromRoster(store *identity.FileStore, addr netip.AddrPort) core.
 	return core.PeerID{}
 }
 
-// parseManagerAddr parses host[:port]; a bare host defaults to :4433.
-// The host may be a hostname (resolved via the system resolver) or an
-// IP literal. When resolution fails, the error from the old IP-only
-// parser is returned so the message stays stable for garbage input.
-func parseManagerAddr(s string) (netip.AddrPort, error) {
+// parseManagerAddrs parses host[:port] and returns EVERY address the
+// host resolves to (N12): a hostname with both A and AAAA records
+// yields both, so --via tries each in turn instead of only the first
+// IP the resolver returned. A bare host defaults to :4433; an IP
+// literal yields exactly itself. The order is the resolver's order,
+// duplicates removed. When resolution fails, the error from the old
+// IP-only parser is returned so the message stays stable for garbage
+// input.
+func parseManagerAddrs(s string) ([]netip.AddrPort, error) {
 	if a, err := netip.ParseAddrPort(s); err == nil {
-		return a, nil
+		return []netip.AddrPort{a}, nil
 	}
-	hostport := s
-	if _, _, err := net.SplitHostPort(s); err != nil {
-		hostport = s + ":4433"
+	host, portStr, err := net.SplitHostPort(s)
+	port := 4433
+	if err == nil {
+		p, perr := strconv.Atoi(portStr)
+		if perr != nil || p <= 0 || p > 65535 {
+			return nil, fmt.Errorf("bad port %q in %q", portStr, s)
+		}
+		port = p
+	} else {
+		host = s
 	}
-	udp, err := net.ResolveUDPAddr("udp", hostport)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.AddrPort{netip.AddrPortFrom(ip.Unmap(), uint16(port))}, nil
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
 	if err != nil {
 		if _, origErr := netip.ParseAddrPort(s + ":4433"); origErr != nil {
-			return netip.AddrPort{}, origErr
+			return nil, origErr
 		}
+		return nil, err
+	}
+	var out []netip.AddrPort
+	seen := map[netip.AddrPort]bool{}
+	for _, ip := range ips {
+		// LookupNetIP already returns netip.Addr; Unmap turns the
+		// IPv4-mapped ::ffff:127.0.0.1 form into plain 127.0.0.1.
+		ap := netip.AddrPortFrom(ip.Unmap(), uint16(port))
+		if !seen[ap] {
+			seen[ap] = true
+			out = append(out, ap)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("host %q resolved to no addresses", host)
+	}
+	return out, nil
+}
+
+// parseManagerAddr parses host[:port] and returns the first address
+// (the old behaviour, kept for single-address callers: invite, bundle
+// parsing). Use parseManagerAddrs when every resolved IP matters
+// (--via, --via-relay).
+func parseManagerAddr(s string) (netip.AddrPort, error) {
+	addrs, err := parseManagerAddrs(s)
+	if err != nil {
 		return netip.AddrPort{}, err
 	}
-	addr, ok := netip.AddrFromSlice(udp.IP)
-	if !ok {
-		return netip.AddrPort{}, fmt.Errorf("resolved address %v is not a valid IP", udp.IP)
-	}
-	return netip.AddrPortFrom(addr.Unmap(), uint16(udp.Port)), nil
+	return addrs[0], nil
 }
 
 // managerAddrsFor returns the addresses to record for the manager:

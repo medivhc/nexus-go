@@ -14,11 +14,11 @@ import (
 // version); it did NOT match M2's, so a manager signing with M6's bytes
 // failed M2's AddDevice verification and every join was refused. The
 // integration (I1) deleted the duplicate and delegates here, so there is
-// exactly one canonical form. Note M2's form covers PeerID, name and
-// version only — addresses and capabilities ride along in the roster
-// entry but are not covered by the signature; they are trusted because
-// the entry arrives over the manager's authenticated QUIC channel (the
-// same accepted I1 limitation as RosterEntry itself).
+// exactly one canonical form. Since I4 the form (v2) covers addresses and
+// capabilities as well as PeerID, name and version (N8): an entry's
+// addresses decide where peers dial and its caps decide relay candidacy,
+// so a signature that did not cover them let a signed entry be re-aimed
+// or re-capped without invalidating the signature.
 func SignedRosterBytes(d core.Device) []byte {
 	return identity.DeviceSigningBytes(d)
 }

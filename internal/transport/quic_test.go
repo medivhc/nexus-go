@@ -707,6 +707,152 @@ func TestWrongPeerIDRejected(t *testing.T) {
 	}
 }
 
+func TestRevokedPeerHandshakeRejected(t *testing.T) {
+	// I4, legacy 5: a server whose Revoked callback names the client
+	// refuses the QUIC handshake itself — no TLS session, no accepted
+	// connection. Before this fix the handshake completed and only
+	// stream service was withheld (handleConn), so a dial-only probe
+	// (the doctor's peer-dial check) could not tell a revoked peer
+	// from a reachable one.
+	srvPC, cliPC := newMemPair("10.0.0.1:4242", "10.0.0.2:5000")
+	srvCreds := newTestCredentials(t)
+	cliCreds := newTestCredentials(t)
+	server, err := New(Options{Credentials: srvCreds, PacketConn: srvPC,
+		Revoked: func(p core.PeerID) bool { return p == cliCreds.peer }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := New(Options{Credentials: cliCreds, PacketConn: cliPC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := server.Listen(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242)); err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := testCtx(t, 10*time.Second)
+		defer cancel()
+		c, err := server.Accept(ctx)
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- c
+	}()
+	ctx, cancel := testCtx(t, 10*time.Second)
+	defer cancel()
+	_, err = client.Dial(ctx, srvCreds.peer, []netip.AddrPort{
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242),
+	})
+	if err == nil {
+		t.Fatal("dial succeeded against a server that revoked the client")
+	}
+	// NOTE: the error the dialer sees cannot name the revocation —
+	// TLS alerts carry no reason string, so the peer only learns
+	// its certificate was refused ("bad certificate"). The
+	// revocation-naming error is the dial-side fail-fast
+	// (TestDialRefusesLocallyRevokedPeer), which fires whenever the
+	// dialer's own store knows the revocation — the doctor's case.
+	// What this test proves is the enforcement: the handshake fails
+	// and the server accepts nothing.
+	if !strings.Contains(err.Error(), "handshake") {
+		t.Fatalf("dial error %v does not look like a handshake failure", err)
+	}
+	// The server must not have accepted a connection from the
+	// revoked peer: the handshake failed before Accept could return
+	// one. Either the accept reports the refused handshake, or
+	// nothing arrives at all.
+	select {
+	case c := <-accepted:
+		c.Close()
+		t.Fatal("server accepted a connection from a revoked peer")
+	case <-acceptErr:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// TestRevokedCallbackFalseAllowsHandshake: a Revoked callback that
+// returns false for the peer must not disturb a normal handshake —
+// the callback is an enforcement hook, not a second membership check.
+func TestRevokedCallbackFalseAllowsHandshake(t *testing.T) {
+	srvPC, cliPC := newMemPair("10.0.0.1:4242", "10.0.0.2:5000")
+	srvCreds := newTestCredentials(t)
+	cliCreds := newTestCredentials(t)
+	server, err := New(Options{Credentials: srvCreds, PacketConn: srvPC,
+		Revoked: func(p core.PeerID) bool { return false }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := New(Options{Credentials: cliCreds, PacketConn: cliPC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := server.Listen(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242)); err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan Conn, 1)
+	go func() {
+		ctx, cancel := testCtx(t, 10*time.Second)
+		defer cancel()
+		c, err := server.Accept(ctx)
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	ctx, cancel := testCtx(t, 10*time.Second)
+	defer cancel()
+	conn, err := client.Dial(ctx, srvCreds.peer, []netip.AddrPort{
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242),
+	})
+	if err != nil {
+		t.Fatalf("dial with a false Revoked callback: %v", err)
+	}
+	defer conn.Close()
+	select {
+	case c := <-accepted:
+		c.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not accept the connection")
+	}
+}
+
+// TestDialRefusesLocallyRevokedPeer: the dial side fails fast — before
+// any network attempt — when the expected peer is locally revoked. No
+// server is listening at all here: without the fail-fast the dial
+// would fail with "all addresses failed", with it the error names the
+// revocation.
+func TestDialRefusesLocallyRevokedPeer(t *testing.T) {
+	_, cliPC := newMemPair("10.0.0.1:4242", "10.0.0.2:5000")
+	cliCreds := newTestCredentials(t)
+	srvCreds := newTestCredentials(t)
+	client, err := New(Options{Credentials: cliCreds, PacketConn: cliPC,
+		Revoked: func(p core.PeerID) bool { return p == srvCreds.peer }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := testCtx(t, 10*time.Second)
+	defer cancel()
+	_, err = client.Dial(ctx, srvCreds.peer, []netip.AddrPort{
+		netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 4242),
+	})
+	if err == nil {
+		t.Fatal("dial succeeded against a locally revoked peer")
+	}
+	if !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("dial error %v does not mention revocation", err)
+	}
+	if strings.Contains(err.Error(), "all 1 addresses failed") {
+		t.Fatalf("dial error %v looks like a network failure, not the fail-fast", err)
+	}
+}
+
 func TestDialZeroPeerIDLearnsPeer(t *testing.T) {
 	// Join mode (M6): the dialer does not know the manager's PeerID yet.
 	// A zero PeerID accepts any ed25519 certificate and the actual peer

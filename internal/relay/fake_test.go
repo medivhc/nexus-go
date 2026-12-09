@@ -166,26 +166,52 @@ func newFakeConn(local, peer core.PeerID) *fakeConn {
 	}
 }
 
-func (c *fakeConn) track(s Stream) {
-	c.mu.Lock()
-	c.streams[s] = struct{}{}
-	c.mu.Unlock()
-}
-
 func (c *fakeConn) OpenStream(kind transport.StreamKind) (Stream, error) {
-	select {
-	case <-c.done:
-		return nil, errors.New("fake: connection closed")
-	default:
-	}
 	if c.remote == nil {
 		return nil, errors.New("fake: no remote connection")
 	}
 	a, b := net.Pipe()
 	local := &fakeStream{Conn: a}
 	remote := &fakeStream{Conn: b}
-	c.track(local)
-	c.remote.track(remote)
+	// Register both ends atomically with the closed check, one
+	// connection at a time (never nested locks): a connection's
+	// Close closes every stream in its set, so a stream registered
+	// before Close is always closed, and a stream that arrives
+	// after Close is refused by the done check under the same
+	// mutex. Without this, a stream created after the remote
+	// connection closed was handed out with a far end nobody
+	// would ever read or close — a write on it blocks forever in
+	// net.Pipe. That hung TestRevokedPeerConnectionRefused under
+	// -race: the server refuses the revoked peer's connection
+	// before serving any stream, and the client's identify write
+	// had nowhere to go. (The buffered inCh send below cannot
+	// catch this: it succeeds into the buffer even when the
+	// remote is already gone.)
+	c.mu.Lock()
+	select {
+	case <-c.done:
+		c.mu.Unlock()
+		a.Close()
+		b.Close()
+		return nil, errors.New("fake: connection closed")
+	default:
+		c.streams[local] = struct{}{}
+	}
+	c.mu.Unlock()
+	c.remote.mu.Lock()
+	select {
+	case <-c.remote.done:
+		c.remote.mu.Unlock()
+		c.mu.Lock()
+		delete(c.streams, local)
+		c.mu.Unlock()
+		a.Close()
+		b.Close()
+		return nil, errors.New("fake: remote connection closed")
+	default:
+		c.remote.streams[remote] = struct{}{}
+	}
+	c.remote.mu.Unlock()
 	select {
 	case c.remote.inCh <- remote:
 	case <-c.remote.done:
@@ -528,5 +554,81 @@ func TestPeerIDFromCertificate(t *testing.T) {
 	// No certificate at all is an error, not a zero identity.
 	if _, err := PeerIDFromConnectionState(quic.ConnectionState{}); err == nil {
 		t.Fatal("expected error for connection without peer certificate")
+	}
+}
+
+// TestFakeConnOpenStreamAfterRemoteClose (I4 flake fix): opening a
+// stream on a connection whose remote end is already closed must fail
+// fast. Before the fix OpenStream handed out a net.Pipe stream whose
+// far end nobody would ever read or close — the buffered inCh send
+// succeeded even though the remote was gone — so the next write
+// blocked forever. That hung TestRevokedPeerConnectionRefused under
+// -race, where the server refuses the revoked peer before serving
+// any stream and the client's identify write had nowhere to go.
+func TestFakeConnOpenStreamAfterRemoteClose(t *testing.T) {
+	hub := newFakeHub()
+	serverTr := newFakeTransport(t, hub)
+	addr := mustAddr("127.0.0.1:14490")
+	if err := serverTr.Listen(addr); err != nil {
+		t.Fatal(err)
+	}
+	clientTr := newFakeTransport(t, hub)
+	conn, err := clientTr.Dial(context.Background(), serverTr.self, []netip.AddrPort{addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	srvConn, err := serverTr.Accept(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remote end gone before the client opens any stream.
+	if err := srvConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.OpenStream(transport.StreamControl)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("OpenStream on a remotely-closed connection succeeded, want an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OpenStream on a remotely-closed connection hung")
+	}
+
+	// Control: a stream opened while the remote is alive fails its
+	// first write fast (not hangs) once the remote closes.
+	conn2, err := clientTr.Dial(context.Background(), serverTr.self, []netip.AddrPort{addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	srvConn2, err := serverTr.Accept(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := conn2.OpenStream(transport.StreamControl)
+	if err != nil {
+		t.Fatalf("OpenStream on a live connection: %v", err)
+	}
+	if err := srvConn2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := s.Write([]byte{0x01})
+		writeDone <- err
+	}()
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("write on a stream whose remote closed succeeded, want an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("write on a stream whose remote closed hung")
 	}
 }

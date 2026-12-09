@@ -169,6 +169,42 @@ func TestNodeServiceInvite(t *testing.T) {
 	if string(inv.Msg.GetRootFingerprint()) != string(root.Public) {
 		t.Fatal("invite root_fingerprint is not the root public key")
 	}
+	// With only the manager in the roster there is no relay to
+	// recommend: the relay fields stay empty and the joiner stays
+	// direct-only.
+	if len(inv.Msg.GetRelayPeerId()) != 0 || len(inv.Msg.GetRelayAddrs()) != 0 {
+		t.Fatalf("invite relay = %x %v, want empty with no relay member", inv.Msg.GetRelayPeerId(), inv.Msg.GetRelayAddrs())
+	}
+	// Admit a relay-capable member with an address: the next invite
+	// recommends it (same choice `nexus invite` puts in the bundle).
+	_, otherPriv, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var otherPeer core.PeerID
+	copy(otherPeer[:], otherPriv.Public().(ed25519.PublicKey))
+	other := core.Device{
+		PeerID: otherPeer, Name: "relaynode",
+		Addrs: []netip.AddrPort{netip.MustParseAddrPort("10.144.144.5:4433")},
+		Caps:  core.CapabilitySet(relay.DefaultCaps()), Version: relay.Version,
+	}
+	sig, err := identity.SignDevice(root, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddDevice(other, sig); err != nil {
+		t.Fatal(err)
+	}
+	invRelay, err := svc.Invite(ctx, connect.NewRequest(&nexusv1.InviteRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(invRelay.Msg.GetRelayPeerId()) != string(otherPeer[:]) {
+		t.Fatalf("invite relay_peer_id = %x, want %x", invRelay.Msg.GetRelayPeerId(), otherPeer)
+	}
+	if got := invRelay.Msg.GetRelayAddrs(); len(got) != 1 || got[0] != "10.144.144.5:4433" {
+		t.Fatalf("invite relay_addrs = %v, want [10.144.144.5:4433]", got)
+	}
 	// A second invite is a different code (single-use codes are fresh).
 	inv2, err := svc.Invite(ctx, connect.NewRequest(&nexusv1.InviteRequest{}))
 	if err != nil {

@@ -700,7 +700,7 @@ func TestFirstJoinViaRelay(t *testing.T) {
 	n := setupFirstJoinNet(t)
 	relayAddr := n.relayAddr
 	entry, err := JoinWithOptions(context.Background(), n.reqTr, []netip.AddrPort{n.mgrAddr}, "AAAAAA-AAAAAA", "laptop", []string{"127.0.0.1:14522"}, n.reqTr.self, JoinOptions{
-		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: &relayAddr,
+		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: []netip.AddrPort{relayAddr},
 	})
 	if err != nil {
 		t.Fatalf("first join via relay failed: %v", err)
@@ -733,7 +733,7 @@ func TestFirstJoinViaRelayBadCode(t *testing.T) {
 	n := setupFirstJoinNet(t)
 	relayAddr := n.relayAddr
 	if _, err := JoinWithOptions(context.Background(), n.reqTr, []netip.AddrPort{n.mgrAddr}, "CCCCCC-CCCCCC", "laptop", []string{"127.0.0.1:14522"}, n.reqTr.self, JoinOptions{
-		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: &relayAddr,
+		ManagerPeer: n.mgrTr.self, ExpectPeer: n.mgrTr.self, ViaRelay: []netip.AddrPort{relayAddr},
 	}); err == nil {
 		t.Fatal("expected a first join via relay with a bad code to fail")
 	} else if !strings.Contains(err.Error(), "code rejected") && !strings.Contains(err.Error(), "unknown join code") {
@@ -906,5 +906,75 @@ func TestSyncerSkipsOnManager(t *testing.T) {
 	member.SyncOnce(context.Background())
 	if got := member.Status(); got.LastError != "" {
 		t.Fatalf("member syncer status error = %q, want a clean pull", got.LastError)
+	}
+}
+
+// ---- pull response signatures (I4, legacy 3) ----
+
+// pullBody marshals resp + revoked list in the handler's framing:
+// uvarint len + JoinResponse + uvarint count + count x 32-byte PeerIDs.
+func pullBody(t *testing.T, resp *nexusv1.JoinResponse, revoked []core.PeerID) []byte {
+	t.Helper()
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(respBytes)))
+	body.Write(lenBuf[:n])
+	body.Write(respBytes)
+	n = binary.PutUvarint(lenBuf[:], uint64(len(revoked)))
+	body.Write(lenBuf[:n])
+	for _, p := range revoked {
+		body.Write(p[:])
+	}
+	return body.Bytes()
+}
+
+func TestParsePullResponseVerifiesSigned(t *testing.T) {
+	f := setupSignFixture(t)
+	fetch, err := parsePullResponse(pullBody(t, f.signed(t), nil), f.other.PeerID, f.manager.PeerID)
+	if err != nil {
+		t.Fatalf("signed pull rejected: %v", err)
+	}
+	if fetch.UnsignedResponse {
+		t.Fatal("signed pull reported as unsigned")
+	}
+	if len(fetch.Entry.Roster) != 2 {
+		t.Fatalf("roster = %d devices, want 2", len(fetch.Entry.Roster))
+	}
+}
+
+func TestParsePullResponseRejectsTampered(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.Roster[0].Name = "mallory"
+	if _, err := parsePullResponse(pullBody(t, resp, nil), f.other.PeerID, f.manager.PeerID); err == nil {
+		t.Fatal("tampered pull accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("tamper error = %v, want a signature complaint", err)
+	}
+}
+
+func TestParsePullResponseRejectsSwappedSignatures(t *testing.T) {
+	f := setupSignFixture(t)
+	resp := f.signed(t)
+	resp.RosterSignatures[0], resp.RosterSignatures[1] = resp.RosterSignatures[1], resp.RosterSignatures[0]
+	if _, err := parsePullResponse(pullBody(t, resp, nil), f.other.PeerID, f.manager.PeerID); err == nil {
+		t.Fatal("pull with swapped signatures accepted")
+	} else if !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("swap error = %v, want a signature complaint", err)
+	}
+}
+
+func TestParsePullResponseAcceptsUnsigned(t *testing.T) {
+	f := setupSignFixture(t)
+	fetch, err := parsePullResponse(pullBody(t, f.unsigned(t), nil), f.other.PeerID, f.manager.PeerID)
+	if err != nil {
+		t.Fatalf("unsigned pull rejected: %v", err)
+	}
+	if !fetch.UnsignedResponse {
+		t.Fatal("unsigned pull not reported as unsigned")
 	}
 }

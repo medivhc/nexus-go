@@ -198,7 +198,7 @@ type Store interface {
 func NewJoinCode(root RootKey, ttl time.Duration) (code string, err error) // 短码：6+6 字符
 func Join(code string) (RosterEntry, error)  // 凭短码入网（唯一入网路径）
 ```
-- 关键点：短码 = 根签名的入网凭证（有效期短、可吊销），扫码与手输同一凭证；入网不设审批（SCOPE §2）；名册变更全网以根签名版本号收敛（R126）；恢复码 = 根密钥的 Shamir 分片抄写校验（R144/R162），恢复流程只在管理设备上跑；根密钥轮换后旧恢复码失效并强制重抄（R144）。
+- 关键点：短码 = 根签名的入网凭证（有效期短、可吊销），扫码与手输同一凭证；入网不设审批（SCOPE §2）；名册变更全网以根签名版本号收敛（R126）；恢复码 = 根密钥的 Shamir 分片抄写校验（R144/R162），恢复流程只在管理设备上跑；根密钥轮换后旧恢复码失效并强制重抄（R144）。入网回答本身带签名（I4）：`JoinResponse` 含逐条根签名（`roster_signatures`，与 `roster` 一一对应）与管理设备密钥对整条回答的签名（`response_signature`，绑定 root + 版本 + 全部逐条签名）；joiner/syncer 逐条验签，有期望时无签名即拒绝、无期望时降级记日志；`InviteResponse` 带管理设备推荐的中继（`relay_peer_id`/`relay_addrs`，与 CLI invite bundle 同一选择函数）。
 - 并行边界：不依赖其他模块；M1/M3/M6 消费其接口。
 - 验收：`nexus join <code>` 一条命令进网可用；短码过期/吊销后入网失败；恢复码分片丢一片仍可恢复管理身份，丢两片不可恢复且报错明确。
 
@@ -278,7 +278,7 @@ type Pool interface {
     DialVia(relay PeerID, target PeerID) (transport.Conn, error)
 }
 ```
-- 关键点：中继只准入名册成员（R129）；中继候选池带健康探测与故障切换（R127/R128）；碰头服务候选池（R130）做 NAT 类型探测与打洞协调，局域网候选不外泄（R131）；Peer Transit（R132）多跳中继；首版只做自建中继/发现（SCOPE §3），默认自建示例指向 racknerd + bewith.link；连通性诊断输出结构化事件（R134）。
+- 关键点：中继只准入名册成员（R129）；中继候选池带健康探测与故障切换（R127/R128）；碰头服务候选池（R130）做 NAT 类型探测与打洞协调，局域网候选不外泄（R131）；Peer Transit（R132）多跳中继；首版只做自建中继/发现（SCOPE §3），默认自建示例指向 racknerd + bewith.link；连通性诊断输出结构化事件（R134）。中继路径上的入网回答是端到端认证的（I4）：TLS 止于中继，但 `JoinResponse` 的逐条根签名与管理设备签名由 joiner/syncer 直接验签，中继替换回答会被拒绝；中继只转发、不替 manager 签名。
 - 并行边界：依赖 M1（Dial/Paths）与 M2（名册）；M5 消费其出口候选。
 - 验收：直连失败时 5 秒内切到中继不断会话；中继池单点挂掉自动切换；局域网候选地址不出内网（日志验收）。
 
