@@ -80,12 +80,31 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 	probeCtx, cancel := context.WithTimeout(ctx, migrateProbeTimeout)
 	defer cancel()
 	if err := path.Probe(probeCtx); err != nil {
+		// A probe that fails because the connection died mid-flight
+		// must not call path.Close(): quic-go v0.54.0 panics there
+		// once the connection's connIDManager is closed (see the
+		// note on the post-Switch branch below). The connection's
+		// own Close already tore the path down; only the
+		// separately-owned transport and socket escape. Report it
+		// as a closed-mid-migration error, not a probe error.
+		if c.closed.Load() {
+			_ = qt.Close()
+			_ = pc.Close()
+			return netip.AddrPort{}, errors.New("transport: migrate: connection closed during migration")
+		}
 		_ = path.Close()
 		_ = qt.Close()
 		_ = pc.Close()
 		return netip.AddrPort{}, fmt.Errorf("transport: migrate: probe new path: %w", err)
 	}
 	if err := path.Switch(); err != nil {
+		// Same rule as the probe branch: a dead connection means
+		// path.Close() would panic in quic-go.
+		if c.closed.Load() {
+			_ = qt.Close()
+			_ = pc.Close()
+			return netip.AddrPort{}, errors.New("transport: migrate: connection closed during migration")
+		}
 		_ = path.Close()
 		_ = qt.Close()
 		_ = pc.Close()
@@ -104,7 +123,12 @@ func (c *quicConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.
 	c.mu.Lock()
 	if c.closed.Load() {
 		c.mu.Unlock()
-		_ = path.Close()
+		// Do NOT call path.Close() here: the parent connection is
+		// already closed, and quic-go v0.54.0 panics in that case
+		// (Path.Close -> removePath -> RetireConnIDForPath ->
+		// connIDManager.assertNotClosed). The connection's own Close
+		// already tore down all its paths; only the separately-owned
+		// transport and socket escape, and those are what we close.
 		_ = qt.Close()
 		_ = pc.Close()
 		return netip.AddrPort{}, errors.New("transport: migrate: connection closed during migration")
