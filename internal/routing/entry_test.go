@@ -58,14 +58,29 @@ const (
 	testHTTPPort4      = 18311
 	testInternalSOCKS4 = 18313
 	// Port set 5: UDP .internal test (mixed-port UDP ASSOCIATE).
-	testMixedPort5     = 18320
-	testHTTPPort5      = 18321
-	testInternalSOCKS5 = 18323
 	// Port set 6: app-rule enforcement test (PROCESS-NAME / AND).
-	testMixedPort6     = 18330
-	testHTTPPort6      = 18331
-	testInternalSOCKS6 = 18333
+	// Sets 5/6 are NOT fixed consts: nextEntryPorts hands out a
+	// fresh triple per invocation (see below).
 )
+
+// nextEntryPorts hands out a fresh port triple per Entry test
+// invocation. mihomo's listeners survive Entry.Stop in-process —
+// executor.Shutdown only closes the TUN listener, and ReCreate*
+// reuses a same-address listener instead of closing it — so a
+// repeated Start on the same fixed ports fails the B7 pre-flight
+// bind check (every -count=N repeat after the first). The file's
+// "each Start test gets its own triple" rule therefore applies per
+// invocation, not per test: the two tests that must survive -count
+// repeats (UDP .internal, app-rule enforcement) allocate here.
+// The shared recording-DNS port stays fixed: that listener is ours
+// and closes with the test (t.Cleanup), so it rebinds cleanly.
+var entryPortSeq atomic.Int32
+
+func nextEntryPorts() (mixed, http, internal int) {
+	n := int(entryPortSeq.Add(1)) - 1
+	base := 18400 + n*10
+	return base, base + 1, base + 3
+}
 
 // recordingDNS is a minimal DNS server over TCP that records every
 // question name it sees and answers every A query with 127.0.0.1.
@@ -401,15 +416,28 @@ func socks5UDPEcho(t *testing.T, proxyAddr, host string, port int, payload []byt
 	if err != nil {
 		return nil, fmt.Errorf("read udp echo reply: %w", err)
 	}
-	if n < 4+1+len(host)+2 {
+	if n < 4 {
 		return nil, fmt.Errorf("udp echo reply too short: %d bytes", n)
 	}
 	// Strip the SOCKS5 UDP header (RSV 2, FRAG 1, ATYP + addr + port).
-	off := 3
+	// The reply address need not mirror the request: mihomo answers
+	// with its UDP relay's IPv4 address (ATYP=1, a 10-byte header),
+	// so no minimum length is assumed from the requested host — the
+	// old pre-check (4+1+len(host)+2) demanded a domain-form reply
+	// and rejected the valid 22-byte IPv4-form echo (10-byte header
+	// + 12-byte "hello-m5-udp"). The strip below is the real check.
+	// off starts at 4 (RSV 2 + FRAG 1 + ATYP 1); the old code started
+	// at 3, dropping the ATYP byte, so an IPv4-form reply was
+	// stripped one byte short (the relay port's low byte leaked into
+	// the payload as "\xf8hello-m5-udp").
+	off := 4
 	switch buf[3] {
 	case 0x01:
 		off += 4 + 2
 	case 0x03:
+		if n < 5 {
+			return nil, fmt.Errorf("udp echo reply header overruns packet: %d > %d", 5, n)
+		}
 		off += 1 + int(buf[4]) + 2
 	case 0x04:
 		off += 16 + 2
@@ -689,6 +717,7 @@ func TestEntryServesInternalUDPOverSOCKS5(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dns := startRecordingDNS(t)
 	targetPort := startUDPEchoTarget(t)
+	mixedPort, httpPort, internalSOCKS := nextEntryPorts()
 
 	s, self, _ := testStore(t, "svc-box")
 	e := NewEngine(s.Dir(), s, self, nil)
@@ -696,18 +725,18 @@ func TestEntryServesInternalUDPOverSOCKS5(t *testing.T) {
 		t.Fatalf("Publish: %v", err)
 	}
 	entry := NewEntry(e, EntryConfig{
-		MixedPort:     testMixedPort5,
-		HTTPPort:      testHTTPPort5,
-		InternalSOCKS: testInternalSOCKS5,
+		MixedPort:     mixedPort,
+		HTTPPort:      httpPort,
+		InternalSOCKS: internalSOCKS,
 		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
 	})
 	if err := entry.Start(); err != nil {
 		t.Fatalf("Entry.Start: %v", err)
 	}
 	defer entry.Stop()
-	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort5))
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", mixedPort))
 
-	got, err := socks5UDPEcho(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort5), "echo.svc-box.internal", targetPort, []byte("hello-m5-udp"))
+	got, err := socks5UDPEcho(t, fmt.Sprintf("127.0.0.1:%d", mixedPort), "echo.svc-box.internal", targetPort, []byte("hello-m5-udp"))
 	if err != nil {
 		t.Fatalf("SOCKS5 UDP to .internal: %v", err)
 	}
@@ -930,24 +959,32 @@ func TestEntryAppRuleEnforcedOverSOCKS5(t *testing.T) {
 	if _, err := e.SetRule(Rule{App: selfApp, Action: ActionBlock}); err != nil {
 		t.Fatalf("SetRule L2 block: %v", err)
 	}
+	mixedPort, httpPort, internalSOCKS := nextEntryPorts()
 	entry := NewEntry(e, EntryConfig{
-		MixedPort:     testMixedPort6,
-		HTTPPort:      testHTTPPort6,
-		InternalSOCKS: testInternalSOCKS6,
+		MixedPort:     mixedPort,
+		HTTPPort:      httpPort,
+		InternalSOCKS: internalSOCKS,
 		DNS:           []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
 	})
 	if err := entry.Start(); err != nil {
 		t.Fatalf("Entry.Start: %v", err)
 	}
 	defer entry.Stop()
-	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", testMixedPort6))
-	proxy := fmt.Sprintf("127.0.0.1:%d", testMixedPort6)
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", mixedPort))
+	proxy := fmt.Sprintf("127.0.0.1:%d", mixedPort)
 
 	blocked := func(what string) {
 		t.Helper()
 		before := accepts.Load()
-		if _, err := socks5Get(t, proxy, "target.test", targetPort); err == nil {
-			t.Fatalf("%s: SOCKS5 to target.test succeeded, want a refusal (app rule not enforced)", what)
+		// mihomo's SOCKS5 handshake replies success before the
+		// outbound dial, so a REJECT surfaces as err==nil with an
+		// EMPTY body, not as an error: "served" means the entry-ok
+		// body came back. A bare err==nil check mistakes an enforced
+		// block for a successful fetch (the phase-1 CI failure: the
+		// rule was enforced — no dial, no DNS query, target
+		// untouched — but the test reported success).
+		if body, err := socks5Get(t, proxy, "target.test", targetPort); err == nil && strings.Contains(body, "entry-ok") {
+			t.Fatalf("%s: SOCKS5 to target.test served %q, want a refusal (app rule not enforced)", what, body)
 		}
 		// A refused connection must never have reached the target.
 		time.Sleep(200 * time.Millisecond)

@@ -217,6 +217,21 @@ func TestContainsRecoveryShareEmbedded(t *testing.T) {
 	}
 	share := shares[0]
 	bare := strings.ReplaceAll(share, "-", "")
+	// Corrupt the last character with a *different* canonical final
+	// character. A share's last base32 character carries only its top
+	// 2 bits (39 bytes = 312 bits over 63 chars), so the only
+	// canonical final characters are "0", "8", "G", "R" (values
+	// 0/8/16/24) — and the decoder ignores the low 3 trailing bits,
+	// so e.g. "V" still parses exactly as "R". The old fixed "0"
+	// was a no-op whenever the share already ended in "0" (1/4 of
+	// shares, uniform over the four), so the corrupt case flaked
+	// about one run in four (CI + sandbox -count=50 reproduction).
+	last := share[len(share)-1]
+	repl := byte('0')
+	if last == '0' {
+		repl = '8'
+	}
+	corrupt := share[:len(share)-1] + string(repl)
 	cases := []struct {
 		name  string
 		value string
@@ -230,11 +245,22 @@ func TestContainsRecoveryShareEmbedded(t *testing.T) {
 		{"three shares space-separated", strings.Join(shares, " "), true},
 		{"random secret", "top-secret-value-123", false},
 		{"random 63-char crockford run", strings.Repeat("A", 63), false},
-		{"corrupt share in json", `{"share":"` + share[:len(share)-1] + "0" + `"}`, false},
+		{"corrupt share in json", `{"share":"` + corrupt + `"}`, false},
 	}
 	for _, c := range cases {
 		if got := ContainsRecoveryShare(c.value); got != c.want {
 			t.Errorf("ContainsRecoveryShare(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+	// Every other canonical final character must also fail: the
+	// checksum covers the last character's significant bits, so a
+	// genuine last-character change is always caught.
+	for _, alt := range []byte{'0', '8', 'G', 'R'} {
+		if alt == share[len(share)-1] {
+			continue
+		}
+		if got := ContainsRecoveryShare(`{"share":"` + share[:len(share)-1] + string(alt) + `"}`); got {
+			t.Errorf("ContainsRecoveryShare(corrupt last char %q) = true, want false", alt)
 		}
 	}
 }
