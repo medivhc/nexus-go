@@ -1,0 +1,7 @@
+===== sandbox fixup route B start 2026-12-09T13:45:32Z =====
+go version go1.25.5 linux/amd64
+ok  	github.com/medivhc/nexus-go/mobilebind	1.213s
+race-mobilebind-exit=0
+ok  	github.com/medivhc/nexus-go/mobilebind	0.082s
+count10-exit=0
+===== sandbox fixup route B done 2026-12-09T13:45:47Z =====

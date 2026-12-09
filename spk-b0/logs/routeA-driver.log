@@ -1,0 +1,117 @@
+===== route A start 2026-12-09T13:18:35Z dir=/home/appen/spk2-b0/routeA =====
+--- env ---
+go version go1.26.0 linux/amd64
+auto
+https://goproxy.cn,direct
+/home/appen/go/pkg/mod
+go 1.26.0
+	golang.org/x/mobile v0.0.0-20261202152028-1141fba19917 // indirect
+/home/appen/android-sdk/ndk/29.0.14206865/meta/platforms.json
+--- buf + protoc plugins (CI pins) ---
+1.76.0
+go: downloading google.golang.org/protobuf v1.34.2
+go: downloading github.com/grpc-ecosystem/grpc-gateway/v2 v2.27.2
+go: downloading google.golang.org/protobuf v1.36.7
+go: downloading google.golang.org/grpc v1.75.0
+go: downloading golang.org/x/text v0.28.0
+go: downloading go.yaml.in/yaml/v3 v3.0.4
+go: downloading google.golang.org/genproto/googleapis/api v0.0.0-20250818200422-3122310a409c
+go: downloading google.golang.org/genproto/googleapis/rpc v0.0.0-20250818200422-3122310a409c
+-rwxrwxr-x 1 appen appen 50593952 12月  9 21:19 buf
+-rwxrwxr-x 1 appen appen 13142752 12月  9 21:19 protoc-gen-connect-go
+-rwxrwxr-x 1 appen appen 10695019 12月  9 21:19 protoc-gen-go
+-rwxrwxr-x 1 appen appen 14096988 12月  9 21:19 protoc-gen-openapiv2
+--- install gomobile+gobind @v0.0.0-20261202152028-1141fba19917 ---
+go: golang.org/x/mobile@v0.0.0-20261202152028-1141fba19917 requires go >= 1.26.0; switching to go1.26.12
+go: downloading go1.26.12 (linux/amd64)
+go: golang.org/x/mobile@v0.0.0-20261202152028-1141fba19917 requires go >= 1.26.0; switching to go1.26.12
+GOMOBILE=/home/appen/go/pkg/gomobile
+rm -r -f "$GOMOBILE"
+mkdir -p $GOMOBILE
+WORK=/home/appen/go/pkg/gomobile/work-1185680103
+GOMODCACHE=$GOPATH/pkg/mod go install -x golang.org/x/mobile/cmd/gobind@latest
+rm -r -f "$WORK"
+gomobile-init-exit=0
+total 20472
+-rwxrwxr-x 1 appen appen  8644333 12月  9 21:19 gobind
+-rwxrwxr-x 1 appen appen 12315816 12月  9 21:19 gomobile
+--- bind WITHOUT -androidapi (does the #83044 default still bite?) ---
+/home/appen/spk2-b0/bin-A/gomobile: go build -buildmode=c-shared -o=/home/appen/spk2-b0/tmp/gomobile-work-2549666178/android/src/main/jniLibs/armeabi-v7a/libgojni.so ./gobind failed: exit status 1
+package gobind/gobind
+	gobind/go_mobilebindmain.go:18:2: use of internal package github.com/medivhc/nexus-go/internal/mobilebind not allowed
+
+bind-noflag-exit=1
+noflag: NO AAR
+--- bind WITH -androidapi=24 ---
+/home/appen/spk2-b0/bin-A/gomobile: go build -buildmode=c-shared -o=/home/appen/spk2-b0/tmp/gomobile-work-1170136853/android/src/main/jniLibs/arm64-v8a/libgojni.so ./gobind failed: exit status 1
+package gobind/gobind
+	gobind/go_mobilebindmain.go:18:2: use of internal package github.com/medivhc/nexus-go/internal/mobilebind not allowed
+
+bind-api24-exit=1
+api24: NO AAR
+--- AAR verify (api24 artifact) ---
+--- gates: build/vet/gofmt/tools ---
+go: downloading golang.org/x/net v0.63.0
+go: downloading golang.org/x/term v0.48.0
+go: downloading golang.org/x/sys v0.50.0
+go: downloading golang.org/x/crypto v0.59.0
+go: downloading golang.org/x/text v0.44.0
+build-exit=0
+vet-exit=0
+gofmt: []
+check ok: internal/core respects the layering rules
+tools-exit=0
+--- gates: buf lint + generate zero-diff ---
+buf-lint-exit=0
+buf-generate-exit=0
+buf-generate: ZERO DIFF
+--- gates: go test ./... ---
+ok  	github.com/medivhc/nexus-go/cmd/nexus	0.464s
+?   	github.com/medivhc/nexus-go/gen/nexus/v1	[no test files]
+?   	github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect	[no test files]
+ok  	github.com/medivhc/nexus-go/internal/agent	5.481s
+ok  	github.com/medivhc/nexus-go/internal/console	0.018s
+--- FAIL: TestServiceCloseSession (5.02s)
+    terminal_service_test.go:351: graceful close did not mark the session dead within 5s
+FAIL
+FAIL	github.com/medivhc/nexus-go/internal/control	9.255s
+?   	github.com/medivhc/nexus-go/internal/core	[no test files]
+ok  	github.com/medivhc/nexus-go/internal/doctor	0.040s
+ok  	github.com/medivhc/nexus-go/internal/files	0.005s
+ok  	github.com/medivhc/nexus-go/internal/identity	0.167s
+ok  	github.com/medivhc/nexus-go/internal/mobilebind	0.005s
+ok  	github.com/medivhc/nexus-go/internal/observe	0.012s
+ok  	github.com/medivhc/nexus-go/internal/relay	4.190s
+ok  	github.com/medivhc/nexus-go/internal/routing	4.540s
+--- FAIL: TestCloseSessionHangup (10.03s)
+    manager_test.go:413: test timed out waiting for condition
+FAIL
+FAIL	github.com/medivhc/nexus-go/internal/terminal	23.948s
+ok  	github.com/medivhc/nexus-go/internal/transport	23.010s
+ok  	github.com/medivhc/nexus-go/internal/vault	0.263s
+?   	github.com/medivhc/nexus-go/tools	[no test files]
+FAIL
+test-exit=1
+--- gates: SKIP-tests run for real on xc (UDP loopback / NETLINK_INET_DIAG) ---
+skipcheck-exit=0
+      1 --- PASS: TestParseManagerAddrsAllIPs (0.00s)
+      1 --- PASS: TestMigrateSwitchesPathKeepsStream (0.05s)
+      1 --- PASS: TestMigrateProbeFailureCloseRaceNoPanic (0.14s)
+      1 --- PASS: TestMigratePeerCloseDuringProbeNoPanic (5.00s)
+      1 --- PASS: TestMigrateFailureLeavesConnectionUsable (0.00s)
+      1 --- PASS: TestMigrateCloseRaceNoLeak (0.06s)
+      1 --- PASS: TestExecSurvivesBlackhole (0.65s)
+      1 --- PASS: TestAttachHeartbeat (0.05s)
+8
+0
+skipcheck: NO FAILURES
+--- gates: -race affected/new packages ---
+ok  	github.com/medivhc/nexus-go/internal/mobilebind	1.006s
+ok  	github.com/medivhc/nexus-go/internal/transport	24.641s
+ok  	github.com/medivhc/nexus-go/internal/relay	6.477s
+race-exit=0
+--- gates: -count=10 new package (flake re-run standard) ---
+ok  	github.com/medivhc/nexus-go/internal/mobilebind	0.001s
+count10-exit=0
+===== route A done 2026-12-09T13:21:13Z =====
+ROUTE_A_DONE 0
