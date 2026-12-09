@@ -324,6 +324,145 @@ export class ExecResponse extends Message<ExecResponse> {
 }
 
 /**
+ * ExecStreamRequest mirrors ExecRequest field-for-field (same
+ * numbers): a separate message so ExecStream does not reuse Exec's
+ * request type (buf lint RPC_REQUEST_RESPONSE_UNIQUE).
+ *
+ * @generated from message nexus.v1.ExecStreamRequest
+ */
+export class ExecStreamRequest extends Message<ExecStreamRequest> {
+  /**
+   * @generated from field: string device = 1;
+   */
+  device = "";
+
+  /**
+   * @generated from field: repeated string argv = 2;
+   */
+  argv: string[] = [];
+
+  /**
+   * @generated from field: map<string, string> env = 3;
+   */
+  env: { [key: string]: string } = {};
+
+  /**
+   * @generated from field: int64 timeout_ms = 4;
+   */
+  timeoutMs = protoInt64.zero;
+
+  constructor(data?: PartialMessage<ExecStreamRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ExecStreamRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "device", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "argv", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 3, name: "env", kind: "map", K: 9 /* ScalarType.STRING */, V: {kind: "scalar", T: 9 /* ScalarType.STRING */} },
+    { no: 4, name: "timeout_ms", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ExecStreamRequest {
+    return new ExecStreamRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ExecStreamRequest {
+    return new ExecStreamRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ExecStreamRequest {
+    return new ExecStreamRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ExecStreamRequest | PlainMessage<ExecStreamRequest> | undefined, b: ExecStreamRequest | PlainMessage<ExecStreamRequest> | undefined): boolean {
+    return proto3.util.equals(ExecStreamRequest, a, b);
+  }
+}
+
+/**
+ * ExecStreamResponse mirrors ExecResponse field-for-field (same
+ * numbers): a separate message so ExecStream does not reuse Exec's
+ * response type. done=true marks the last message of a stream;
+ * earlier messages carry only stdout/stderr.
+ *
+ * @generated from message nexus.v1.ExecStreamResponse
+ */
+export class ExecStreamResponse extends Message<ExecStreamResponse> {
+  /**
+   * @generated from field: bytes stdout = 1;
+   */
+  stdout = new Uint8Array(0);
+
+  /**
+   * @generated from field: bytes stderr = 2;
+   */
+  stderr = new Uint8Array(0);
+
+  /**
+   * @generated from field: int32 exit_code = 3;
+   */
+  exitCode = 0;
+
+  /**
+   * structured JSON output (R19)
+   *
+   * @generated from field: string json = 4;
+   */
+  json = "";
+
+  /**
+   * @generated from field: bool done = 5;
+   */
+  done = false;
+
+  /**
+   * @generated from field: bool timeout = 6;
+   */
+  timeout = false;
+
+  /**
+   * @generated from field: bool truncated = 7;
+   */
+  truncated = false;
+
+  constructor(data?: PartialMessage<ExecStreamResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ExecStreamResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "stdout", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "stderr", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 3, name: "exit_code", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 4, name: "json", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "done", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 6, name: "timeout", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 7, name: "truncated", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ExecStreamResponse {
+    return new ExecStreamResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ExecStreamResponse {
+    return new ExecStreamResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ExecStreamResponse {
+    return new ExecStreamResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ExecStreamResponse | PlainMessage<ExecStreamResponse> | undefined, b: ExecStreamResponse | PlainMessage<ExecStreamResponse> | undefined): boolean {
+    return proto3.util.equals(ExecStreamResponse, a, b);
+  }
+}
+
+/**
  * @generated from message nexus.v1.CloseSessionRequest
  */
 export class CloseSessionRequest extends Message<CloseSessionRequest> {

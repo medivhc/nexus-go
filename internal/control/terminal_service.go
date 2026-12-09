@@ -200,7 +200,7 @@ type execJSON struct {
 // ctx cancels, the executor's watchdog kills the process group.
 // A remote command whose connection dies mid-exec reports
 // Unavailable with "outcome unknown", like Exec.
-func (s *TerminalService) ExecStream(ctx context.Context, req *connect.Request[nexusv1.ExecRequest], stream *connect.ServerStream[nexusv1.ExecResponse]) error {
+func (s *TerminalService) ExecStream(ctx context.Context, req *connect.Request[nexusv1.ExecStreamRequest], stream *connect.ServerStream[nexusv1.ExecStreamResponse]) error {
 	timeoutMs := req.Msg.TimeoutMs
 	timeout := terminal.DefaultExecTimeout
 	if timeoutMs > 0 {
@@ -222,7 +222,7 @@ func (s *TerminalService) ExecStream(ctx context.Context, req *connect.Request[n
 	// goroutines have finished, but it takes the same lock so the
 	// ordering is obvious.
 	var sendMu sync.Mutex
-	send := func(msg *nexusv1.ExecResponse) error {
+	send := func(msg *nexusv1.ExecStreamResponse) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
 		return stream.Send(msg)
@@ -233,7 +233,7 @@ func (s *TerminalService) ExecStream(ctx context.Context, req *connect.Request[n
 		Env:     req.Msg.Env,
 		Timeout: timeout,
 	}, func(streamName string, data []byte) {
-		msg := &nexusv1.ExecResponse{}
+		msg := &nexusv1.ExecStreamResponse{}
 		switch streamName {
 		case "stderr":
 			msg.Stderr = data
@@ -251,7 +251,7 @@ func (s *TerminalService) ExecStream(ctx context.Context, req *connect.Request[n
 		Timeout:   res.Timeout,
 		Truncated: res.Truncated,
 	})
-	return send(&nexusv1.ExecResponse{
+	return send(&nexusv1.ExecStreamResponse{
 		ExitCode:  int32(res.ExitCode),
 		Json:      string(doc),
 		Done:      true,

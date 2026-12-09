@@ -1031,7 +1031,7 @@
     },
     "/nexus.v1.TerminalService/ExecStream": {
       "post": {
-        "summary": "ExecStream is Exec with live output (I4 M4 polish): one message\nper output chunk, and a final message with done=true carrying\nthe final exit_code/timeout/truncated/json. Closing the stream\ncancels the execution (the process group is killed), like\nagent Cancel. The unary Exec stays for compatibility.",
+        "summary": "ExecStream is Exec with live output (I4 M4 polish): one message\nper output chunk, and a final message with done=true carrying\nthe final exit_code/timeout/truncated/json. Closing the stream\ncancels the execution (the process group is killed), like\nagent Cancel. The unary Exec stays for compatibility.\nIts request/response types are separate from Exec's (buf lint\nRPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.",
         "operationId": "TerminalService_ExecStream",
         "responses": {
           "200": {
@@ -1040,13 +1040,13 @@
               "type": "object",
               "properties": {
                 "result": {
-                  "$ref": "#/definitions/v1ExecResponse"
+                  "$ref": "#/definitions/v1ExecStreamResponse"
                 },
                 "error": {
                   "$ref": "#/definitions/rpcStatus"
                 }
               },
-              "title": "Stream result of v1ExecResponse"
+              "title": "Stream result of v1ExecStreamResponse"
             }
           },
           "default": {
@@ -1059,10 +1059,11 @@
         "parameters": [
           {
             "name": "body",
+            "description": "ExecStreamRequest mirrors ExecRequest field-for-field (same\nnumbers): a separate message so ExecStream does not reuse Exec's\nrequest type (buf lint RPC_REQUEST_RESPONSE_UNIQUE).",
             "in": "body",
             "required": true,
             "schema": {
-              "$ref": "#/definitions/v1ExecRequest"
+              "$ref": "#/definitions/v1ExecStreamRequest"
             }
           }
         ],
@@ -1466,6 +1467,62 @@
           "type": "boolean"
         }
       }
+    },
+    "v1ExecStreamRequest": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeoutMs": {
+          "type": "string",
+          "format": "int64"
+        }
+      },
+      "description": "ExecStreamRequest mirrors ExecRequest field-for-field (same\nnumbers): a separate message so ExecStream does not reuse Exec's\nrequest type (buf lint RPC_REQUEST_RESPONSE_UNIQUE)."
+    },
+    "v1ExecStreamResponse": {
+      "type": "object",
+      "properties": {
+        "stdout": {
+          "type": "string",
+          "format": "byte"
+        },
+        "stderr": {
+          "type": "string",
+          "format": "byte"
+        },
+        "exitCode": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "json": {
+          "type": "string",
+          "title": "structured JSON output (R19)"
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "timeout": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "description": "ExecStreamResponse mirrors ExecResponse field-for-field (same\nnumbers): a separate message so ExecStream does not reuse Exec's\nresponse type. done=true marks the last message of a stream;\nearlier messages carry only stdout/stderr."
     },
     "v1ExplainRouteRequest": {
       "type": "object",

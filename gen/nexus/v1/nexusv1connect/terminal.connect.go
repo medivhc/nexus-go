@@ -64,7 +64,9 @@ type TerminalServiceClient interface {
 	// the final exit_code/timeout/truncated/json. Closing the stream
 	// cancels the execution (the process group is killed), like
 	// agent Cancel. The unary Exec stays for compatibility.
-	ExecStream(context.Context, *connect.Request[v1.ExecRequest]) (*connect.ServerStreamForClient[v1.ExecResponse], error)
+	// Its request/response types are separate from Exec's (buf lint
+	// RPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.
+	ExecStream(context.Context, *connect.Request[v1.ExecStreamRequest]) (*connect.ServerStreamForClient[v1.ExecStreamResponse], error)
 	// CloseSession ends a session: kill=true kills its process group
 	// (same as TerminatePeer), kill=false hangs up gracefully (SIGHUP
 	// via the pty master; a process that ignores it keeps running and
@@ -104,7 +106,7 @@ func NewTerminalServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(terminalServiceMethods.ByName("Exec")),
 			connect.WithClientOptions(opts...),
 		),
-		execStream: connect.NewClient[v1.ExecRequest, v1.ExecResponse](
+		execStream: connect.NewClient[v1.ExecStreamRequest, v1.ExecStreamResponse](
 			httpClient,
 			baseURL+TerminalServiceExecStreamProcedure,
 			connect.WithSchema(terminalServiceMethods.ByName("ExecStream")),
@@ -130,7 +132,7 @@ type terminalServiceClient struct {
 	openSession  *connect.Client[v1.OpenSessionRequest, v1.OpenSessionResponse]
 	attach       *connect.Client[v1.AttachRequest, v1.AttachResponse]
 	exec         *connect.Client[v1.ExecRequest, v1.ExecResponse]
-	execStream   *connect.Client[v1.ExecRequest, v1.ExecResponse]
+	execStream   *connect.Client[v1.ExecStreamRequest, v1.ExecStreamResponse]
 	closeSession *connect.Client[v1.CloseSessionRequest, v1.CloseSessionResponse]
 	resize       *connect.Client[v1.ResizeRequest, v1.ResizeResponse]
 }
@@ -151,7 +153,7 @@ func (c *terminalServiceClient) Exec(ctx context.Context, req *connect.Request[v
 }
 
 // ExecStream calls nexus.v1.TerminalService.ExecStream.
-func (c *terminalServiceClient) ExecStream(ctx context.Context, req *connect.Request[v1.ExecRequest]) (*connect.ServerStreamForClient[v1.ExecResponse], error) {
+func (c *terminalServiceClient) ExecStream(ctx context.Context, req *connect.Request[v1.ExecStreamRequest]) (*connect.ServerStreamForClient[v1.ExecStreamResponse], error) {
 	return c.execStream.CallServerStream(ctx, req)
 }
 
@@ -179,7 +181,9 @@ type TerminalServiceHandler interface {
 	// the final exit_code/timeout/truncated/json. Closing the stream
 	// cancels the execution (the process group is killed), like
 	// agent Cancel. The unary Exec stays for compatibility.
-	ExecStream(context.Context, *connect.Request[v1.ExecRequest], *connect.ServerStream[v1.ExecResponse]) error
+	// Its request/response types are separate from Exec's (buf lint
+	// RPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.
+	ExecStream(context.Context, *connect.Request[v1.ExecStreamRequest], *connect.ServerStream[v1.ExecStreamResponse]) error
 	// CloseSession ends a session: kill=true kills its process group
 	// (same as TerminatePeer), kill=false hangs up gracefully (SIGHUP
 	// via the pty master; a process that ignores it keeps running and
@@ -268,7 +272,7 @@ func (UnimplementedTerminalServiceHandler) Exec(context.Context, *connect.Reques
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.Exec is not implemented"))
 }
 
-func (UnimplementedTerminalServiceHandler) ExecStream(context.Context, *connect.Request[v1.ExecRequest], *connect.ServerStream[v1.ExecResponse]) error {
+func (UnimplementedTerminalServiceHandler) ExecStream(context.Context, *connect.Request[v1.ExecStreamRequest], *connect.ServerStream[v1.ExecStreamResponse]) error {
 	return connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.ExecStream is not implemented"))
 }
 

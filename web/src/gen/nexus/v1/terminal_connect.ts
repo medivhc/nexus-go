@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { AttachRequest, AttachResponse, CloseSessionRequest, CloseSessionResponse, ExecRequest, ExecResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse } from "./terminal_pb.js";
+import { AttachRequest, AttachResponse, CloseSessionRequest, CloseSessionResponse, ExecRequest, ExecResponse, ExecStreamRequest, ExecStreamResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse } from "./terminal_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -56,13 +56,15 @@ export const TerminalService = {
      * the final exit_code/timeout/truncated/json. Closing the stream
      * cancels the execution (the process group is killed), like
      * agent Cancel. The unary Exec stays for compatibility.
+     * Its request/response types are separate from Exec's (buf lint
+     * RPC_REQUEST_RESPONSE_UNIQUE): same fields, same numbers.
      *
      * @generated from rpc nexus.v1.TerminalService.ExecStream
      */
     execStream: {
       name: "ExecStream",
-      I: ExecRequest,
-      O: ExecResponse,
+      I: ExecStreamRequest,
+      O: ExecStreamResponse,
       kind: MethodKind.ServerStreaming,
     },
     /**
