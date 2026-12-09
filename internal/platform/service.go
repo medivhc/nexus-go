@@ -1,15 +1,18 @@
 package platform
 
-import "errors"
+import (
+	"errors"
+	"os"
+)
 
 // ErrServiceNotSupported reports that system-service installation is
 // not available on this build.
 //
 // R146 (daemon system-level keep-alive installation: systemd unit,
-// launchd plist, Windows service) is wave C3, not this track: this
-// package only reserves the interface position. NewServiceInstaller
-// returns this error on every platform until C3 lands.
-var ErrServiceNotSupported = errors.New("platform: system service installation not implemented (SCOPE R146, wave C3)")
+// launchd plist, Windows service) landed for Windows in I5 wave B
+// (the wave B fix round); macOS/Linux are still pending, and
+// NewServiceInstaller returns this error there.
+var ErrServiceNotSupported = errors.New("platform: system service installation not implemented on this platform (SCOPE R146)")
 
 // ServiceState is the lifecycle state reported by a ServiceInstaller.
 type ServiceState string
@@ -22,11 +25,11 @@ const (
 	ServiceStopped      ServiceState = "stopped"
 )
 
-// ServiceInstaller is the reserved hook point for R146: installing the
-// daemon as a system service (systemd/launchd/Windows Service) so it
-// starts at boot and restarts on crash. Interface only — no
-// implementation exists yet; NewServiceInstaller always fails until
-// wave C3.
+// ServiceInstaller installs the daemon as a system service
+// (systemd/launchd/Windows Service, R146) so it starts at boot,
+// restarts on crash, and — on Windows — outlives the login session
+// that started it (I5 wave B, M-W1: a daemon started from an SSH
+// session died with the session; a service does not).
 type ServiceInstaller interface {
 	Install() error
 	Uninstall() error
@@ -35,8 +38,32 @@ type ServiceInstaller interface {
 	Status() (ServiceState, error)
 }
 
-// NewServiceInstaller returns the ServiceInstaller for this platform,
-// or ErrServiceNotSupported until R146 (wave C3) is implemented.
-func NewServiceInstaller() (ServiceInstaller, error) {
-	return nil, ErrServiceNotSupported
+// ServiceName is the system service name on every platform that
+// implements R146.
+const ServiceName = "nexus"
+
+// ServiceDisplayName is the human-readable service name.
+const ServiceDisplayName = "Nexus Daemon"
+
+// ServiceDescription is the service description shown by the OS
+// service manager.
+const ServiceDescription = "Nexus personal distributed workspace daemon (QUIC mesh node)"
+
+// serviceHomeDir resolves the state directory the service's daemon
+// must use: $NEXUS_HOME when set, else the platform default. The
+// service runs as LocalSystem (Windows) or root, whose own home is
+// not the user's, so the installer pins the user's home into the
+// service environment instead of letting the daemon resolve it
+// under the service account.
+func serviceHomeDir() (string, error) {
+	if dir := os.Getenv("NEXUS_HOME"); dir != "" {
+		return dir, nil
+	}
+	return DaemonHomeDir()
+}
+
+// serviceEnvEntry renders the single environment entry the service
+// carries so its daemon finds the user's state directory.
+func serviceEnvEntry(home string) string {
+	return "NEXUS_HOME=" + home
 }

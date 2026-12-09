@@ -33,6 +33,8 @@ type appExitFile struct {
 // (Single string return: gobind cannot bind two non-error return
 // values; read the new version back with AppExitVersion.)
 func (n *Node) SetAppExit(app, exit string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	app = strings.TrimSpace(app)
 	if app == "" {
 		return "app package name is empty"
@@ -47,7 +49,7 @@ func (n *Node) SetAppExit(app, exit string) string {
 			} else {
 				n.appExits[i] = appExitRule(app, exit)
 			}
-			n.bumpAppExitVersion()
+			n.bumpAppExitVersionLocked()
 			return ""
 		}
 	}
@@ -55,7 +57,7 @@ func (n *Node) SetAppExit(app, exit string) string {
 		return ""
 	}
 	n.appExits = append(n.appExits, appExitRule(app, exit))
-	n.bumpAppExitVersion()
+	n.bumpAppExitVersionLocked()
 	return ""
 }
 
@@ -68,14 +70,20 @@ func appExitRule(app, exit string) routing.Rule {
 	}
 }
 
-func (n *Node) bumpAppExitVersion() int64 {
+// bumpAppExitVersionLocked bumps the version with mu held (only
+// called from SetAppExit).
+func (n *Node) bumpAppExitVersionLocked() int64 {
 	n.appExitVersion++
 	return int64(n.appExitVersion)
 }
 
 // AppExitVersion returns the Android-local per-app rules version
 // (int64 at the boundary: gobind skips uint64, see policy.go).
-func (n *Node) AppExitVersion() int64 { return int64(n.appExitVersion) }
+func (n *Node) AppExitVersion() int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return int64(n.appExitVersion)
+}
 
 // AppExitFor resolves the exit for app (R112): the ViaTarget of
 // the matching rule ("exit:<device>"), or "" when no rule matches
@@ -83,6 +91,8 @@ func (n *Node) AppExitVersion() int64 { return int64(n.appExitVersion) }
 // with routing.MatchRule — Android rules are app-only, so it is
 // currently unused beyond the match call.
 func (n *Node) AppExitFor(app, dst string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	rule, ok := routing.MatchRule(n.appExits, app, dst)
 	if !ok {
 		return ""
@@ -91,11 +101,17 @@ func (n *Node) AppExitFor(app, dst string) string {
 }
 
 // AppExitCount returns how many per-app rules are stored.
-func (n *Node) AppExitCount() int { return len(n.appExits) }
+func (n *Node) AppExitCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.appExits)
+}
 
 // AppExitsJSON returns the stored per-app rules as JSON (for the
 // settings UI list), or "[]" when none exist.
 func (n *Node) AppExitsJSON() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if len(n.appExits) == 0 {
 		return "[]"
 	}
@@ -110,6 +126,8 @@ func (n *Node) AppExitsJSON() string {
 // (R112). The write is atomic (temp file + rename) so a killed app
 // never leaves a half-written file.
 func (n *Node) SaveAppExits(dir string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	f := appExitFile{Version: n.appExitVersion, Rules: n.appExits}
 	b, err := json.Marshal(f)
 	if err != nil {
@@ -133,6 +151,8 @@ func (n *Node) SaveAppExits(dir string) string {
 // A missing file is not an error (fresh install). A corrupt file
 // is an error and the in-memory rules are left untouched.
 func (n *Node) LoadAppExits(dir string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	b, err := os.ReadFile(filepath.Join(dir, "app-exits.json"))
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -29,6 +29,8 @@
     <string name="power_performance">性能</string>
     <string name="power_saver">省电</string>
 
+    <string name="join_brand">Nexus</string>
+    <string name="join_subtitle">入网唯一方式是短加入码</string>
     <string name="join_title">加入网络</string>
     <string name="join_hint">加入码（6 位 - 6 位）</string>
     <string name="join_code_valid">格式正确</string>

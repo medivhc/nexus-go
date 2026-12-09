@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/netip"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/doctor"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/observe"
+	"github.com/medivhc/nexus-go/internal/platform"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/routing"
 	"github.com/medivhc/nexus-go/internal/transport"
@@ -95,7 +97,11 @@ the failure is logged, never silently treated as current.
 While running, the daemon writes ~/.nexus/daemon.json (pid, version,
 listen address) so nexus doctor can verify it is alive; the file is
 removed on graceful shutdown. SIGINT / SIGTERM shut the daemon down
-gracefully.
+gracefully. Stop it with "kill -TERM <pid>" using the pid in
+daemon.json — never "pkill -f" over SSH: pkill matches argv, and the
+daemon's home dir lives in its environment, not argv, so a pattern
+built from the test/home name matches only the invoking shell, kills
+the session, and leaves the daemon running (I5 wave B fix, minor 6).
 
 R158 loopback token (I3): the daemon generates a fresh token on every
 start, writes it 0600 to ~/.nexus/control-token, and deletes it on
@@ -249,6 +255,46 @@ func cmdDaemon(args []string) error {
 		return fmt.Errorf("bad --tun-name %q: interface names are at most 15 bytes", tunName)
 	}
 
+	opts := daemonOpts{
+		listen:     addr,
+		entryCfg:   entryCfg,
+		policyFile: policyFilePath,
+		tunOff:     tunOff,
+		tunName:    tunName,
+	}
+	// R146 (I5 wave B fix): when the SCM starts this binary as a
+	// Windows service, the service handler owns the lifecycle —
+	// the daemon runs under the Service Control Manager, not a
+	// login session, and stops on Stop/Shutdown instead of console
+	// signals (there is no console). Anywhere else the daemon runs
+	// in the foreground as before.
+	if platform.IsServiceProcess() {
+		return runDaemonService(opts)
+	}
+	return runDaemonCore(opts, nil)
+}
+
+// daemonOpts is the parsed `nexus daemon` configuration, shared by
+// the foreground path and the Windows service path (R146).
+type daemonOpts struct {
+	listen     netip.AddrPort
+	entryCfg   routing.EntryConfig
+	policyFile string
+	tunOff     bool
+	tunName    string
+}
+
+// runDaemonCore starts the daemon and serves until ctx is done.
+// stop is nil in the foreground path (SIGINT/SIGTERM own shutdown);
+// in service mode the Windows service handler closes it on
+// Stop/Shutdown instead (there are no console signals under SCM).
+func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
+	addr := opts.listen
+	entryCfg := opts.entryCfg
+	policyFilePath := opts.policyFile
+	tunOff := opts.tunOff
+	tunName := opts.tunName
+
 	store, err := identity.DefaultStore()
 	if err != nil {
 		return err
@@ -293,7 +339,19 @@ func cmdDaemon(args []string) error {
 
 	// The shared logger redacts secrets/tokens on every line (M12):
 	// every module that logs through it is covered by the one rule.
-	logger := observe.NewLogger(log.New(os.Stderr, "nexus: ", log.LstdFlags))
+	// A service has no console, so in service mode the log goes to
+	// <home>/daemon.log instead of stderr (R146); if that file
+	// cannot be opened the daemon still starts (stderr is
+	// discarded by the SCM, but a logging failure must not fail
+	// the service).
+	logOut := io.Writer(os.Stderr)
+	if stop != nil {
+		if f, err := os.OpenFile(filepath.Join(dir, "daemon.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			defer f.Close()
+			logOut = f
+		}
+	}
+	logger := observe.NewLogger(log.New(logOut, "nexus: ", log.LstdFlags))
 	adapted := relay.AdaptTransport(tr)
 	srv := &relay.Server{
 		Transport: adapted,
@@ -644,13 +702,24 @@ func cmdDaemon(args []string) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		logger.Println("shutting down")
-		cancel()
-	}()
+	if stop != nil {
+		// Service mode (R146): the Windows service handler owns
+		// shutdown — it closes stop on Stop/Shutdown. There are
+		// no console signals under the SCM.
+		go func() {
+			<-stop
+			logger.Println("shutting down")
+			cancel()
+		}()
+	} else {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			<-sigCh
+			logger.Println("shutting down")
+			cancel()
+		}()
+	}
 
 	// The syncer pulls on start and every 5 minutes (and on trigger);
 	// the watcher only acts on the managing device (it logs once and

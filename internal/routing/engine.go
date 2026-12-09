@@ -1031,6 +1031,12 @@ func (e *Engine) ExplainWithApp(app, dst string) (RouteExplanation, error) {
 		}, nil
 	}
 	if ip, err := netip.ParseAddr(dst); err == nil {
+		// Normalize first: a 4-in-6 literal
+		// (::ffff:100.64.x.y) is the same address as its
+		// 4-byte form, but Prefix.Contains and == would both
+		// miss it (m-2, I5 wave B review; doctor checkTUN
+		// already Unmaps).
+		ip = ip.Unmap()
 		if TUNNetwork.Contains(ip) {
 			// A TUN-network address belongs to a roster
 			// device (or to us): the packet goes through the
