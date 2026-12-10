@@ -437,6 +437,45 @@ func (r *Runner) Cancel(id TaskID) error {
 	}
 }
 
+// Close stops every running task and waits for its goroutine to
+// finish writing the task record, events and transcript. Both the
+// daemon shutdown and a test that removes the runner's directory
+// must call it first: the task goroutine appends to files under Dir
+// after the task's terminal event, and removing Dir while one is
+// still winding down races those writes ("TempDir RemoveAll
+// cleanup: ... directory not empty" was that race in CI). A task
+// stopped here ends as cancelled, exactly like a CLI cancel. Tasks
+// submitted after Close returns are not covered.
+func (r *Runner) Close() error {
+	r.mu.Lock()
+	live := make([]*taskState, 0, len(r.tasks))
+	for _, st := range r.tasks {
+		live = append(live, st)
+	}
+	r.mu.Unlock()
+	// Cancel first, then wait: a task that is still running must not
+	// be waited on for its whole budget.
+	for _, st := range live {
+		st.mu.Lock()
+		running := st.status == "running"
+		st.mu.Unlock()
+		if running {
+			st.cancel()
+		}
+	}
+	// Wait under one shared deadline, not one per task: a shutdown
+	// must not take cancelWait x task count.
+	deadline := time.Now().Add(cancelWait)
+	for _, st := range live {
+		select {
+		case <-st.done:
+		case <-time.After(time.Until(deadline)):
+			return fmt.Errorf("agent: task %q did not stop within %v after close; check the process table", st.id, cancelWait)
+		}
+	}
+	return nil
+}
+
 // emit persists one event and offers it to live subscribers. The
 // offer is non-blocking: a slow subscriber's channel fills and the
 // event is dropped for it (it can re-subscribe and replay from the

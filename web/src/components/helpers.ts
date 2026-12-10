@@ -132,11 +132,37 @@ export function deviceStatus(
  *  proto caps are NOT shown as-is:
  *  - 终端：every device runs the daemon, so every device has a terminal.
  *  - 出口：only when caps["relay"] == "1".
- *  - 服务：unknown until P3 lands remote-service discovery, so the
- *    chip says so instead of pretending to know.
+ *  - 服务：the count comes from the live registry
+ *    (DirectoryService.ListAllServices, P3). It is passed in rather
+ *    than assumed: while the fan-out is loading, or for a device it
+ *    could not reach, the chip is omitted instead of guessing.
  *  Unknown caps keys are dropped, never shown bare ("files"). */
-export function capsOf(device: { caps: Record<string, string> }): string[] {
-  const chips = ["终端", "服务未知"];
+export function capsOf(
+  device: { caps: Record<string, string> },
+  serviceCount?: number,
+): string[] {
+  const chips = ["终端"];
   if (device.caps["relay"] === "1") chips.push("出口");
+  if (serviceCount !== undefined && serviceCount > 0) {
+    chips.push(`服务 ${serviceCount}`);
+  }
   return chips;
 }
+
+/** External-controller failure -> the next step. The daemon's raw OS
+ *  error ("... bind: address already in use") says what failed, not
+ *  what to do; this mirrors the doctor's controller hint
+ *  (internal/doctor/doctor.go, checkController) in the console's
+ *  language. The controller is the diagnosis API only: the QUIC mesh
+ *  and the unified entry keep working without it, so the hint never
+ *  oversells the damage. There is no --controller-port flag today, so
+ *  the fix is to free 9090 (the usual squatter is another test daemon
+ *  on the same machine) and restart. */
+export function controllerHint(addr: string, err: string): string {
+  const port = addr.includes(":") ? addr.slice(addr.lastIndexOf(":") + 1) : addr;
+  if (/already in use/i.test(err)) {
+    return `下一步：端口 ${port} 已被另一个进程占用（本机还跑着另一个测试 daemon 时常见）。用 sudo ss -ltnp | grep :${port} 找到并停掉它，再重启 daemon。external-controller 只是诊断 API，组网与服务访问不受影响。`;
+  }
+  return "下一步：重启 daemon，让它重新绑定 external-controller；仍失败时在 daemon 日志里搜 controller 看具体报错。即使它不启动，组网与服务访问也不受影响。";
+}
+

@@ -55,7 +55,7 @@ function DeviceDetail({
         <div className="flex justify-between"><dt className="text-slate-400">状态</dt><dd><StatusDot tone={device.online ? "green" : "gray"} label={device.online ? "在线" : "离线"} /></dd></div>
         <div className="flex justify-between"><dt className="text-slate-400">版本</dt><dd className="font-mono text-slate-100">v{device.version || "0.1.0"}</dd></div>
         <div className="flex justify-between"><dt className="text-slate-400">候选地址</dt><dd className="font-mono text-slate-100">{(device.addrs ?? []).join("、") || "—"}</dd></div>
-        <div className="flex justify-between"><dt className="text-slate-400">能力</dt><dd>{capsOf(device).join("、") || "—"}</dd></div>
+        <div className="flex justify-between"><dt className="text-slate-400">能力</dt><dd>{capsOf(device, servicesLoad.loading ? undefined : services.length).join("、") || "—"}</dd></div>
       </dl>
       <h3 className="mb-2 text-sm font-semibold text-slate-200">到本设备的路径</h3>
       {pathsLoad.loading ? (
@@ -125,6 +125,13 @@ export function Devices() {
 
   const devicesLoad = useLoad(() => api.listDevices(), [api]);
   const reportLoad = useLoad(() => api.getReport(), [api]);
+  // Service counts for the capability chips come from the live registry
+  // (P3), the same RPC the service page uses; a device's chip is "服务 N"
+  // (or absent when it has none), never the old "服务未知" placeholder.
+  const servicesLoad = useLoad(() => api.listAllServices(), [api]);
+  const services = servicesLoad.data?.services ?? [];
+  const serviceCount = (name: string): number | undefined =>
+    servicesLoad.loading ? undefined : services.filter((s) => s.device === name).length;
 
   const devices = devicesLoad.data?.devices ?? [];
   const latencies = useDeviceLatencies(devices.map((d) => d.name));
@@ -149,9 +156,10 @@ export function Devices() {
       (d) =>
         d.name.toLowerCase().includes(q) ||
         (d.machineId ?? "").toLowerCase().includes(q) ||
-        capsOf(d).some((c) => c.toLowerCase().includes(q)),
+        capsOf(d, serviceCount(d.name)).some((c) => c.toLowerCase().includes(q)),
     );
-  }, [devices, query]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [devices, query, servicesLoad.loading, services]);
 
   const report = reportLoad.data;
   const passed = report?.checks.filter((c) => c.status === "pass").length ?? 0;
@@ -210,7 +218,7 @@ export function Devices() {
                     )}
                   </span>
                   <span className="flex flex-1 gap-1.5">
-                    {capsOf(d).map((c) => (
+                    {capsOf(d, serviceCount(d.name)).map((c) => (
                       <Chip key={c}>{c}</Chip>
                     ))}
                   </span>

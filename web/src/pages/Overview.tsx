@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Device, Path, Service } from "../gen/nexus/v1/common_pb.js";
 import type { QuestionInfo } from "../gen/nexus/v1/agent_pb.js";
 import { useApi } from "../api/context.js";
@@ -27,83 +27,119 @@ import {
 import { DoctorModal } from "../components/DoctorModal.js";
 import { JoinDeviceModal, PublishServiceModal } from "../components/Modals.js";
 
-// Fixed topology layout for the design-screen nodes; unknown names fall
-// back to a circle so a real roster still renders.
-const LAYOUT: Record<string, [number, number]> = {
-  "xc-pc-linux": [180, 170],
-  "NU-SH-1217": [430, 55],
-  "MacBook Pro": [640, 85],
-  "手机": [430, 250],
-  "sg-relay-01": [680, 275],
-  "nas-home": [110, 295],
-};
+// Topology geometry. The layout is derived from the roster itself:
+// the local device anchors the left, every other device takes the
+// next row of the right-hand column in roster order. The cell
+// (410 px across, 70 px down) is wider and taller than the node box
+// (124x36), so no two nodes can overlap whatever names the roster
+// holds. A fixed name table cannot promise that: the old one put
+// rk-e4 (a name it did not know) on the same spot as NU-SH-1217.
+const NODE_W = 124;
+const NODE_H = 36;
+const LOCAL_X = 150;
+const PEER_X = 560;
+const ROW_GAP = 70;
+const MIN_HEIGHT = 340;
+const V_PAD = 30;
 
-function nodePos(name: string, index: number, total: number): [number, number] {
-  const fixed = LAYOUT[name];
-  if (fixed) return fixed;
-  const angle = (2 * Math.PI * index) / Math.max(total, 1) - Math.PI / 2;
-  return [400 + 300 * Math.cos(angle), 170 + 120 * Math.sin(angle)];
+type Point = { x: number; y: number };
+
+function layoutTopology(
+  devices: Device[],
+  localName: string | undefined,
+): { pos: Map<string, Point>; height: number } {
+  const peers = devices.filter((d) => d.name !== localName);
+  const rows = Math.max(peers.length, 1);
+  const gridHeight = (rows - 1) * ROW_GAP + NODE_H;
+  // A larger roster grows the viewBox instead of crushing the column.
+  const height = Math.max(MIN_HEIGHT, gridHeight + 2 * V_PAD);
+  const top = (height - gridHeight) / 2;
+  // The peer column is fixed even before the local device is known:
+  // reserving the left anchor keeps every other node from jumping when
+  // the engine's answers arrive.
+  const pos = new Map<string, Point>();
+  peers.forEach((d, i) => {
+    pos.set(d.name, { x: PEER_X, y: top + i * ROW_GAP + NODE_H / 2 });
+  });
+  if (localName) {
+    // The local device sits on the vertical centre of the peer column.
+    pos.set(localName, { x: LOCAL_X, y: top + gridHeight / 2 });
+  }
+  return { pos, height };
 }
 
 function Topology({
   devices,
+  localName,
   latencies,
   vias,
 }: {
   devices: Device[];
+  localName: string | undefined;
   latencies: Map<string, bigint | null>;
   vias: Map<string, string>;
 }) {
-  // "本机" is the honest label for the local device: the proto has
-  // no self marker, so no device name is invented here.
-  const self = "本机";
-  const others = devices.filter((d) => d.name !== self);
-  const shown = devices.filter((d) => d.name === self || others.includes(d));
+  const { pos, height } = layoutTopology(devices, localName);
+  const local = localName ? pos.get(localName) : undefined;
+  const others = devices.filter((d) => d.name !== localName);
   return (
-    <svg viewBox="0 0 800 340" className="w-full">
-      {/* edges: local device -> each other device */}
-      {others.map((d) => {
-        const [x1, y1] = nodePos(self, 0, 1);
-        const [x2, y2] = nodePos(d.name, 0, 1);
-        const via = vias.get(d.name) ?? "direct";
-        const rtt = latencies.get(d.name);
-        const relay = via === "relay" || via === "transit";
-        const mx = (x1 + x2) / 2;
-        const my = (y1 + y2) / 2;
-        return (
-          <g key={d.name}>
-            <line
-              x1={x1}
-              y1={y1}
-              x2={x2}
-              y2={y2}
-              stroke={relay ? "#f59e0b" : "#38bdf8"}
-              strokeOpacity={d.online ? 0.7 : 0.25}
-              strokeWidth={relay ? 2 : 1.5}
-              strokeDasharray={relay ? "6 5" : d.online ? undefined : "3 4"}
-            />
-            {d.online && (
-              <g>
-                <rect x={mx - 34} y={my - 11} width={68} height={22} rx={11} fill="#0b1220" stroke="#ffffff22" />
-                <text x={mx} y={my + 4} textAnchor="middle" fontSize={11} fill={relay ? "#fbbf24" : "#e2e8f0"}>
-                  {fmtRtt(rtt)}
-                  {relay ? " · 波动" : ""}
-                </text>
-              </g>
-            )}
-          </g>
-        );
-      })}
-      {shown.map((d, i) => {
-        const [x, y] = nodePos(d.name, i, shown.length);
+    <svg viewBox={`0 0 800 ${height}`} className="w-full">
+      {/* edges: the real local node -> each connected device */}
+      {local &&
+        others.map((d) => {
+          const target = pos.get(d.name);
+          if (!target) return null;
+          const x1 = local.x;
+          const y1 = local.y;
+          const x2 = target.x;
+          const y2 = target.y;
+          const via = vias.get(d.name) ?? "direct";
+          const rtt = latencies.get(d.name);
+          const relay = via === "relay" || via === "transit";
+          const mx = (x1 + x2) / 2;
+          const my = (y1 + y2) / 2;
+          return (
+            <g key={d.name}>
+              <line
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke={relay ? "#f59e0b" : "#38bdf8"}
+                strokeOpacity={d.online ? 0.7 : 0.25}
+                strokeWidth={relay ? 2 : 1.5}
+                strokeDasharray={relay ? "6 5" : d.online ? undefined : "3 4"}
+              />
+              {d.online && (
+                <g>
+                  <rect x={mx - 34} y={my - 11} width={68} height={22} rx={11} fill="#0b1220" stroke="#ffffff22" />
+                  <text x={mx} y={my + 4} textAnchor="middle" fontSize={11} fill={relay ? "#fbbf24" : "#e2e8f0"}>
+                    {fmtRtt(rtt)}
+                    {relay ? " · 波动" : ""}
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        })}
+      {devices.map((d) => {
+        const p = pos.get(d.name);
+        if (!p) return null;
+        const { x, y } = p;
         const st = deviceStatus(d.online, latencies.get(d.name));
+        const isLocal = d.name === localName;
         return (
-          <g key={d.name}>
-            <rect x={x - 62} y={y - 18} width={124} height={36} rx={18} fill="#0d1526" stroke="#ffffff1f" />
+          <g key={d.name} data-node={d.name} data-x={x} data-y={y}>
+            <rect x={x - NODE_W / 2} y={y - NODE_H / 2} width={NODE_W} height={NODE_H} rx={18} fill="#0d1526" stroke={isLocal ? "#38bdf8aa" : "#ffffff1f"} />
             <circle cx={x - 46} cy={y} r={5} fill={st.tone === "green" ? "#34d399" : st.tone === "amber" ? "#f59e0b" : "#64748b"} />
             <text x={x - 34} y={y + 4} fontSize={13} fill="#e2e8f0">
               {d.name}
             </text>
+            {isLocal && (
+              <text x={x} y={y + NODE_H / 2 + 12} textAnchor="middle" fontSize={10} fill="#7dd3fc">
+                本机
+              </text>
+            )}
           </g>
         );
       })}
@@ -240,13 +276,28 @@ export function Overview() {
   const [publishOpen, setPublishOpen] = useState(false);
 
   const devicesLoad = useLoad(() => api.listDevices(), [api]);
-  const servicesLoad = useLoad(() => api.listServices(), [api]);
+  // P3: every published service in the network, not only this
+  // machine's. The metric and the list below must agree with the
+  // service page, which has used ListAllServices since P3.
+  const servicesLoad = useLoad(() => api.listAllServices(), [api]);
   const reportLoad = useLoad(() => api.getReport(), [api]);
 
   const devices = devicesLoad.data?.devices ?? [];
-  const services = servicesLoad.data ?? [];
+  const services = servicesLoad.data?.services ?? [];
+  const unreachable = servicesLoad.data?.unreachableDevices ?? [];
   const names = devices.map((d) => d.name);
+  const nameKey = names.join("|");
   const latencies = useDeviceLatencies(names);
+  // The proto has no self marker. The engine answers the local device's
+  // ExplainRoute with RTT 0 ("local device: served without leaving this
+  // machine") because a local target is never probed; a remote probe
+  // that failed also reports 0, so only an unambiguous single candidate
+  // counts — otherwise no node is labelled 本机 and no edge is drawn
+  // rather than inventing an origin.
+  const localName = useMemo(() => {
+    const zeros = names.filter((n) => latencies.get(n) === 0n);
+    return zeros.length === 1 ? zeros[0] : undefined;
+  }, [nameKey, latencies]);
   const [vias, setVias] = useState<Map<string, string>>(new Map());
   const [paths, setPaths] = useState<Path[]>([]);
   const [pathsError, setPathsError] = useState<string | undefined>(undefined);
@@ -286,7 +337,7 @@ export function Overview() {
       setPathsError(firstError);
       return true;
     },
-    [api, names.join("|"), services.map((s) => s.name).join("|"), metricsTick],
+    [api, nameKey, services.map((s) => s.name).join("|"), metricsTick],
   );
 
   const online = devices.filter((d) => d.online).length;
@@ -307,7 +358,7 @@ export function Overview() {
     (c) => c.status === "warn" || c.status === "fail",
   );
 
-  const metric = (label: string, value: string, sub: string, icon: string) => (
+  const metric = (label: string, value: string, sub: string, icon: string, note?: string) => (
     <GlassCard className="flex-1 px-5 py-4">
       <div className="flex items-center justify-between">
         <span className="text-sm text-slate-400">{label}</span>
@@ -316,6 +367,7 @@ export function Overview() {
       <div className="mt-2 text-[32px] font-bold leading-none text-slate-50">
         {value} <span className="text-base font-normal text-slate-400">{sub}</span>
       </div>
+      {note && <p className="mt-1 text-[11px] text-amber-300/90">{note}</p>}
     </GlassCard>
   );
 
@@ -335,7 +387,15 @@ export function Overview() {
         ) : servicesLoad.error ? (
           <GlassCard className="flex-1 px-5 py-4"><ErrorBox message={servicesLoad.error} onRetry={servicesLoad.retry} /></GlassCard>
         ) : (
-          metric("已发布服务数", `${services.length}`, "个", "▤")
+          metric(
+            "已发布服务数",
+            `${services.length}`,
+            "个",
+            "▤",
+            unreachable.length > 0
+              ? `${unreachable.length} 台设备未响应，数字可能不全（${unreachable.join("、")}）`
+              : undefined,
+          )
         )}
         <GlassCard className="flex-1 px-5 py-4">
           <div className="flex items-center justify-between">
@@ -383,7 +443,7 @@ export function Overview() {
           ) : devices.length === 0 ? (
             <EmptyState text="名册为空：还没有设备加入网络" />
           ) : (
-            <Topology devices={devices} latencies={latencies} vias={vias} />
+            <Topology devices={devices} localName={localName} latencies={latencies} vias={vias} />
           )}
         </div>
       </GlassCard>
@@ -475,6 +535,11 @@ export function Overview() {
                   </li>
                 ))}
               </ul>
+            )}
+            {unreachable.length > 0 && (
+              <p className="pt-2 text-xs text-amber-300/90">
+                未响应：{unreachable.join("、")}（这些设备上的服务未计入）
+              </p>
             )}
             <a href="#/services" className="mt-1 inline-block text-sm text-sky-300 hover:underline">
               查看全部服务 →

@@ -248,6 +248,11 @@ func testTerminalClient(t *testing.T) (nexusv1connect.TerminalServiceClient, *te
 	// The stub roster knows no devices by name, so the empty device
 	// (self) is the only resolvable target.
 	mgr := terminal.NewManager(t.TempDir(), "alpha", self, stubRoster{}, terminal.NewLocalExecutor(), nil)
+	// Close (kill sessions, wait for their pumps, save) before the
+	// TempDir cleanup runs: a session still exiting writes its journal
+	// and sessions.json into the manager dir, which races RemoveAll.
+	// Cleanups are LIFO, so this one runs before the TempDir cleanup.
+	t.Cleanup(func() { _ = mgr.Close() })
 	svc := NewTerminalService(mgr)
 	mux := http.NewServeMux()
 	pattern, handler := nexusv1connect.NewTerminalServiceHandler(svc)

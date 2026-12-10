@@ -250,6 +250,55 @@ func TestCancelStopsSleepStep(t *testing.T) {
 	}
 }
 
+// TestCloseStopsAndWaitsForRunningTasks (v0.1.1, m4): Close must end
+// a running task and return only after its goroutine has written the
+// record — a caller that removes the state directory right after
+// Close must not race a late write (the CI TempDir flake). It also
+// proves the task is not left "running" behind a gone runner.
+func TestCloseStopsAndWaitsForRunningTasks(t *testing.T) {
+	exec := &fakeExec{sleepStarted: make(chan struct{}, 1)}
+	dir := filepath.Join(t.TempDir(), "agent")
+	qs := NewQuestionStore(filepath.Join(dir, "questions"))
+	r, err := NewRunner(dir, exec, &fakeLister{}, qs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := r.Submit(context.Background(), Task{
+		Goal:   "sleep 300",
+		Tools:  []ToolRef{ToolTerminalExec},
+		Budget: Budget{Timeout: 10 * time.Minute},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exec.sleepStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("sleep step never started")
+	}
+	start := time.Now()
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("close took %v; the sleep was not stopped promptly", time.Since(start))
+	}
+	sum, err := LoadTask(r.Dir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Record.Status != "cancelled" {
+		t.Fatalf("status = %s, want cancelled", sum.Record.Status)
+	}
+	// The record written by the goroutine is the last write Close waits
+	// for; a file left dirty here is what RemoveAll used to trip on.
+	for _, name := range []string{"task.json", "events.jsonl", "transcript.txt"} {
+		if _, err := os.Stat(filepath.Join(taskDir(r.Dir, id), name)); err != nil {
+			t.Fatalf("task artifact %s missing after Close: %v", name, err)
+		}
+	}
+}
+
 func TestTimeoutIsBudgetExceeded(t *testing.T) {
 	r := newTestRunner(t)
 	id, err := r.Submit(context.Background(), Task{
