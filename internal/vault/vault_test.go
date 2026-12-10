@@ -292,17 +292,20 @@ func TestFileVaultConcurrent(t *testing.T) {
 
 // --- syncer tests: two FileVaults, a fake DialPeer ---
 
-// fakeRemoteVault adapts a Vault to the RemoteVault interface.
+// fakeRemoteVault adapts a Vault to the RemoteVault interface. It
+// routes through the versioned store calls, like the real RPC path
+// does (clientVault -> VaultService.PutSecret with version fields).
 type fakeRemoteVault struct{ v Vault }
 
 func (f fakeRemoteVault) ListSecrets(ctx context.Context) ([]string, error) {
 	return f.v.List(ctx)
 }
-func (f fakeRemoteVault) GetSecret(ctx context.Context, name string) ([]byte, error) {
-	return f.v.Get(ctx, name)
+func (f fakeRemoteVault) GetSecret(ctx context.Context, name string) ([]byte, Version, error) {
+	return f.v.GetVersioned(ctx, name)
 }
-func (f fakeRemoteVault) PutSecret(ctx context.Context, name string, secret []byte) error {
-	return f.v.Put(ctx, name, secret)
+func (f fakeRemoteVault) PutSecret(ctx context.Context, name string, secret []byte, ver Version) error {
+	_, err := f.v.PutVersioned(ctx, name, secret, ver)
+	return err
 }
 
 // newTwoDeviceStore builds a manager store whose roster holds self
@@ -672,5 +675,319 @@ func TestPushSecretRecoversAfterCooldown(t *testing.T) {
 	got, err := remote.Get(ctx, "k")
 	if err != nil || string(got) != "v" {
 		t.Fatalf("remote Get k = %q, %v", got, err)
+	}
+}
+
+// --- versioned writes (I5-E1, M1) ---
+
+func testPeerID(seed byte) core.PeerID {
+	var id core.PeerID
+	for i := range id {
+		id[i] = seed
+	}
+	return id
+}
+
+// TestFileVaultLocalPutsAssignVersions: each local Put stamps the
+// next counter under Self, and Version reports it.
+func TestFileVaultLocalPutsAssignVersions(t *testing.T) {
+	ctx := context.Background()
+	v, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := testPeerID(0xA1)
+	v.Self = self
+	for i, val := range []string{"v1", "v2", "v3"} {
+		if err := v.Put(ctx, "k", []byte(val)); err != nil {
+			t.Fatal(err)
+		}
+		ver, err := v.Version(ctx, "k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ver.Counter != uint64(i+1) || ver.Origin != self {
+			t.Fatalf("after put #%d version = %+v, want (%d, self)", i+1, ver, i+1)
+		}
+	}
+	// A missing name reports the zero version.
+	ver, err := v.Version(ctx, "absent")
+	if err != nil || !ver.IsZero() {
+		t.Fatalf("Version(absent) = %+v, %v, want zero, nil", ver, err)
+	}
+}
+
+// TestFileVaultVersionSurvivesRestart: reopening the same state dir
+// keeps the version, and the next local Put continues the counter.
+func TestFileVaultVersionSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	self := testPeerID(0xA2)
+	v, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Self = self
+	if err := v.Put(ctx, "k", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Put(ctx, "k", []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+	// Reopen: same dir, fresh handle (a daemon restart).
+	v2, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2.Self = self
+	ver, err := v2.Version(ctx, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver.Counter != 2 || ver.Origin != self {
+		t.Fatalf("version after reopen = %+v, want (2, self)", ver)
+	}
+	if err := v2.Put(ctx, "k", []byte("v3")); err != nil {
+		t.Fatal(err)
+	}
+	ver, err = v2.Version(ctx, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ver.Counter != 3 {
+		t.Fatalf("version after post-restart put = %+v, want counter 3", ver)
+	}
+}
+
+// TestFileVaultLegacyEntryReadsZeroVersion: a secret file without a
+// .ver sidecar (written by a pre-version binary) reads as the zero
+// version and its value is still readable.
+func TestFileVaultLegacyEntryReadsZeroVersion(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	v, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Self = testPeerID(0xA3)
+	if err := v.Put(ctx, "k", []byte("legacy-value")); err != nil {
+		t.Fatal(err)
+	}
+	// Strip the sidecar: this is what a pre-version store looks like.
+	if err := os.Remove(filepath.Join(dir, secretsDirName, "k.ver")); err != nil {
+		t.Fatal(err)
+	}
+	v2, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := v2.Version(ctx, "k")
+	if err != nil || !ver.IsZero() {
+		t.Fatalf("legacy Version = %+v, %v, want zero, nil", ver, err)
+	}
+	got, err := v2.Get(ctx, "k")
+	if err != nil || string(got) != "legacy-value" {
+		t.Fatalf("legacy Get = %q, %v, want legacy-value", got, err)
+	}
+	// A local Put over a legacy entry starts the clock at 1.
+	if err := v2.Put(ctx, "k", []byte("new-value")); err != nil {
+		t.Fatal(err)
+	}
+	ver, err = v2.Version(ctx, "k")
+	if err != nil || ver.Counter != 1 {
+		t.Fatalf("version after put over legacy = %+v, %v, want counter 1", ver, err)
+	}
+}
+
+// TestFileVaultPutVersionedRules covers the adoption rule directly:
+// stale ignored, newer adopted, newer-same-value updates the version
+// without reporting a change, legacy zero-vs-zero adopts, equal
+// non-zero versions are ignored.
+func TestFileVaultPutVersionedRules(t *testing.T) {
+	ctx := context.Background()
+	v, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := testPeerID(0xA4)
+	b := testPeerID(0xA5)
+	newer := Version{Counter: 5, Origin: a}
+	older := Version{Counter: 1, Origin: a}
+
+	changed, err := v.PutVersioned(ctx, "k", []byte("v5"), newer)
+	if err != nil || !changed {
+		t.Fatalf("PutVersioned(new) = %v, %v, want true, nil", changed, err)
+	}
+	// Stale: ignored, value and version untouched.
+	changed, err = v.PutVersioned(ctx, "k", []byte("v1"), older)
+	if err != nil || changed {
+		t.Fatalf("PutVersioned(stale) = %v, %v, want false, nil", changed, err)
+	}
+	if got, _ := v.Get(ctx, "k"); string(got) != "v5" {
+		t.Fatalf("Get after stale = %q, want v5", got)
+	}
+	ver, _ := v.Version(ctx, "k")
+	if ver != newer {
+		t.Fatalf("Version after stale = %+v, want %+v", ver, newer)
+	}
+	// Equal non-zero version, different value: ignored (same write
+	// event cannot carry two values).
+	changed, err = v.PutVersioned(ctx, "k", []byte("other"), newer)
+	if err != nil || changed {
+		t.Fatalf("PutVersioned(equal) = %v, %v, want false, nil", changed, err)
+	}
+	// Newer version, same value: version advances, no change.
+	six := Version{Counter: 6, Origin: b}
+	changed, err = v.PutVersioned(ctx, "k", []byte("v5"), six)
+	if err != nil || changed {
+		t.Fatalf("PutVersioned(newer, same value) = %v, %v, want false, nil", changed, err)
+	}
+	ver, _ = v.Version(ctx, "k")
+	if ver != six {
+		t.Fatalf("Version after newer-same-value = %+v, want %+v", ver, six)
+	}
+	if got, _ := v.Get(ctx, "k"); string(got) != "v5" {
+		t.Fatalf("Get after newer-same-value = %q, want v5", got)
+	}
+	// Legacy zero-vs-zero adopts (old last-writer-wins).
+	changed, err = v.PutVersioned(ctx, "legacy", []byte("old"), Version{})
+	if err != nil || !changed {
+		t.Fatalf("PutVersioned(legacy first) = %v, %v, want true, nil", changed, err)
+	}
+	changed, err = v.PutVersioned(ctx, "legacy", []byte("older-still"), Version{})
+	if err != nil || !changed {
+		t.Fatalf("PutVersioned(legacy second) = %v, %v, want true, nil (legacy last-writer-wins)", changed, err)
+	}
+	if got, _ := v.Get(ctx, "legacy"); string(got) != "older-still" {
+		t.Fatalf("legacy Get = %q, want older-still", got)
+	}
+	// But a legacy write never overwrites a versioned entry.
+	changed, err = v.PutVersioned(ctx, "k", []byte("legacy-echo"), Version{})
+	if err != nil || changed {
+		t.Fatalf("PutVersioned(legacy over versioned) = %v, %v, want false, nil", changed, err)
+	}
+	if got, _ := v.Get(ctx, "k"); string(got) != "v5" {
+		t.Fatalf("Get after legacy-over-versioned = %q, want v5", got)
+	}
+}
+
+// TestSyncerPullAdoptsNewerVersion (I5-E1): a pull adopts a remote
+// value only when its version is strictly newer; a local value at a
+// newer version survives, and a missing name is still pulled.
+func TestSyncerPullAdoptsNewerVersion(t *testing.T) {
+	ctx := context.Background()
+	local, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	localID := testPeerID(0xB1)
+	remoteID := testPeerID(0xB2)
+	local.Self = localID
+	remote.Self = remoteID
+
+	// Local is newer on "mine-newer": two puts (v2) vs remote's one.
+	if err := local.Put(ctx, "mine-newer", []byte("local-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Put(ctx, "mine-newer", []byte("local-2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Put(ctx, "mine-newer", []byte("remote-1")); err != nil {
+		t.Fatal(err)
+	}
+	// Remote is newer on "theirs-newer": remote two puts, local one.
+	if err := local.Put(ctx, "theirs-newer", []byte("local-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Put(ctx, "theirs-newer", []byte("remote-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Put(ctx, "theirs-newer", []byte("remote-2")); err != nil {
+		t.Fatal(err)
+	}
+	// Missing locally: pulled whatever the version.
+	if err := remote.Put(ctx, "missing", []byte("remote-only")); err != nil {
+		t.Fatal(err)
+	}
+
+	store, self, peerID := newTwoDeviceStore(t, t.TempDir(), "local-dev", "peer-dev")
+	syncer := &Syncer{
+		Store: store,
+		Vault: local,
+		Self:  self,
+		DialPeer: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (RemoteVault, func(), error) {
+			if peer != peerID {
+				t.Errorf("DialPeer called for unexpected peer %x", peer)
+			}
+			return fakeRemoteVault{remote}, func() {}, nil
+		},
+	}
+	pulled, err := syncer.SyncOnce(ctx)
+	if err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+	if pulled != 2 {
+		t.Fatalf("SyncOnce pulled %d, want 2 (theirs-newer + missing)", pulled)
+	}
+	if got, _ := local.Get(ctx, "mine-newer"); string(got) != "local-2" {
+		t.Fatalf("mine-newer = %q, want local-2 (local version is newer)", got)
+	}
+	if got, _ := local.Get(ctx, "theirs-newer"); string(got) != "remote-2" {
+		t.Fatalf("theirs-newer = %q, want remote-2 (remote version is newer)", got)
+	}
+	if got, _ := local.Get(ctx, "missing"); string(got) != "remote-only" {
+		t.Fatalf("missing = %q, want remote-only", got)
+	}
+}
+
+// TestSyncerPushSendsVersion (I5-E1): a push lands on the peer with
+// the sender's version attached, so the peer orders it correctly.
+func TestSyncerPushSendsVersion(t *testing.T) {
+	ctx := context.Background()
+	local, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.Self = testPeerID(0xB3)
+	if err := local.Put(ctx, "pushed", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Put(ctx, "pushed", []byte("v2")); err != nil {
+		t.Fatal(err)
+	}
+	store, self, _ := newTwoDeviceStore(t, t.TempDir(), "local-dev", "peer-dev")
+	syncer := &Syncer{
+		Store: store,
+		Vault: local,
+		Self:  self,
+		DialPeer: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (RemoteVault, func(), error) {
+			return fakeRemoteVault{remote}, func() {}, nil
+		},
+	}
+	if err := syncer.PushSecret(ctx, "pushed"); err != nil {
+		t.Fatalf("PushSecret: %v", err)
+	}
+	got, err := remote.Get(ctx, "pushed")
+	if err != nil || string(got) != "v2" {
+		t.Fatalf("remote Get pushed = %q, %v", got, err)
+	}
+	lv, err := local.Version(ctx, "pushed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv, err := remote.Version(ctx, "pushed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rv != lv {
+		t.Fatalf("remote version = %+v, want local version %+v", rv, lv)
 	}
 }

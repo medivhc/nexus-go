@@ -35,8 +35,39 @@ func NewVaultService(v vault.Vault) *VaultService {
 // with InvalidArgument (R145, vault.ErrRecoveryCode); a bad name, an
 // empty secret or an over-large secret likewise. The secret value is
 // never logged here or anywhere below.
+//
+// Two paths, told apart by the version fields (I5-E1, M1):
+//   - Versioned (counter or origin present): a sync push from a
+//     versioned peer. The write is adopted only when its version is
+//     newer than the stored one (or both are the zero legacy
+//     version); a stale echo is ignored outright. OnPut fires only
+//     when the stored VALUE changed — a newer version carrying the
+//     same value updates the stored version silently, so no echo
+//     round starts.
+//   - Unversioned (both fields absent): a local write (CLI /
+//     console), or a push from a pre-version peer. The store assigns
+//     a fresh version (stored counter + 1 under this node's PeerID),
+//     so a legacy push degrades to the old last-writer-wins
+//     behaviour (R65) instead of being dropped. The change-gate
+//     below (acceptance M-1) is unchanged for this path: OnPut fires
+//     only when the stored value actually changes.
 func (s *VaultService) PutSecret(ctx context.Context, req *connect.Request[nexusv1.PutSecretRequest]) (*connect.Response[nexusv1.PutSecretResponse], error) {
 	name := req.Msg.GetName()
+	secret := req.Msg.GetSecret()
+	if req.Msg.GetVersionCounter() != 0 || len(req.Msg.GetVersionOrigin()) != 0 {
+		ver, err := vault.VersionFromProto(req.Msg.GetVersionCounter(), req.Msg.GetVersionOrigin())
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+		changed, err := s.store.PutVersioned(ctx, name, secret, ver)
+		if err != nil {
+			return nil, vaultError(err)
+		}
+		if changed && s.OnPut != nil {
+			s.OnPut(name)
+		}
+		return connect.NewResponse(&nexusv1.PutSecretResponse{}), nil
+	}
 	// Change-gate (acceptance M-1, fix-i4-review1): fire OnPut only
 	// when the stored value actually changes. A push arriving from
 	// a peer re-Puts the same value — without this gate the
@@ -52,10 +83,10 @@ func (s *VaultService) PutSecret(ctx context.Context, req *connect.Request[nexus
 	// writer at a time per name (vault/sync.go), and the syncer's
 	// backoff bounds even that case.
 	old, getErr := s.store.Get(ctx, name)
-	if err := s.store.Put(ctx, name, req.Msg.GetSecret()); err != nil {
+	if err := s.store.Put(ctx, name, secret); err != nil {
 		return nil, vaultError(err)
 	}
-	if getErr == nil && bytes.Equal(old, req.Msg.GetSecret()) {
+	if getErr == nil && bytes.Equal(old, secret) {
 		return connect.NewResponse(&nexusv1.PutSecretResponse{}), nil
 	}
 	if s.OnPut != nil {
@@ -65,12 +96,20 @@ func (s *VaultService) PutSecret(ctx context.Context, req *connect.Request[nexus
 }
 
 // GetSecret retrieves a secret by name. A missing name is NotFound.
+// The response also carries the stored version (I5-E1), so a
+// pulling peer can compare instead of skipping every name it holds;
+// a legacy entry reports no version (zero).
 func (s *VaultService) GetSecret(ctx context.Context, req *connect.Request[nexusv1.GetSecretRequest]) (*connect.Response[nexusv1.GetSecretResponse], error) {
-	secret, err := s.store.Get(ctx, req.Msg.GetName())
+	secret, ver, err := s.store.GetVersioned(ctx, req.Msg.GetName())
 	if err != nil {
 		return nil, vaultError(err)
 	}
-	return connect.NewResponse(&nexusv1.GetSecretResponse{Secret: secret}), nil
+	resp := &nexusv1.GetSecretResponse{Secret: secret}
+	if !ver.IsZero() {
+		resp.VersionCounter = ver.Counter
+		resp.VersionOrigin = ver.Origin[:]
+	}
+	return connect.NewResponse(resp), nil
 }
 
 // ListSecrets lists secret names (never values).

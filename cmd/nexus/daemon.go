@@ -703,6 +703,9 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	if err != nil {
 		return fmt.Errorf("vault: %w", err)
 	}
+	// Versioned writes (I5-E1, M1): local puts stamp their version
+	// with this node's PeerID as the origin.
+	vaultStore.Self = self
 	vaultSyncer := &vault.Syncer{
 		Store:  store,
 		Vault:  vaultStore,

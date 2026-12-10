@@ -18,6 +18,16 @@ service VaultService {
 message PutSecretRequest {
   string name = 1;
   bytes secret = 2;
+  // Versioned writes (I5-E1, M1): Lamport-style per-name version.
+  // version_counter is the per-name counter; version_origin is the
+  // 32-byte PeerID of the node that assigned it. Both absent means
+  // unversioned: a local write (CLI/console), which the receiver
+  // stamps with a fresh version, or a pre-version peer, which
+  // degrades to the old last-writer-wins behaviour (R65). A sync
+  // push always carries both fields, even when the counter is 0
+  // (a legacy entry stamped by its forwarder).
+  uint64 version_counter = 3;
+  bytes version_origin = 4;
 }
 
 message PutSecretResponse {}
@@ -28,6 +38,11 @@ message GetSecretRequest {
 
 message GetSecretResponse {
   bytes secret = 1;
+  // Version of the stored secret (I5-E1): absent (zero) for a legacy
+  // entry that predates versions. Lets the sync pull compare versions
+  // instead of skipping every name it already holds.
+  uint64 version_counter = 2;
+  bytes version_origin = 3;
 }
 
 message ListSecretsRequest {}
