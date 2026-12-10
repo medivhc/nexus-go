@@ -2408,6 +2408,15 @@
         "secret": {
           "type": "string",
           "format": "byte"
+        },
+        "versionCounter": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Version of the stored secret (I5-E1): absent (zero) for a legacy\nentry that predates versions. Lets the sync pull compare versions\ninstead of skipping every name it already holds."
+        },
+        "versionOrigin": {
+          "type": "string",
+          "format": "byte"
         }
       }
     },
@@ -2878,6 +2887,15 @@
           "type": "string"
         },
         "secret": {
+          "type": "string",
+          "format": "byte"
+        },
+        "versionCounter": {
+          "type": "string",
+          "format": "uint64",
+          "description": "Versioned writes (I5-E1, M1): Lamport-style per-name version.\nversion_counter is the per-name counter; version_origin is the\n32-byte PeerID of the node that assigned it. Both absent means\nunversioned: a local write (CLI/console), which the receiver\nstamps with a fresh version, or a pre-version peer, which\ndegrades to the old last-writer-wins behaviour (R65). A sync\npush always carries both fields, even when the counter is 0\n(a legacy entry stamped by its forwarder)."
+        },
+        "versionOrigin": {
           "type": "string",
           "format": "byte"
         }
