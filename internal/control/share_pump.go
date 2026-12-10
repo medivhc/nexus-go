@@ -112,7 +112,7 @@ func (p *sharePump) filterDown(b []byte) (share.RFBOut, error) {
 }
 
 // filterState returns the RFB filter's current state name for
-// diagnostics ("" when no filter is armed, e.g. owner mode). It
+// diagnostics ("none" when no filter is armed, e.g. owner mode). It
 // takes p.mu: the filter is not safe for concurrent use, and the
 // pump goroutines call filterUp/filterDown under the same lock.
 func (p *sharePump) filterState() string {

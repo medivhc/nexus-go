@@ -787,16 +787,25 @@ type pumpDriver struct {
 // answer with a ClientFence (type 248) before any framebuffer
 // update flows. The old filter only knew types 0/2/3/4/5/6, so the
 // ClientFence hit "unknown RFB client message type 248", the pump
-// returned the error, and the ws closed 2.1s after open while the
-// server sat at 0 updates (the fence barrier holds the FBU until
+// returned the error, and the ws closed about 0.1s after open while
+// the server sat at 0 updates (the fence barrier holds the FBU until
 // the fence is answered). The same gap would have killed the
 // session one step later on EnableContinuousUpdates (type 150,
 // sent after the server's EndOfContinuousUpdates) and on the first
 // keypress (QEMU extended key event, type 255, sent instead of a
-// plain KeyEvent once the server advertises it) — so this test
-// covers the whole noVNC message set: display messages are
-// forwarded (0/2/3/150/248/251), input and server-control messages
-// are dropped (4/5/6/250/255).
+// plain KeyEvent once the server advertises it).
+//
+// Coverage: SetPixelFormat / SetEncodings / FUR / ClientFence /
+// EnableContinuousUpdates are forwarded; KeyEvent, PointerEvent,
+// ClientCutText (plain and extended-clipboard negative length), XVP,
+// SetDesktopSize and the QEMU extended key event are dropped, and
+// the session stays alive through the whole sequence (a FUR after
+// every dropped message still reaches the server). Browser round 6
+// added the ClientCutText cases: noVNC answers the server's
+// extended-clipboard caps with a 16-byte negative-length
+// ClientCutText, which used to parse as a ~4 GiB message and froze
+// the filter for the rest of the session (round 7 verifies the live
+// session).
 func TestRFBFilterNoVNCSequence(t *testing.T) {
 	pw := []byte("testpw12")
 	d := &pumpDriver{f: NewRFBFilterWithDaemonAuth(pw)}
@@ -871,6 +880,34 @@ func TestRFBFilterNoVNCSequence(t *testing.T) {
 	if !bytes.Equal(d.toServer[before:], ecu) {
 		t.Fatal("EnableContinuousUpdates was not forwarded to the server")
 	}
+	// Extended clipboard: noVNC advertises 0xC0A1E5CE, the server
+	// sends caps, and noVNC answers unconditionally with a 16-byte
+	// ClientCutText whose length field is negative (-8) — the body
+	// length is |length|. Parsing that as unsigned used to make
+	// msgNeed ~4 GiB and freeze the filter for the rest of the
+	// session (round 5 review, Major 1). Dropped like any paste.
+	caps := []byte{0x06, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xF8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}
+	before = len(d.toServer)
+	d.feedClient(t, caps)
+	if len(d.toServer) != before {
+		t.Fatal("extended-clipboard caps reply reached the server (client cut text must be dropped)")
+	}
+	// A plain ClientCutText (positive length, 8 + 5 body bytes) is
+	// dropped too, and the filter must still be alive afterwards.
+	plainCut := []byte{0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}
+	before = len(d.toServer)
+	d.feedClient(t, plainCut)
+	if len(d.toServer) != before {
+		t.Fatal("ClientCutText reached the server (client cut text must be dropped)")
+	}
+	// The filter is not stuck after either cut text: the next FUR
+	// is forwarded (round-5-review symptom: everything after caps was
+	// swallowed into msgBuf and never forwarded).
+	before = len(d.toServer)
+	d.feedClient(t, fur)
+	if !bytes.Equal(d.toServer[before:], fur) {
+		t.Fatal("FUR after ClientCutText was not forwarded (filter stuck on the negative length)")
+	}
 	// QEMU extended key event (type 255, 12 bytes): noVNC sends it
 	// instead of a plain KeyEvent once the server advertises the
 	// pseudo-encoding. Input: dropped, connection stays up.
@@ -887,13 +924,16 @@ func TestRFBFilterNoVNCSequence(t *testing.T) {
 	if len(d.toServer) != before {
 		t.Fatal("XVP op reached the server (server-control must be dropped)")
 	}
-	// SetDesktopSize (type 251, 8 + 16*1 = 24 bytes): display size,
-	// forwarded.
+	// SetDesktopSize (type 251, 8 + 16*1 = 24 bytes): a resize
+	// changes the server's framebuffer, so it is a server-state
+	// change, not display. Dropped: bundled noVNC never sends it in
+	// viewOnly mode, and a read-only guest must not resize the
+	// owner's desktop.
 	deskSize := []byte{251, 0x00, 0x04, 0x76, 0x02, 0xC9, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x76, 0x02, 0xC9, 0x00, 0x00, 0x00, 0x00}
 	before = len(d.toServer)
 	d.feedClient(t, deskSize)
-	if !bytes.Equal(d.toServer[before:], deskSize) {
-		t.Fatal("SetDesktopSize was not forwarded to the server")
+	if len(d.toServer) != before {
+		t.Fatal("SetDesktopSize reached the server (server-control must be dropped)")
 	}
 	// Plain input is still dropped, and the session stays alive
 	// after all of the above: one more FUR goes through.
