@@ -1,16 +1,19 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,7 +21,28 @@ import (
 	"github.com/coder/websocket"
 	nexusv1 "github.com/medivhc/nexus-go/gen/nexus/v1"
 	"github.com/medivhc/nexus-go/internal/core"
+	"github.com/medivhc/nexus-go/internal/share"
 )
+
+// lockedBuf is a byte buffer whose Write and String serialise: the
+// pump's two goroutines can log concurrently, and the test reads the
+// captured log after the pump returns.
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
 
 func testGuestHandler(t *testing.T, svc *ShareService) (*GuestHandler, string) {
 	t.Helper()
@@ -312,6 +336,91 @@ func TestGuestVNCWSReadOnly(t *testing.T) {
 		"/vnc/ws?service=vnc.xc-pc-linux.internal&share=sh_00000000000000000000000000000000"
 	if _, _, err := websocket.Dial(ctx, wsURL2, nil); err == nil {
 		t.Fatal("dial with an unknown share token must fail")
+	}
+}
+
+// TestGuestVNCPumpLogsFilterError pins the round-5 diagnostics: when
+// the filter refuses a client message, the pump logs the direction
+// and the filter's state, then logs exactly one close line. Without
+// these lines the round-5 failure (the filter refusing the
+// ClientFence) left no daemon-side trace at all, and nothing per
+// frame is logged either.
+func TestGuestVNCPumpLogsFilterError(t *testing.T) {
+	fake := newFakeRFBServer(t)
+	defer fake.ln.Close()
+	var logs lockedBuf
+	g := &GuestHandler{Logger: log.New(&logs, "", 0)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"*"}})
+		if err != nil {
+			return
+		}
+		defer ws.Close(websocket.StatusNormalClosure, "")
+		conn, err := net.Dial("tcp", fake.ln.Addr().String())
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		pump := newSharePump(&share.Share{Kind: share.KindTCP, Target: "vnc", ReadOnly: true})
+		g.pumpWS(r.Context(), ws, conn, pump, "vnc")
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+	writeWS := func(b []byte) {
+		t.Helper()
+		if err := ws.Write(ctx, websocket.MessageBinary, b); err != nil {
+			t.Fatalf("ws write %x: %v", b, err)
+		}
+	}
+	readWS := func() []byte {
+		t.Helper()
+		_, b, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("ws read: %v", err)
+		}
+		return b
+	}
+	// Drive the None-auth handshake so the filter reaches stTyped.
+	writeWS([]byte("RFB 003.008\n"))
+	if got := readWS(); len(got) != 2 || got[0] != 0x01 || got[1] != 0x01 {
+		t.Fatalf("security list = %x, want 0101", got)
+	}
+	writeWS([]byte{0x01})
+	if got := readWS(); len(got) != 4 {
+		t.Fatalf("security result = %x, want 4 bytes", got)
+	}
+	writeWS([]byte{0x01})
+	if got := readWS(); len(got) != 32 {
+		t.Fatalf("server init = %d bytes, want 32", len(got))
+	}
+	// An unparsable client message (type 77) makes the filter fail
+	// closed; the pump must log it with direction and state.
+	writeWS([]byte{77, 0x00})
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, _, err := ws.Read(readCtx); err == nil {
+		t.Fatal("ws read after the filter error must fail (pump closed the connection)")
+	}
+	out := logs.String()
+	if !strings.Contains(out, "filter error (client->server, state typed)") {
+		t.Fatalf("log does not carry the filter error with direction and state:\n%s", out)
+	}
+	if !strings.Contains(out, "closing:") {
+		t.Fatalf("log does not carry the close reason:\n%s", out)
+	}
+	if got := strings.Count(out, "filter error"); got != 1 {
+		t.Fatalf("filter error logged %d times, want 1:\n%s", got, out)
+	}
+	if got := strings.Count(out, "closing:"); got != 1 {
+		t.Fatalf("close logged %d times, want 1:\n%s", got, out)
+	}
+	if got := len(strings.Split(strings.TrimSpace(out), "\n")); got != 2 {
+		t.Fatalf("pump logged %d lines, want 2 (one filter error, one close):\n%s", got, out)
 	}
 }
 

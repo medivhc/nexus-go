@@ -32,21 +32,13 @@ import (
 // answer with a ClientFence (type 248) before any framebuffer
 // update flows — a filter that only knew types 0/2/3/4/5/6
 // refused the fence reply with "unknown RFB client message type
-// 248", the pump closed the ws 2.1s after open, and the guest sat
+// 248", the pump closed the ws about 0.1s after open (open and
+// close both landed in the +2.1s poll window), and the guest sat
 // on a black canvas with 0 server updates (browser round 5,
-// 2026-12-10). Display messages are forwarded (0, 2, 3, 150, 248,
-// 251); input messages (4, 5, 6, 255) and server-control operations
-// (250, XVP shutdown/reboot) are dropped. Anything else still
-// fails closed with an error, as before.
-//
-// The filter is a small handshake state machine fed from both
-// directions: it must see the server's security list to know how
-// long the client's selection is, and the server's SecurityResult
-// to know when ClientInit follows. Only RFB 3.7/3.8 with security
-// types None (1) and VNC-Auth (2) are supported; any other security
-// type fails closed (the connection is refused) rather than letting
-// input through unparsed. Owner (read-write) viewing never uses a
-// filter.
+// 2026-12-10). Display messages are forwarded (0, 2, 3, 150, 248);
+// input messages (4, 5, 6, 255) and server-control operations (250
+// XVP shutdown/reboot, 251 SetDesktopSize) are dropped. Anything
+// else still fails closed with an error, as before.
 //
 // Daemon-side auth (I5-E route B round 3): a filter built with
 // NewRFBFilterWithDaemonAuth answers VNC-Auth challenges on the
@@ -425,10 +417,10 @@ func (f *RFBFilter) process() (RFBOut, error) {
 //
 // Display messages are forwarded; input messages (KeyEvent,
 // PointerEvent, ClientCutText, QEMU extended key event) and
-// server-control operations (XVP) are dropped. The fence reply
-// (ClientFence, type 248) MUST be forwarded: the server holds
-// framebuffer updates behind it, so dropping it stalls the session
-// exactly as refusing it does (browser round 5).
+// server-control operations (XVP, SetDesktopSize) are dropped. The
+// fence reply (ClientFence, type 248) MUST be forwarded: the server
+// holds framebuffer updates behind it, so dropping it stalls the
+// session exactly as refusing it does (browser round 5).
 func (f *RFBFilter) parseTyped() (int, []byte, error) {
 	f.msgBuf = append(f.msgBuf, f.cpend...)
 	f.cpend = nil
@@ -454,11 +446,20 @@ func (f *RFBFilter) parseTyped() (int, []byte, error) {
 		case 5: // PointerEvent: 6 bytes (the extended pointer
 			// event uses the same type and length)
 			f.msgNeed = 6
-		case 6: // ClientCutText: 8 + length
+		case 6: // ClientCutText: 8 + |length| (extended clipboard
+			// uses a negative length: the caps reply is
+			// 06 000000 fffffff8 + 8 flags bytes).
 			if len(f.msgBuf) < 8 {
 				return 0, nil, nil
 			}
-			f.msgNeed = 8 + int(binary.BigEndian.Uint32(f.msgBuf[4:8]))
+			raw := int64(int32(binary.BigEndian.Uint32(f.msgBuf[4:8])))
+			if raw < 0 {
+				raw = -raw
+			}
+			if raw > 64<<20 {
+				return 0, nil, fmt.Errorf("share: ClientCutText length %d exceeds 64 MiB (read-only view refuses it)", raw)
+			}
+			f.msgNeed = 8 + int(raw)
 		case 150: // EnableContinuousUpdates: 10 bytes
 			f.msgNeed = 10
 		case 248: // ClientFence: 9 + payload length (the length
@@ -474,7 +475,11 @@ func (f *RFBFilter) parseTyped() (int, []byte, error) {
 			f.msgNeed = 4
 		case 251: // SetDesktopSize: 8 + 16*numScreens (the
 			// screen count is at offset 6: type + pad + width
-			// + height + count + pad). Forwarded: display size.
+			// + height + count + pad). Resizing changes the
+			// server's framebuffer, so it is a server-state
+			// change, not display: dropped like XVP. bundled
+			// noVNC never sends it in viewOnly mode
+			// (_requestRemoteResize returns early).
 			if len(f.msgBuf) < 7 {
 				return 0, nil, nil
 			}
@@ -496,7 +501,7 @@ func (f *RFBFilter) parseTyped() (int, []byte, error) {
 	need := f.msgNeed
 	f.msgNeed = 0
 	switch f.msgType {
-	case 4, 5, 6, 250, 255:
+	case 4, 5, 6, 250, 251, 255:
 		// Input or server-control: dropped, never forwarded.
 		return need, nil, nil
 	default:
