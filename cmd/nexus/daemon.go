@@ -1044,6 +1044,7 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		Shares:        shareSvc,
 		Engine:        engine,
 		LoopbackToken: func() string { return token },
+		Logger:        logger,
 	})
 	// Web console (M10, I3 integration): the daemon serves the built
 	// console at "/" on the loopback listener. Static files are not

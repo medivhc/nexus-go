@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,6 +44,13 @@ type GuestHandler struct {
 	// LoopbackToken returns the daemon's current R158 loopback
 	// token (owner mode for /vnc/ws). Nil means owner mode is off.
 	LoopbackToken func() string
+	// Logger is the daemon's (redacting) logger for VNC pump
+	// diagnostics: filter errors and pump close reasons. Nil
+	// means silent. Round 5 had zero daemon-side evidence of a
+	// guest failure — the only trace was the VNC server's log —
+	// so the pump logs its one filter error and its one close
+	// line per connection, and nothing per frame.
+	Logger *log.Logger
 
 	mu       sync.Mutex
 	sessions map[string]map[string]time.Time // token -> session id -> last seen
@@ -341,7 +349,7 @@ func (g *GuestHandler) serveVNCWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close(websocket.StatusNormalClosure, "")
-	g.pumpWS(ctx, ws, conn, pump)
+	g.pumpWS(ctx, ws, conn, pump, service)
 }
 
 func (g *GuestHandler) dialVNCService(ctx context.Context, service string) (io.ReadWriteCloser, error) {
@@ -389,23 +397,35 @@ func (g *GuestHandler) daemonVNCPassword(service string) []byte {
 // still in flight at return races the ws close the same way the
 // downstream goroutine's ws.Write already did (coder's writeMu
 // serialises the two writers; a Write racing Close fails cleanly).
-func (g *GuestHandler) pumpWS(ctx context.Context, ws *websocket.Conn, conn io.ReadWriteCloser, pump *sharePump) {
+//
+// Diagnostics (round 5): a filter error is logged with the
+// direction and the filter's state, and the pump's close is logged
+// with the side that ended it — one line per connection, nothing
+// per frame. Without these lines the round-5 failure (the filter
+// refusing the ClientFence) left no daemon-side trace at all.
+func (g *GuestHandler) pumpWS(ctx context.Context, ws *websocket.Conn, conn io.ReadWriteCloser, pump *sharePump, service string) {
 	errCh := make(chan error, 2)
 	sendWS := func(b []byte) error { return ws.Write(ctx, websocket.MessageBinary, b) }
+	logf := func(format string, args ...any) {
+		if g.Logger != nil {
+			g.Logger.Printf("vnc pump %s: "+format, append([]any{service}, args...)...)
+		}
+	}
 	go func() {
 		for {
 			_, msg, err := ws.Read(ctx)
 			if err != nil {
-				errCh <- err
+				errCh <- fmt.Errorf("ws read: %w", err)
 				return
 			}
 			out, ferr := pump.filterUp(msg)
 			if ferr != nil {
-				errCh <- ferr
+				logf("filter error (client->server, state %s): %v", pump.filterState(), ferr)
+				errCh <- fmt.Errorf("filter up: %w", ferr)
 				return
 			}
 			if werr := pump.forward(out, conn, sendWS); werr != nil {
-				errCh <- werr
+				errCh <- fmt.Errorf("forward up: %w", werr)
 				return
 			}
 		}
@@ -417,23 +437,26 @@ func (g *GuestHandler) pumpWS(ctx context.Context, ws *websocket.Conn, conn io.R
 			if n > 0 {
 				out, ferr := pump.filterDown(buf[:n])
 				if ferr != nil {
-					errCh <- ferr
+					logf("filter error (server->client, state %s): %v", pump.filterState(), ferr)
+					errCh <- fmt.Errorf("filter down: %w", ferr)
 					return
 				}
 				if werr := pump.forward(out, conn, sendWS); werr != nil {
-					errCh <- werr
+					errCh <- fmt.Errorf("forward down: %w", werr)
 					return
 				}
 			}
 			if err != nil {
-				errCh <- err
+				errCh <- fmt.Errorf("conn read: %w", err)
 				return
 			}
 		}
 	}()
 	select {
 	case <-ctx.Done():
-	case <-errCh:
+		logf("closing: context done")
+	case err := <-errCh:
+		logf("closing: %v", err)
 	}
 }
 

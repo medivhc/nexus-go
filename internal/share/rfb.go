@@ -24,6 +24,30 @@ import (
 // input through unparsed. Owner (read-write) viewing never uses a
 // filter.
 //
+// The typed-message parser (stTyped) must know every client
+// message noVNC can send, or the session dies on the first one it
+// does not: after ServerInit noVNC advertises Fence, Continuous
+// Updates and QEMU extended keys in SetEncodings, and TigerVNC
+// answers with a ServerFence (type 248) that the viewer must
+// answer with a ClientFence (type 248) before any framebuffer
+// update flows — a filter that only knew types 0/2/3/4/5/6
+// refused the fence reply with "unknown RFB client message type
+// 248", the pump closed the ws 2.1s after open, and the guest sat
+// on a black canvas with 0 server updates (browser round 5,
+// 2026-12-10). Display messages are forwarded (0, 2, 3, 150, 248,
+// 251); input messages (4, 5, 6, 255) and server-control operations
+// (250, XVP shutdown/reboot) are dropped. Anything else still
+// fails closed with an error, as before.
+//
+// The filter is a small handshake state machine fed from both
+// directions: it must see the server's security list to know how
+// long the client's selection is, and the server's SecurityResult
+// to know when ClientInit follows. Only RFB 3.7/3.8 with security
+// types None (1) and VNC-Auth (2) are supported; any other security
+// type fails closed (the connection is refused) rather than letting
+// input through unparsed. Owner (read-write) viewing never uses a
+// filter.
+//
 // Daemon-side auth (I5-E route B round 3): a filter built with
 // NewRFBFilterWithDaemonAuth answers VNC-Auth challenges on the
 // guest's behalf. The server's security list is rewritten to only
@@ -398,6 +422,13 @@ func (f *RFBFilter) process() (RFBOut, error) {
 // enough bytes are buffered. It returns (consumed, emit): emit is
 // empty for a dropped input message. consumed 0 means "need more
 // bytes" — the partial message stays buffered in f.msgBuf.
+//
+// Display messages are forwarded; input messages (KeyEvent,
+// PointerEvent, ClientCutText, QEMU extended key event) and
+// server-control operations (XVP) are dropped. The fence reply
+// (ClientFence, type 248) MUST be forwarded: the server holds
+// framebuffer updates behind it, so dropping it stalls the session
+// exactly as refusing it does (browser round 5).
 func (f *RFBFilter) parseTyped() (int, []byte, error) {
 	f.msgBuf = append(f.msgBuf, f.cpend...)
 	f.cpend = nil
@@ -420,13 +451,39 @@ func (f *RFBFilter) parseTyped() (int, []byte, error) {
 			f.msgNeed = 10
 		case 4: // KeyEvent: 8 bytes
 			f.msgNeed = 8
-		case 5: // PointerEvent: 6 bytes
+		case 5: // PointerEvent: 6 bytes (the extended pointer
+			// event uses the same type and length)
 			f.msgNeed = 6
 		case 6: // ClientCutText: 8 + length
 			if len(f.msgBuf) < 8 {
 				return 0, nil, nil
 			}
 			f.msgNeed = 8 + int(binary.BigEndian.Uint32(f.msgBuf[4:8]))
+		case 150: // EnableContinuousUpdates: 10 bytes
+			f.msgNeed = 10
+		case 248: // ClientFence: 9 + payload length (the length
+			// byte is at offset 8: type + 3 pad + 4 flags + 1
+			// length). Forwarded: the server holds framebuffer
+			// updates behind the fence reply.
+			if len(f.msgBuf) < 9 {
+				return 0, nil, nil
+			}
+			f.msgNeed = 9 + int(f.msgBuf[8])
+		case 250: // XVP: 4 bytes. A server-control operation
+			// (shutdown/reboot/reset): dropped, never forwarded.
+			f.msgNeed = 4
+		case 251: // SetDesktopSize: 8 + 16*numScreens (the
+			// screen count is at offset 6: type + pad + width
+			// + height + count + pad). Forwarded: display size.
+			if len(f.msgBuf) < 7 {
+				return 0, nil, nil
+			}
+			f.msgNeed = 8 + 16*int(f.msgBuf[6])
+		case 255: // QEMU extended key event: 12 bytes. noVNC
+			// sends this instead of a plain KeyEvent once the
+			// server advertises the pseudo-encoding: input,
+			// dropped like any other key event.
+			f.msgNeed = 12
 		default:
 			return 0, nil, fmt.Errorf("share: unknown RFB client message type %d (read-only view refuses unparsable input)", t)
 		}
@@ -439,10 +496,40 @@ func (f *RFBFilter) parseTyped() (int, []byte, error) {
 	need := f.msgNeed
 	f.msgNeed = 0
 	switch f.msgType {
-	case 4, 5, 6:
-		// Input: dropped, never forwarded.
+	case 4, 5, 6, 250, 255:
+		// Input or server-control: dropped, never forwarded.
 		return need, nil, nil
 	default:
 		return need, msg, nil
+	}
+}
+
+// State returns the filter's current handshake state name, for
+// diagnostics (the pump logs it with filter errors — round 5 had
+// zero daemon-side evidence of the failure).
+func (f *RFBFilter) State() string {
+	switch f.state {
+	case stClientVersion:
+		return "client-version"
+	case stServerSecList:
+		return "server-seclist"
+	case stClientSecSel:
+		return "client-secselect"
+	case stServerChallenge:
+		return "server-challenge"
+	case stClientResponse:
+		return "client-response"
+	case stServerSecResult:
+		return "server-secresult"
+	case stClientInit:
+		return "client-init"
+	case stServerInit:
+		return "server-init"
+	case stTyped:
+		return "typed"
+	case stDead:
+		return "dead"
+	default:
+		return "unknown"
 	}
 }
