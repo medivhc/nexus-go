@@ -58,5 +58,12 @@ buf lint         # proto lint (CI runs this before codegen; never skip)
 buf generate     # regenerate gen/ + gen/openapi; must be zero-diff
 ```
 
-Status: scaffold (iteration I1 in progress). See `DESIGN.md` §7 for the
-iteration plan and `../nexus-go-rewrite/BUILD.md` for the live build log.
+## Status
+
+v0.1.0 is released (tag `v0.1.0`, 2026-12-10). Development continues on `main`:
+v0.1.1 fixes what the v0.1.0 acceptance pass found — the console overview's
+topology collision and network-wide service count, the stale "服务未知"
+capability placeholder, the Network page's bare controller error, and the
+control-package test flake that failed the v0.1.0 `build` check. See
+`DESIGN.md` §7 for the iteration plan; the build steps are the "Build"
+section above (there is no separate BUILD.md in this repository).
