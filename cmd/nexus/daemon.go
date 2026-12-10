@@ -1139,6 +1139,16 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 			<-sigCh
 			logger.Println("shutting down")
 			cancel()
+			// A second signal means the graceful shutdown is
+			// stuck (I5-D4, M6: a wedged subsystem once held
+			// shutdown forever and the daemon ignored SIGTERM
+			// until SIGKILL). Exit at once instead of hanging:
+			// saves are atomic renames, so a mid-save exit
+			// loses at most persistThrottle of scrollback —
+			// the same outcome as a SIGKILL.
+			<-sigCh
+			logger.Println("shutting down: second signal received, exiting immediately")
+			os.Exit(1)
 		}()
 	}
 	// R67: an accepted upgrade shuts the daemon down the same way
