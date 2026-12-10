@@ -1157,6 +1157,17 @@ func (w *RosterWatcher) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
+		// Manager-side hygiene (I5-E2, m4): drop addresses
+		// un-re-announced past StaleAddrTTL before the version
+		// snapshot, so a prune bumps the version and the notice
+		// below carries it to members in the same tick. A no-op
+		// prune costs one roster read — the snapshot does the
+		// same — and never writes.
+		if pruned, err := PruneStaleAddrs(w.Store, w.Self, time.Now()); err != nil {
+			w.logf("roster watcher: prune stale addresses failed: %v", err)
+		} else if pruned > 0 {
+			w.logf("roster watcher: pruned %d stale address(es) (un-re-announced past %v)", pruned, StaleAddrTTL)
+		}
 		version, revoked := w.snapshot()
 		if version == lastVersion {
 			continue

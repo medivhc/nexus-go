@@ -475,11 +475,6 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	type attemptResult struct {
-		conn *quicConn
-		qc   *quic.Conn
-		rtt  time.Duration
-	}
 	winCh := make(chan attemptResult, 1)
 	var won atomic.Bool
 
@@ -569,8 +564,9 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		}
 	}
 
-	select {
-	case win := <-winCh:
+	win, kind := awaitDialResult(ctx, winCh, doneCh)
+	switch kind {
+	case dialWon:
 		// Cancel the rest and close any in-flight loser connection
 		// before returning. Loser goroutines still running clean
 		// themselves up (their dial/handshake fails on the cancelled
@@ -586,13 +582,19 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		win.conn.setRTT(win.rtt)
 		t.observeConn("out", win.conn.remotePeer, addrString(win.conn.LocalAddr()), addrString(win.conn.RemoteAddr()), win.conn.via, win.conn.relay, win.rtt, "ok", nil)
 		return win.conn, nil
-	case <-doneCh:
+	case dialAllDone:
 		mu.Lock()
 		defer mu.Unlock()
 		err := fmt.Errorf("transport: dial peer %x: all %d addresses failed: %w", peer, len(addrs), errors.Join(attempts...))
 		t.observeConn("out", peer, "", addrsString(addrs), core.PathDirect, core.PeerID{}, 0, "failed", err)
 		return nil, err
-	case <-ctx.Done():
+	default: // dialCtxDone
+		// The caller gave up: a winner that landed at the same
+		// moment is closed, not returned — the caller has already
+		// given up (same rule as race() in terminal/dialer.go).
+		if win.qc != nil {
+			_ = win.qc.CloseWithError(0, "dial: cancelled")
+		}
 		cancel()
 		mu.Lock()
 		closeInFlight(nil)
@@ -617,6 +619,59 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		}
 		t.observeConn("out", peer, "", addrsString(addrs), core.PathDirect, core.PeerID{}, 0, "failed", err)
 		return nil, err
+	}
+}
+
+// attemptResult is one dial attempt that completed the QUIC handshake
+// and the app-level Handshake exchange.
+type attemptResult struct {
+	conn *quicConn
+	qc   *quic.Conn
+	rtt  time.Duration
+}
+
+// dialWaitKind is what awaitDialResult observed.
+type dialWaitKind int
+
+const (
+	// dialWon: a winning attempt is queued in winCh.
+	dialWon dialWaitKind = iota
+	// dialAllDone: every attempt finished with no winner.
+	dialAllDone
+	// dialCtxDone: the caller's context ended first.
+	dialCtxDone
+)
+
+// awaitDialResult waits for the first winning attempt, for all
+// attempts to finish, or for ctx to end — preferring a queued winner
+// over the all-done signal. The winning goroutine sends on winCh and
+// then returns, so both winCh and doneCh can be ready at once and a
+// plain select would pick at random: taking doneCh there reports
+// "all addresses failed" for a dial that succeeded, and the winner
+// QUIC connection leaks (winCh is buffered, nobody drains it). Same
+// guard as race() in internal/terminal/dialer.go (I5-D4); this is
+// the transport-side instance the wave-D review found unrepaired
+// (M2). On dialCtxDone the queued winner, if any, is returned so the
+// caller can close it — the caller gave up, so it must not be
+// returned as a success.
+func awaitDialResult(ctx context.Context, winCh <-chan attemptResult, doneCh <-chan struct{}) (attemptResult, dialWaitKind) {
+	select {
+	case win := <-winCh:
+		return win, dialWon
+	case <-doneCh:
+		select {
+		case win := <-winCh:
+			return win, dialWon
+		default:
+		}
+		return attemptResult{}, dialAllDone
+	case <-ctx.Done():
+		select {
+		case win := <-winCh:
+			return win, dialCtxDone
+		default:
+		}
+		return attemptResult{}, dialCtxDone
 	}
 }
 

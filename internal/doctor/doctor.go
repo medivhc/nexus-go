@@ -55,6 +55,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -62,6 +63,7 @@ import (
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/platform"
+	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
 
@@ -303,6 +305,7 @@ func (r *Runner) Run(ctx context.Context, emit func(Check)) Report {
 	run(r.checkStartup())
 	run(r.checkTUN())
 	run(r.checkController())
+	run(r.checkRelayCounters())
 	if !r.skipRemote {
 		for _, c := range r.checkPeerDial(ctx, roster) {
 			run(c)
@@ -848,6 +851,45 @@ func controllerVersionOnce(addr string) (bool, string) {
 		return false, "GET /version: no version in response (not mihomo's controller?)"
 	}
 	return true, ""
+}
+
+// checkRelayCounters reports the relay accept/dial counters
+// (I5-E2, m3): the minimal production consumer for AcceptCounts /
+// DialFailureCounts, which previously had no reader outside tests
+// (the recorders — relay.RecordAccept / RecordDialFailure — were
+// production, the snapshots were not). The counters are cumulative
+// since the daemon started, so the check always passes: a past
+// transient failure must not warn forever. The numbers are the
+// point — a storm's drain rate and failure reasons in `nexus
+// doctor` output instead of only in log greps.
+func (r *Runner) checkRelayCounters() Check {
+	const name = "relay-counters"
+	accepts := relay.AcceptCounts()
+	dialFails := relay.DialFailureCounts()
+	if len(accepts) == 0 && len(dialFails) == 0 {
+		return Check{Name: name, Status: StatusPass,
+			Detail: "no relay accept or dial activity recorded yet (counters start at zero per process)"}
+	}
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("accepts: %s; dial failures: %s", formatCounts(accepts), formatCounts(dialFails))}
+}
+
+// formatCounts renders a per-reason counter map as "k=v, k=v" with
+// sorted keys, or "none" when empty.
+func formatCounts(m map[string]uint64) string {
+	if len(m) == 0 {
+		return "none"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(m))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // checkPeerDial dials every online roster peer (except ourselves) through

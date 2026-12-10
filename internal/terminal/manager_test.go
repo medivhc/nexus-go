@@ -516,13 +516,12 @@ func TestJournalReplaysAfterCrash(t *testing.T) {
 	if err := m2.Load(); err != nil {
 		t.Fatal(err)
 	}
-	// Load's rebirth is async: the test must not close m2 before it
-	// registers its pump, or Close collects no handle, waits for no
-	// pump, and returns while the rebirth is still spawning — its
-	// pump then writes to the journal after the test's TempDir is
-	// gone (the TempDir RemoveAll "directory not empty" flake under
-	// -race -count=10; I5-D4). Wait for the rebirth to register (a
-	// live pump) or to give up (session dead) before asserting.
+	// Load's rebirth is async: Close now waits for in-flight
+	// rebirths (bounded, I5-E2 m6), so closing m2 here no longer
+	// returns while the rebirth is still spawning. The wait below
+	// stays as a promptness aid — it lets the test assert on the
+	// rebirth's outcome without paying Close's whole wait budget
+	// when the spawn is slow.
 	waitFor(t, 10*time.Second, func() bool {
 		m2.mu.Lock()
 		n := m2.pumpCount

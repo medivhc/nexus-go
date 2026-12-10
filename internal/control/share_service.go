@@ -289,11 +289,32 @@ func (s *ShareService) resolveAnywhere(ctx context.Context, token string, allowF
 // errors. A plain NotFound ("not here") still does not win: when the
 // origin is merely unreachable the answer stays Unavailable, never a
 // false NotFound — the 95886f1 rule.
+//
+// The check is sentinel-based, never a substring of the error text
+// (I5-E2, m10): in-process the chain still carries the sentinel
+// (connect.Error unwraps to it), so errors.Is decides. Across the
+// wire connect-go preserves only the code and the message text, not
+// the chain — a decoded *connect.Error wraps a fresh error holding
+// the message — so a remote answer is recognised by
+// FailedPrecondition plus the sentinel's exact whole message.
+// Matching the whole message (not a substring) is what keeps an
+// unrelated FailedPrecondition that happens to contain the phrase
+// from being misread as evidence about the share.
 func isDefinitiveUnusable(err error) bool {
-	if err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if err == nil {
 		return false
 	}
-	return strings.Contains(err.Error(), "known but unusable")
+	if errors.Is(err, share.ErrKnownUnusable) {
+		return true
+	}
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		return false
+	}
+	var cerr *connect.Error
+	if !errors.As(err, &cerr) {
+		return false
+	}
+	return cerr.Message() == share.ErrKnownUnusable.Error()
 }
 
 // mapResolveError maps a resolve error for a follow-up call

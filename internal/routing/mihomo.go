@@ -104,7 +104,17 @@ type EntryConfig struct {
 	// the authority and fills this in before rendering.
 	InternalDNS int
 	// ExternalController is the mihomo external-controller listen
-	// address ("" disables it). Default 127.0.0.1:9090.
+	// address. "" disables it: no external-controller line is
+	// rendered, no /version probe runs, and ControllerStatus()
+	// reports nil (not configured). This is the one field where
+	// empty means "off", not "use the default" — withDefaults
+	// preserves an explicit "" instead of restoring 127.0.0.1:9090
+	// (I5-E2, m11: the old withDefaults made "" mean the default,
+	// so the controller could not be disabled through NewEntry at
+	// all, and the nil branch of ControllerStatus() was dead code).
+	// Callers that want the default pass DefaultEntryConfig(),
+	// which sets 127.0.0.1:9090; a bare EntryConfig{} disables the
+	// controller.
 	ExternalController string
 	// UpstreamSOCKS5 is the optional upstream SOCKS5 proxy used for
 	// public UDP via SOCKS5 UDP ASSOCIATE (R111) and for via rules
@@ -173,9 +183,11 @@ func (c EntryConfig) withDefaults() EntryConfig {
 	if c.InternalSOCKS != 0 {
 		d.InternalSOCKS = c.InternalSOCKS
 	}
-	if c.ExternalController != "" {
-		d.ExternalController = c.ExternalController
-	}
+	// ExternalController is the exception to "zero means default":
+	// "" disables the controller (see the field comment), so it is
+	// copied verbatim instead of defaulted. A caller that wants the
+	// default passes DefaultEntryConfig() (or sets the address).
+	d.ExternalController = c.ExternalController
 	if c.UpstreamSOCKS5 != "" {
 		d.UpstreamSOCKS5 = c.UpstreamSOCKS5
 	}
@@ -384,7 +396,9 @@ type Entry struct {
 }
 
 // NewEntry builds an Entry over engine. cfg zero values become the
-// defaults.
+// defaults, except ExternalController: "" disables the controller
+// (see the field comment). Callers that want the default controller
+// start from DefaultEntryConfig().
 func NewEntry(engine *Engine, cfg EntryConfig) *Entry {
 	cfg = cfg.withDefaults()
 	return &Entry{engine: engine, cfg: cfg}
