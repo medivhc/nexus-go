@@ -39,6 +39,17 @@ type sharePump struct {
 }
 
 func newSharePump(sh *share.Share) *sharePump {
+	return newSharePumpAuth(sh, nil)
+}
+
+// newSharePumpAuth is newSharePump with daemon-side VNC-Auth: when
+// password is non-nil and the share is a read-only VNC share, the
+// RFB filter answers the server's challenge itself (I5-E route B
+// round 3, see share.NewRFBFilterWithDaemonAuth). A nil password
+// keeps the plain filter. The CLI OpenShare path keeps the plain
+// pump — only the browser guest proxy arms daemon auth, and only
+// when the daemon hosts the service (guest.go).
+func newSharePumpAuth(sh *share.Share, password []byte) *sharePump {
 	p := &sharePump{sh: sh}
 	if !sh.ReadOnly {
 		return p
@@ -46,7 +57,11 @@ func newSharePump(sh *share.Share) *sharePump {
 	switch sh.Kind {
 	case share.KindTCP:
 		if share.IsVNCService(sh.Target) {
-			p.rfb = share.NewRFBFilter()
+			if password != nil {
+				p.rfb = share.NewRFBFilterWithDaemonAuth(password)
+			} else {
+				p.rfb = share.NewRFBFilter()
+			}
 		} else {
 			p.drop = true
 		}

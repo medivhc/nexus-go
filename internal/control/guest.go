@@ -321,7 +321,7 @@ func (g *GuestHandler) serveVNCWS(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		pump = newSharePump(sh)
+		pump = newSharePumpAuth(sh, g.daemonVNCPassword(sh.Target))
 	} else {
 		// Owner mode: the loopback token gates it.
 		if g.LoopbackToken == nil || subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(g.LoopbackToken())) != 1 {
@@ -350,6 +350,31 @@ func (g *GuestHandler) dialVNCService(ctx context.Context, service string) (io.R
 		return nil, err
 	}
 	return g.Engine.DialService(ctx, service, res.Service.Port, "tcp")
+}
+
+// daemonVNCPassword returns this daemon's VNC password for
+// daemon-side guest auth (I5-E route B round 3), or nil when the
+// filter must stay plain. It is non-nil only when this daemon
+// hosts the service — the password file lives on the hosting
+// machine, so a remote service can never be answered from here —
+// and the local password file reads. Nil is the safe fallback:
+// the plain filter fails closed on VeNCrypt, as before, and the
+// guest simply cannot connect. The password never leaves this
+// daemon: it is only used to compute DES responses inside the
+// filter.
+func (g *GuestHandler) daemonVNCPassword(service string) []byte {
+	if g.Engine == nil {
+		return nil
+	}
+	res, err := g.Engine.Resolve(service)
+	if err != nil || res.Device.PeerID != g.Engine.Self {
+		return nil
+	}
+	pw, err := share.LoadHostVNCPassword()
+	if err != nil {
+		return nil
+	}
+	return pw
 }
 
 // pumpWS copies WebSocket binary messages <-> conn, applying the

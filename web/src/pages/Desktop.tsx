@@ -100,9 +100,22 @@ export function Desktop() {
         // straight to VncAuth and is rejected ("Authentication
         // failure"), so the box never appeared and the owner
         // could never type the real password.
+        //
+        // Guest read-only shares are the exception (I5-E route B
+        // round 3): the daemon answers the VNC-Auth challenge
+        // itself, and the filter discards whatever response the
+        // viewer computes — so the viewer needs a password
+        // configured, or it would prompt for one the guest does
+        // not have. Hand it a dummy non-secret placeholder: it is
+        // not the real password, cannot authenticate on its own,
+        // and never reaches the server. Read-write guest shares
+        // keep `credentials: {}` so the guest can type the real
+        // password in the box (as before).
+        const GUEST_DUMMY_PASSWORD = "nexus-guest";
         rfb = new RFB(el, wsUrl(service, share, token), {
           shared: true,
-          credentials: {},
+          credentials:
+            share && readOnly ? { password: GUEST_DUMMY_PASSWORD } : {},
         });
       } catch (e) {
         // A browser without canvas/WebSocket (or jsdom) cannot run

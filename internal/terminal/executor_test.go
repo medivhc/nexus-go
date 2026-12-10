@@ -280,12 +280,37 @@ func TestPtySessionInteractive(t *testing.T) {
 	default:
 	}
 
-	// 3. Tab completes.
-	mark = len(output())
-	if _, err := h.WriteInput([]byte("ec\t")); err != nil {
+	// 3. Tab completes. The completion target must be a name no
+	// system binary provides: in the CI runner image another
+	// command matches "ec*" (probe 2026-12-10: with a fake
+	// "eclipse" in PATH, "ec\t" only rings the bell), so
+	// completing "ec" is ambiguous there. A shell function with
+	// a unique name is unambiguous in any PATH.
+	if _, err := h.WriteInput([]byte("nxrtb3probe() { :; }; echo NXRTB3-DEF-OK\n")); err != nil {
 		t.Fatalf("write input: %v", err)
 	}
-	waitFor(t, mark, "echo ", 10*time.Second)
+	// The echoed input line contains the marker text, so wait
+	// until it has appeared twice — once as the echo, once as
+	// the command's own output. (Line endings in the pty stream
+	// are bare \r, and bracketed-paste sequences intervene, so
+	// no line-start anchor is stable here.)
+	{
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if strings.Count(output()[mark:], "NXRTB3-DEF-OK") >= 2 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for NXRTB3-DEF-OK output; full output:\n%s", output())
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	mark = len(output())
+	if _, err := h.WriteInput([]byte("nxrtb3prob\t")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	waitFor(t, mark, "nxrtb3probe ", 10*time.Second)
 
 	if _, err := h.WriteInput([]byte("\n")); err != nil {
 		t.Fatalf("write input: %v", err)
