@@ -882,6 +882,88 @@ func TestEntryStartRefusesOccupiedInternalSOCKS(t *testing.T) {
 	}
 }
 
+// nextControllerPort hands out a fresh external-controller port per
+// invocation, for the same reason as nextEntryPorts: mihomo's
+// listeners survive Entry.Stop in-process, so a repeated Start on
+// the same controller port would trip the pre-flight held check.
+// The range (18600+) clears the fixed triples, the nextEntryPorts
+// range (18400+), and the recording-DNS port.
+var controllerPortSeq atomic.Int32
+
+func nextControllerPort() int {
+	return 18600 + int(controllerPortSeq.Add(1)) - 1
+}
+
+// TestEntryControllerOKWhenFree (I5-D6, M7 note): with the
+// controller port free, Start records controller_ok=true — the
+// controller answered /version after Parse.
+func TestEntryControllerOKWhenFree(t *testing.T) {
+	skipUnderRace(t)
+	t.Setenv("HOME", t.TempDir())
+	mixedPort, httpPort, internalSOCKS := nextEntryPorts()
+	controllerPort := nextControllerPort()
+
+	s, self, _ := testStore(t, "svc-box")
+	e := NewEngine(s.Dir(), s, self, nil)
+	entry := NewEntry(e, EntryConfig{
+		MixedPort:          mixedPort,
+		HTTPPort:           httpPort,
+		InternalSOCKS:      internalSOCKS,
+		ExternalController: fmt.Sprintf("127.0.0.1:%d", controllerPort),
+		DNS:                []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
+	})
+	if err := entry.Start(); err != nil {
+		t.Fatalf("Entry.Start: %v", err)
+	}
+	defer entry.Stop()
+	ok, errStr := entry.ControllerStatus()
+	if ok == nil || !*ok {
+		t.Fatalf("ControllerStatus = (%v, %q), want (true, \"\")", ok, errStr)
+	}
+}
+
+// TestEntryControllerDownWhenPortHeld (I5-D6, M7 regression): the M7
+// incident — another process holds 9090, mihomo logs "External
+// controller listen error", and the daemon used to have nowhere to
+// record it. Start must still succeed (the entry is SOCKS5+HTTP
+// only; entry_ok is untouched) and ControllerStatus must report
+// false naming the held port.
+func TestEntryControllerDownWhenPortHeld(t *testing.T) {
+	skipUnderRace(t)
+	t.Setenv("HOME", t.TempDir())
+	mixedPort, httpPort, internalSOCKS := nextEntryPorts()
+	controllerPort := nextControllerPort()
+	squatter, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", controllerPort))
+	if err != nil {
+		t.Fatalf("listen squatter: %v", err)
+	}
+	defer squatter.Close()
+
+	s, self, _ := testStore(t, "svc-box")
+	e := NewEngine(s.Dir(), s, self, nil)
+	entry := NewEntry(e, EntryConfig{
+		MixedPort:          mixedPort,
+		HTTPPort:           httpPort,
+		InternalSOCKS:      internalSOCKS,
+		ExternalController: fmt.Sprintf("127.0.0.1:%d", controllerPort),
+		DNS:                []string{fmt.Sprintf("tcp://127.0.0.1:%d", testDNSPort)},
+	})
+	if err := entry.Start(); err != nil {
+		t.Fatalf("Entry.Start with the controller port held must still succeed (entry_ok is SOCKS5+HTTP only), got: %v", err)
+	}
+	defer entry.Stop()
+	// The entry itself came up: the held controller did not take
+	// it down.
+	waitTCP(t, fmt.Sprintf("127.0.0.1:%d", mixedPort))
+	ok, errStr := entry.ControllerStatus()
+	if ok == nil || *ok {
+		t.Fatalf("ControllerStatus = (%v, %q), want (false, reason naming %d)", ok, errStr, controllerPort)
+	}
+	if !strings.Contains(errStr, fmt.Sprint(controllerPort)) {
+		t.Fatalf("ControllerStatus error = %q, want it to name the held port %d", errStr, controllerPort)
+	}
+}
+
 // startCountingHTTPTarget is startHTTPTarget with an accept counter,
 // so a test can prove a blocked connection never reached the target
 // (not just that the client saw an error).

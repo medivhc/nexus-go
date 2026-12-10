@@ -99,6 +99,12 @@ export interface NetworkInfo {
   controlAddr: string;
   entryOk: boolean;
   entryError: string;
+  // mihomo external-controller start-time status (I5-D6, M7 note):
+  // null when no controller was configured (or a daemon predating
+  // the field); false means it did not answer /version at start.
+  controllerOk: boolean | null;
+  controllerError: string;
+  controllerAddr: string;
   socks5Port: number;
   httpPort: number;
   internalPort: number;

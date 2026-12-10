@@ -89,14 +89,22 @@ type NetworkInfo struct {
 	ControlAddr   string `json:"control_addr"`
 	EntryOK       bool   `json:"entry_ok"`
 	EntryError    string `json:"entry_error,omitempty"`
-	SOCKS5Port    int    `json:"socks5_port"`
-	HTTPPort      int    `json:"http_port"`
-	InternalPort  int    `json:"internal_port"`
-	UpstreamSOCKS string `json:"upstream_socks5,omitempty"`
-	TUNName       string `json:"tun_name,omitempty"`
-	TUNAddr       string `json:"tun_addr,omitempty"`
-	TUNOK         *bool  `json:"tun_ok,omitempty"`
-	TUNError      string `json:"tun_error,omitempty"`
+	// ControllerOK/ControllerError/ControllerAddr are the mihomo
+	// external-controller's start-time status (I5-D6, M7 note),
+	// read from daemon.json like EntryOK. ControllerOK nil means
+	// no controller was configured (or a daemon predating the
+	// field); false means it did not answer /version at start.
+	ControllerOK    *bool  `json:"controller_ok,omitempty"`
+	ControllerError string `json:"controller_error,omitempty"`
+	ControllerAddr  string `json:"controller_addr,omitempty"`
+	SOCKS5Port      int    `json:"socks5_port"`
+	HTTPPort        int    `json:"http_port"`
+	InternalPort    int    `json:"internal_port"`
+	UpstreamSOCKS   string `json:"upstream_socks5,omitempty"`
+	TUNName         string `json:"tun_name,omitempty"`
+	TUNAddr         string `json:"tun_addr,omitempty"`
+	TUNOK           *bool  `json:"tun_ok,omitempty"`
+	TUNError        string `json:"tun_error,omitempty"`
 }
 
 // Config wires the web plane to the daemon. Every function is a thin

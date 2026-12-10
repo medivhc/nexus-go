@@ -51,6 +51,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -301,6 +302,7 @@ func (r *Runner) Run(ctx context.Context, emit func(Check)) Report {
 	run(r.checkListener())
 	run(r.checkStartup())
 	run(r.checkTUN())
+	run(r.checkController())
 	if !r.skipRemote {
 		for _, c := range r.checkPeerDial(ctx, roster) {
 			run(c)
@@ -439,6 +441,19 @@ type daemonStatus struct {
 	StartedAtUnix int64  `json:"started_at_unix"`
 	ListenAddr    string `json:"listen_addr"`
 	ControlAddr   string `json:"control_addr"`
+	// Entry status (遗留 22, I5-D6): the daemon records whether the
+	// unified entry (SOCKS5+HTTP) came up. EntryOK is a plain bool
+	// — a missing field reads false, which is the honest answer
+	// for a daemon predating entry reporting (it cannot claim an
+	// entry it never reported). The external-controller (I5-D6,
+	// M7 note) is separate: ControllerOK is a pointer so "absent"
+	// (a daemon predating controller reporting) reads differently
+	// from false, like TunOK below.
+	EntryOK         bool   `json:"entry_ok"`
+	EntryError      string `json:"entry_error,omitempty"`
+	ControllerOK    *bool  `json:"controller_ok,omitempty"`
+	ControllerError string `json:"controller_error,omitempty"`
+	ControllerAddr  string `json:"controller_addr,omitempty"`
 	// TUN status (R43/R149, I5-B3): the daemon reports its TUN
 	// interface here. TunOK is a pointer so "absent" (a daemon
 	// predating TUN status) reads differently from false.
@@ -744,6 +759,95 @@ func (r *Runner) checkTUN() Check {
 	return Check{Name: name, Status: StatusFail,
 		Detail: fmt.Sprintf("daemon reports TUN up on %s (%s) but no such interface exists", st.TunName, addr),
 		Hint:   "the TUN device is gone while the daemon still runs; restart the daemon to recreate it"}
+}
+
+// checkController verifies the mihomo external-controller (the
+// diagnosis API on 127.0.0.1:9090 by default, I5-D6, M7 note). It
+// mirrors checkTUN: the start-time status in daemon.json
+// (controller_ok, written by the daemon at Start) plus a live
+// probe, so a controller that died after start is caught too.
+// Severity is warn throughout, never fail: the controller is the
+// diagnosis API only — the daemon keeps serving QUIC and the
+// unified entry with it down, exactly as entry_ok stays true when
+// 9090 fails (M7定性). A controller that was never configured
+// passes: there is nothing to check.
+func (r *Runner) checkController() Check {
+	const name = "controller"
+	raw, err := os.ReadFile(filepath.Join(r.homeDir, "daemon.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: "daemon status file daemon.json not found — cannot verify the external-controller (daemon does not appear to be running)",
+				Hint:   "start the daemon so it writes daemon.json and brings up its external-controller"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon status file unreadable: %v", err),
+			Hint:   "check the permissions on daemon.json, or restart the daemon to rewrite it"}
+	}
+	var st daemonStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon.json is malformed: %v", err),
+			Hint:   "delete the stale daemon.json and restart the daemon to rewrite it"}
+	}
+	if st.ControllerAddr == "" {
+		return Check{Name: name, Status: StatusPass,
+			Detail: "external-controller not configured — no diagnosis API to check"}
+	}
+	if st.ControllerOK == nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: "daemon.json has no external-controller status (this daemon predates controller status reporting)",
+			Hint:   "restart the daemon so it reports its external-controller in daemon.json"}
+	}
+	if !*st.ControllerOK {
+		reason := st.ControllerError
+		if reason == "" {
+			reason = "external-controller did not come up (no reason recorded)"
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("external-controller %s is down: %s", st.ControllerAddr, reason),
+			Hint:   "the daemon still serves QUIC and the unified entry without it; restart the daemon, and if the port stays held, find the process holding it (the diagnosis API is unavailable until it is free)"}
+	}
+	// Reported up at start: prove it still answers now. A bare TCP
+	// dial would pass for any squatter, so the probe is the same
+	// /version check the daemon runs at Start: HTTP 200 with a
+	// mihomo version in the body.
+	if ok, why := controllerVersionOnce(st.ControllerAddr); !ok {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon reported the external-controller up at start, but it does not answer now (%s): %s", st.ControllerAddr, why),
+			Hint:   "the diagnosis API died after start; restart the daemon to bring it back"}
+	}
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("external-controller %s answering /version", st.ControllerAddr)}
+}
+
+// controllerVersionOnce GETs the external-controller's /version
+// endpoint once and reports whether it answers as mihomo's
+// controller (HTTP 200 with a "version" field). It mirrors the
+// daemon's start-time probe in internal/routing (mihomo.go);
+// doctor keeps its own copy so it does not import routing — the
+// same reason checkTUN verifies the interface itself instead of
+// asking another package.
+func controllerVersionOnce(addr string) (bool, string) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/version")
+	if err != nil {
+		return false, fmt.Sprintf("GET /version: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Sprintf("GET /version: HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return false, fmt.Sprintf("GET /version: bad JSON: %v", err)
+	}
+	if body.Version == "" {
+		return false, "GET /version: no version in response (not mihomo's controller?)"
+	}
+	return true, ""
 }
 
 // checkPeerDial dials every online roster peer (except ourselves) through

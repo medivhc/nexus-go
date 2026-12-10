@@ -637,6 +637,9 @@ export class ConnectApi implements Api {
       control_addr: string;
       entry_ok: boolean;
       entry_error?: string;
+      controller_ok?: boolean | null;
+      controller_error?: string;
+      controller_addr?: string;
       socks5_port: number;
       http_port: number;
       internal_port: number;
@@ -653,6 +656,9 @@ export class ConnectApi implements Api {
       controlAddr: b.control_addr,
       entryOk: b.entry_ok,
       entryError: b.entry_error ?? "",
+      controllerOk: b.controller_ok ?? null,
+      controllerError: b.controller_error ?? "",
+      controllerAddr: b.controller_addr ?? "",
       socks5Port: b.socks5_port,
       httpPort: b.http_port,
       internalPort: b.internal_port,

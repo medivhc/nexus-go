@@ -175,6 +175,21 @@ func (s *ShareService) resolveAnywhere(ctx context.Context, token string, allowF
 	if sh, err := s.store.Resolve(token); err == nil {
 		return &resolvedShare{share: sh, peer: s.self, device: s.device}, nil
 	}
+	if s.store.KnownUnusable(token) {
+		// This daemon owns the token's share and knows it is dead
+		// (expired, exhausted, or revoked) — no peer can revive
+		// it, so there is nothing to fan out for. A local caller
+		// gets the public NotFound at once, without a fan-out
+		// whose dial failure could mask it (O1, I5-D6). A
+		// remote-marked caller is another daemon's fan-out asking
+		// the origin: it gets the definitive signal
+		// (FailedPrecondition + ErrKnownUnusable), which its
+		// fan-out maps back to NotFound — see isDefinitiveUnusable.
+		if !allowFanout {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, share.ErrKnownUnusable)
+		}
+		return nil, connect.NewError(connect.CodeNotFound, share.ErrNotFound)
+	}
 	if !allowFanout {
 		// A call that already crossed the network (ShareRemoteHeader
 		// set) answers locally only — it never fans out again.
@@ -189,12 +204,18 @@ func (s *ShareService) resolveAnywhere(ctx context.Context, token string, allowF
 	// slow dial into a 5s resolve — and, worse, a transient dial
 	// failure into a false NotFound (observed live 2026-12-10:
 	// a first download failed "unknown or unusable", the retry
-	// worked). So the two failure kinds stay apart: a peer that
-	// answers "no such share" is a NotFound; a peer that cannot
-	// be reached at all is a dial error, and when every peer
-	// fails that way the caller gets Unavailable — retryable —
-	// never a NotFound that claims the share is dead. The
-	// per-peer budget is 30s, matching terminal.DialTimeout: a
+	// worked). So the failure kinds stay apart, three ways:
+	// a peer that answers "no such share" is a NotFound ("not
+	// here"); a peer that cannot be reached at all is a dial
+	// error; and a peer that definitively owns the share and
+	// reports it unusable (isDefinitiveUnusable) is evidence
+	// about the share itself. When every peer fails to answer
+	// at all the caller gets Unavailable — retryable — never a
+	// NotFound that claims the share is dead. But a definitive
+	// "dead at the origin" outranks every dial error: a stale
+	// member's unreachable dial must not re-label an exhausted
+	// share as "could not reach any peer" (O1, I5-D6).
+	// The per-peer budget is 30s, matching terminal.DialTimeout: a
 	// cold QUIC dial to a NAT'd peer needs the relay-negotiation
 	// budget, and a 5s cap turned cold starts into false
 	// Unavailable (observed live 2026-12-10, right after a
@@ -224,6 +245,7 @@ func (s *ShareService) resolveAnywhere(ctx context.Context, token string, allowF
 		}(peer)
 	}
 	var dialErr error
+	sawDefinitive := false
 	for range peers {
 		r := <-ch
 		if r.resp != nil {
@@ -231,6 +253,13 @@ func (s *ShareService) resolveAnywhere(ctx context.Context, token string, allowF
 				peer: r.peer, device: r.resp.GetOriginDevice(),
 				remote: true, remoteResolve: r.resp,
 			}, nil
+		}
+		// A peer that definitively owns the share and reports it
+		// unusable outranks every dial error (O1): the share is
+		// dead at its origin, whatever a stale member's dial did.
+		if isDefinitiveUnusable(r.err) {
+			sawDefinitive = true
+			continue
 		}
 		// A peer answering NotFound means "not here" — keep
 		// looking. Anything else means "could not be reached":
@@ -242,11 +271,45 @@ func (s *ShareService) resolveAnywhere(ctx context.Context, token string, allowF
 			}
 		}
 	}
+	if sawDefinitive {
+		return nil, connect.NewError(connect.CodeNotFound, share.ErrNotFound)
+	}
 	if dialErr != nil {
 		return nil, connect.NewError(connect.CodeUnavailable,
 			fmt.Errorf("share: could not reach any peer to resolve the share: %w", dialErr))
 	}
 	return nil, connect.NewError(connect.CodeNotFound, share.ErrNotFound)
+}
+
+// isDefinitiveUnusable reports whether a peer's resolve error is the
+// origin's "this share is known but unusable" answer (O1, I5-D6):
+// FailedPrecondition carrying share.ErrKnownUnusable. It is the only
+// non-NotFound answer that is evidence about the share itself rather
+// than about reachability, so the fan-out prefers it over dial
+// errors. A plain NotFound ("not here") still does not win: when the
+// origin is merely unreachable the answer stays Unavailable, never a
+// false NotFound — the 95886f1 rule.
+func isDefinitiveUnusable(err error) bool {
+	if err == nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		return false
+	}
+	return strings.Contains(err.Error(), "known but unusable")
+}
+
+// mapResolveError maps a resolve error for a follow-up call
+// (ListShareFiles / FetchShareFileChunk / OpenShare) back to the
+// public contract: a definitive-unusable answer from the origin is
+// NotFound to the guest, never FailedPrecondition. Only ResolveShare
+// itself passes the definitive signal through — its caller is the
+// peer fan-out, which understands it. In practice this bites only in
+// the resolve→use race (a share exhausting between the guest's
+// resolve and its follow-up call); the guest's own resolveAnywhere
+// never returns a definitive error to its callers.
+func mapResolveError(err error) error {
+	if isDefinitiveUnusable(err) {
+		return connect.NewError(connect.CodeNotFound, share.ErrNotFound)
+	}
+	return err
 }
 
 func (s *ShareService) rosterPeers() ([]core.PeerID, error) {
@@ -381,7 +444,7 @@ func (s *ShareService) DiscoverDesktop(ctx context.Context, req *connect.Request
 func (s *ShareService) ListShareFiles(ctx context.Context, req *connect.Request[nexusv1.ListShareFilesRequest]) (*connect.Response[nexusv1.ListShareFilesResponse], error) {
 	res, err := s.resolveAnywhere(ctx, req.Msg.Token, !isRemoteShareCall(req.Header()))
 	if err != nil {
-		return nil, err
+		return nil, mapResolveError(err)
 	}
 	if res.remote {
 		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -413,7 +476,7 @@ func (s *ShareService) ListShareFiles(ctx context.Context, req *connect.Request[
 func (s *ShareService) FetchShareFileChunk(ctx context.Context, req *connect.Request[nexusv1.FetchShareFileChunkRequest]) (*connect.Response[nexusv1.FetchShareFileChunkResponse], error) {
 	res, err := s.resolveAnywhere(ctx, req.Msg.Token, !isRemoteShareCall(req.Header()))
 	if err != nil {
-		return nil, err
+		return nil, mapResolveError(err)
 	}
 	if res.remote {
 		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -470,7 +533,7 @@ func (s *ShareService) OpenShare(ctx context.Context, stream *connect.BidiStream
 	}
 	res, err := s.resolveAnywhere(ctx, token, !isRemoteShareCall(stream.RequestHeader()))
 	if err != nil {
-		return err
+		return mapResolveError(err)
 	}
 	var sh *share.Share
 	if res.remote {

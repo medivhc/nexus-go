@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -579,7 +581,7 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 			t.Fatalf("emitted[%d] != report.Checks[%d]", i, i)
 		}
 	}
-	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "recovery", "listener", "startup", "tun", "peer-dial/xc", "clock"}
+	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "recovery", "listener", "startup", "tun", "controller", "peer-dial/xc", "clock"}
 	if len(report.Checks) != len(wantOrder) {
 		t.Fatalf("got %d checks, want %d: %v", len(report.Checks), len(wantOrder), report.Checks)
 	}
@@ -591,14 +593,15 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 	// state-dir passes (TempDir), identity/roster/root-key pass,
 	// recovery passes (public-only root: not a managing device),
 	// listener warns (no daemon.json), startup warns (no daemon.json),
-	// tun warns (no daemon.json), peer-dial passes, clock passes.
-	if report.Passed != 7 || report.Warned != 3 || report.Failed != 0 {
-		t.Fatalf("counts = %d/%d/%d, want 7/3/0", report.Passed, report.Warned, report.Failed)
+	// tun warns (no daemon.json), controller warns (no daemon.json),
+	// peer-dial passes, clock passes.
+	if report.Passed != 7 || report.Warned != 4 || report.Failed != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 7/4/0", report.Passed, report.Warned, report.Failed)
 	}
 	if report.HasFailure() {
 		t.Fatal("HasFailure true, want false")
 	}
-	if report.Summary != "7 passed, 3 warning, 0 failed" {
+	if report.Summary != "7 passed, 4 warning, 0 failed" {
 		t.Fatalf("summary = %q", report.Summary)
 	}
 }
@@ -863,6 +866,130 @@ func TestTUNCheck(t *testing.T) {
 		c := findCheck(t, report.Checks, "tun")
 		if c.Status != StatusWarn {
 			t.Fatalf("tun = %+v, want warn list-error", c)
+		}
+	})
+}
+
+// TestControllerCheck (I5-D6, M7 note): the external-controller
+// check reads daemon.json's controller_ok (start-time status) and
+// live-probes /version, so a controller that died after start is
+// caught too. Severity is warn throughout — the controller is the
+// diagnosis API only; the daemon keeps serving QUIC and the entry
+// with it down.
+func TestControllerCheck(t *testing.T) {
+	id, priv := testIdentity(t)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	rootPub := ed25519.PublicKey(pub)
+	store := &fakeStore{selfID: id, selfPriv: priv, root: identity.RootKey{Public: rootPub}, roster: []core.Device{}}
+	newRunner := func(t *testing.T, home string) *Runner {
+		t.Helper()
+		r, err := NewRunner(Options{
+			HomeDir: home, Store: store, Transport: nil,
+			Now: func() time.Time { return time.Date(2026, 12, 9, 0, 30, 0, 0, time.UTC) },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	writeDaemonJSON := func(t *testing.T, home, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "daemon.json"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// versionServer answers /version the way mihomo's controller
+	// does; its addr (host:port, no scheme) goes into daemon.json.
+	versionServer := func(t *testing.T, body string) (addr string) {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/version" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return strings.TrimPrefix(srv.URL, "http://")
+	}
+	deadAddr := func(t *testing.T) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		ln.Close()
+		return addr
+	}
+
+	t.Run("no daemon.json warns", func(t *testing.T) {
+		r := newRunner(t, t.TempDir())
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "controller")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "does not appear to be running") {
+			t.Fatalf("controller = %+v, want warn daemon-not-running", c)
+		}
+	})
+
+	t.Run("no controller configured passes", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433"}`)
+		r := newRunner(t, home)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "controller")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "not configured") {
+			t.Fatalf("controller = %+v, want pass not-configured", c)
+		}
+	})
+
+	t.Run("controller_ok false warns with the recorded reason", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, `{"pid":1,"listen_addr":":4433","controller_ok":false,"controller_error":"external-controller 127.0.0.1:9090 already in use: bind: address already in use","controller_addr":"127.0.0.1:9090"}`)
+		r := newRunner(t, home)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "controller")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "already in use") {
+			t.Fatalf("controller = %+v, want warn with the recorded reason", c)
+		}
+		if c.Hint == "" {
+			t.Fatalf("controller = %+v, want a hint", c)
+		}
+	})
+
+	t.Run("controller_ok true with a live controller passes", func(t *testing.T) {
+		home := t.TempDir()
+		addr := versionServer(t, `{"version":"Meta v1.19.34"}`)
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":":4433","controller_ok":true,"controller_addr":%q}`, addr))
+		r := newRunner(t, home)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "controller")
+		if c.Status != StatusPass || !strings.Contains(c.Detail, "answering /version") {
+			t.Fatalf("controller = %+v, want pass answering-/version", c)
+		}
+	})
+
+	t.Run("controller_ok true but the controller is gone warns", func(t *testing.T) {
+		home := t.TempDir()
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":":4433","controller_ok":true,"controller_addr":%q}`, deadAddr(t)))
+		r := newRunner(t, home)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "controller")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "does not answer now") {
+			t.Fatalf("controller = %+v, want warn dead-after-start", c)
+		}
+	})
+
+	t.Run("controller_ok true but a squatter answers without a version warns", func(t *testing.T) {
+		home := t.TempDir()
+		addr := versionServer(t, `{}`)
+		writeDaemonJSON(t, home, fmt.Sprintf(`{"pid":1,"listen_addr":":4433","controller_ok":true,"controller_addr":%q}`, addr))
+		r := newRunner(t, home)
+		report, _ := runAll(t, r)
+		c := findCheck(t, report.Checks, "controller")
+		if c.Status != StatusWarn || !strings.Contains(c.Detail, "does not answer now") {
+			t.Fatalf("controller = %+v, want warn: a bare TCP listener is not mihomo's controller", c)
 		}
 	})
 }
