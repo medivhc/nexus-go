@@ -33,13 +33,37 @@ import (
 // the command itself timed out — that is a result, not an error).
 type TerminalService struct {
 	m *terminal.Manager
+
+	// attaches is the live AttachStream registry (I5-E, route B):
+	// attach_id -> entry. SendInput keys on it, so input and output
+	// are two RPCs on one attach instead of one bidi stream. The
+	// registry lives on the handler (one instance serves both the
+	// loopback listener and the QUIC 0x01 bridge), so an attach
+	// opened on either path takes input from either.
+	attachMu sync.Mutex
+	attaches map[string]*attachEntry
+}
+
+// attachEntry is one live AttachStream: the Manager subscription plus
+// the cancel that ends its output stream. brokenErr, when set, is the
+// input-delivery failure that broke the attach: AttachStream returns
+// it as Unavailable so the client re-attaches instead of typing
+// into a void.
+type attachEntry struct {
+	sub       *terminal.Subscription
+	sessionID string
+	readOnly  bool
+	cancel    context.CancelFunc
+
+	brokenMu  sync.Mutex
+	brokenErr error
 }
 
 // NewTerminalService builds the handler M3 registers. The signature is
 // frozen by the I2 task brief: NewTerminalService(m *terminal.Manager)
 // nexusv1connect.TerminalServiceHandler.
 func NewTerminalService(m *terminal.Manager) nexusv1connect.TerminalServiceHandler {
-	return &TerminalService{m: m}
+	return &TerminalService{m: m, attaches: make(map[string]*attachEntry)}
 }
 
 func (s *TerminalService) OpenSession(ctx context.Context, req *connect.Request[nexusv1.OpenSessionRequest]) (*connect.Response[nexusv1.OpenSessionResponse], error) {
@@ -50,43 +74,52 @@ func (s *TerminalService) OpenSession(ctx context.Context, req *connect.Request[
 	return connect.NewResponse(&nexusv1.OpenSessionResponse{SessionId: id}), nil
 }
 
-// Attach streams a session both ways. The first request must carry the
-// session ID; later requests carry stdin bytes and/or a resize. Output
-// is the session's scrollback replay first (from the start), then live
+// AttachStream opens a server-streaming attach: one request names the
+// session (plus device, read-only, attach_id, size), and the server
+// streams the scrollback replay first (from the start), then live
 // output — so a client that attaches late still sees the screen
-// (R06). The stream ends when the client disconnects or the session's
-// process exits; the session keeps running on a detach (detach, not
-// kill). A client half-closing its request stream (stdin EOF) only
-// stops input: output keeps flowing until the session ends.
-func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream[nexusv1.AttachRequest, nexusv1.AttachResponse]) error {
-	// The first message names the session. A client that sends stdin
-	// before naming a session gets InvalidArgument instead of a
-	// stream attached to nothing.
-	first, err := stream.Receive()
-	if err != nil {
-		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach needs a first message with session_id: %w", err))
+// (R06). The stream ends when the client disconnects, the session's
+// process exits, or input delivery breaks the attach (SendInput
+// failure: the client sees Unavailable and re-attaches). A client
+// that only ever calls SendInput without an AttachStream gets
+// NotFound; the session keeps running on a detach (detach, not
+// kill). Each attached client is isolated (R08): its own Manager
+// subscription, its own backpressure queue, its own attach_id.
+//
+// Note the call itself returns only once the server sends its
+// first message: connect-go flushes response headers on the first
+// Send, so attaching to a session that prints nothing yet (a bare
+// `sleep`, a waiting `read`) leaves the client's AttachStream call
+// blocked until the first output byte — the same property
+// ExecStream has. Input typed meanwhile is not lost: the CLI's
+// stdin pump and the console's push-queue both start after the
+// call returns, and the terminal/queue buffers the keystrokes
+// until then.
+func (s *TerminalService) AttachStream(ctx context.Context, req *connect.Request[nexusv1.AttachStreamRequest], stream *connect.ServerStream[nexusv1.AttachStreamResponse]) error {
+	if req.Msg.SessionId == "" {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach-stream needs a session_id"))
 	}
-	if first.SessionId == "" {
-		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach needs a session_id"))
+	if req.Msg.AttachId == "" {
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach-stream needs an attach_id"))
 	}
 	// Device (I5 C1, R73 terminal shares): empty means this device;
 	// a remote device attaches through the Manager's remote ref
 	// (re-dial on drop, same as `nexus run <device>`).
 	var sub *terminal.Subscription
-	if first.Device == "" || core.NodeID(first.Device) == s.m.SelfName {
-		sub, err = s.m.Attach(ctx, first.SessionId, 0)
+	var err error
+	if req.Msg.Device == "" || core.NodeID(req.Msg.Device) == s.m.SelfName {
+		sub, err = s.m.Attach(ctx, req.Msg.SessionId, 0)
 	} else {
-		sub, err = s.m.AttachRemote(ctx, core.NodeID(first.Device), first.SessionId, 0)
+		sub, err = s.m.AttachRemote(ctx, core.NodeID(req.Msg.Device), req.Msg.SessionId, 0)
 	}
 	if err != nil {
 		return mapTerminalError(err)
 	}
-	defer sub.Close()
 	// Read-only (I5 C1, R73): a guest watches but never types. The
-	// input pump below skips stdin/resize entirely, and the
+	// SendInput handler drops read-only input at the door, and the
 	// subscription itself refuses input too, so no path can deliver
 	// a keystroke into the session.
-	if first.ReadOnly {
+	if req.Msg.ReadOnly {
 		sub.SendInput = func([]byte) error {
 			return fmt.Errorf("terminal: read-only attach (share guest): input is dropped")
 		}
@@ -94,55 +127,46 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 			return fmt.Errorf("terminal: read-only attach (share guest): resize is dropped")
 		}
 	}
-
-	// Input pump: stdin/resize frames from the client to the session.
-	// It ends when the client closes the stream; the handler does
-	// NOT return then — stdin EOF only stops input (like ssh: the
-	// remote side keeps running and its output still arrives). The
-	// handler returns when the session ends (sub.C closes) or the
-	// stream itself ends (ctx done). Returning on input EOF would
-	// lose a fast command's output: a client with piped stdin
-	// half-closes at once, before the command has printed.
-	//
-	// A SendInput error is NOT swallowed: a full input queue (or a
-	// pump that has already ended) means the bytes are lost, and the
-	// client must learn that — the pump reports it on inputErr and
-	// the handler returns, closing the attach stream, so the client
-	// sees the disconnect and can re-attach instead of typing into
-	// a void. (Resize errors stay swallowed: a lost resize is
-	// cosmetic, and closing the stream over it would be worse.)
-	inputErr := make(chan error, 1)
-	go func() {
-		for {
-			msg, err := stream.Receive()
-			if err != nil {
-				return
-			}
-			// Read-only attaches drop input at the door: stdin
-			// and resize frames are read and discarded, never
-			// delivered (the subscription refuses them too).
-			if first.ReadOnly {
-				continue
-			}
-			if len(msg.Stdin) > 0 {
-				if err := sub.SendInput(msg.Stdin); err != nil {
-					select {
-					case inputErr <- err:
-					default:
-					}
-					return
-				}
-			}
-			if msg.Cols > 0 && msg.Rows > 0 {
-				_ = sub.Resize(int(msg.Cols), int(msg.Rows))
-			}
-		}
+	// The attach's own cancel: SendInput breaks the attach through
+	// it (delivery failure), and the RPC ctx cancels it on client
+	// disconnect. The output loop below distinguishes the two via
+	// entry.brokenErr.
+	sctx, cancel := context.WithCancel(ctx)
+	entry := &attachEntry{
+		sub:       sub,
+		sessionID: req.Msg.SessionId,
+		readOnly:  req.Msg.ReadOnly,
+		cancel:    cancel,
+	}
+	s.attachMu.Lock()
+	if _, dup := s.attaches[req.Msg.AttachId]; dup {
+		s.attachMu.Unlock()
+		cancel()
+		sub.Close()
+		return connect.NewError(connect.CodeAlreadyExists, fmt.Errorf("terminal: attach_id %q is already in use", req.Msg.AttachId))
+	}
+	s.attaches[req.Msg.AttachId] = entry
+	s.attachMu.Unlock()
+	defer func() {
+		s.attachMu.Lock()
+		delete(s.attaches, req.Msg.AttachId)
+		s.attachMu.Unlock()
+		sub.Close()
 	}()
+	// The old bidi Attach ignored the first message's size (it only
+	// applied cols/rows from later frames). The split carries the
+	// size in the one request, so apply it here: the console's
+	// 120x30 actually takes effect instead of the session starting
+	// at the Manager's 80x24 until the first resize. A resize error
+	// stays swallowed: a lost resize is cosmetic.
+	if req.Msg.Cols > 0 && req.Msg.Rows > 0 {
+		_ = sub.Resize(int(req.Msg.Cols), int(req.Msg.Rows))
+	}
 
 	// Output pump: replay first, then live, in order. A send error
 	// means the client went away; the handler returns and detaches.
 	send := func(streamName string, data []byte) error {
-		return stream.Send(&nexusv1.AttachResponse{Data: data, Stream: streamName})
+		return stream.Send(&nexusv1.AttachStreamResponse{Data: data, Stream: streamName})
 	}
 	for _, c := range sub.Replay {
 		if err := send(c.Stream, c.Data); err != nil {
@@ -151,14 +175,18 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 	}
 	for {
 		select {
-		case <-ctx.Done():
+		case <-sctx.Done():
+			// Client disconnect (brokenErr unset) ends the attach
+			// quietly; a broken attach reports Unavailable so the
+			// client re-attaches instead of believing its
+			// keystrokes arrived.
+			entry.brokenMu.Lock()
+			berr := entry.brokenErr
+			entry.brokenMu.Unlock()
+			if berr != nil {
+				return connect.NewError(connect.CodeUnavailable, fmt.Errorf("terminal: attach input was not delivered: %w", berr))
+			}
 			return nil
-		case err := <-inputErr:
-			// Input could not be delivered (queue full, or the
-			// pump ended): end the attach so the client sees the
-			// disconnect and re-attaches, instead of believing
-			// its keystrokes arrived.
-			return connect.NewError(connect.CodeUnavailable, fmt.Errorf("terminal: attach input was not delivered: %w", err))
 		case c, ok := <-sub.C:
 			if !ok {
 				return nil
@@ -168,6 +196,59 @@ func (s *TerminalService) Attach(ctx context.Context, stream *connect.BidiStream
 			}
 		}
 	}
+}
+
+// SendInput delivers stdin bytes and/or a resize to a live attach,
+// keyed by attach_id. Unknown attach -> NotFound (the client
+// re-attaches; the output stream is already gone or going). A
+// session_id mismatch is InvalidArgument: the caller mixed up two
+// attaches. Read-only attaches drop input at the door (the call
+// succeeds — a guest typing is not an error, the bytes just never
+// reach the session), mirroring the old bidi pump's `continue`.
+func (s *TerminalService) SendInput(ctx context.Context, req *connect.Request[nexusv1.SendInputRequest]) (*connect.Response[nexusv1.SendInputResponse], error) {
+	if req.Msg.AttachId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: send-input needs an attach_id"))
+	}
+	s.attachMu.Lock()
+	entry, ok := s.attaches[req.Msg.AttachId]
+	s.attachMu.Unlock()
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("terminal: unknown attach %q (re-attach)", req.Msg.AttachId))
+	}
+	if req.Msg.SessionId != "" && req.Msg.SessionId != entry.sessionID {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach %q is for session %q, not %q", req.Msg.AttachId, entry.sessionID, req.Msg.SessionId))
+	}
+	if entry.readOnly {
+		return connect.NewResponse(&nexusv1.SendInputResponse{}), nil
+	}
+	if len(req.Msg.Stdin) > 0 {
+		// A SendInput error is NOT swallowed: a full input queue
+		// (or a pump that has already ended) means the bytes are
+		// lost, and the client must learn that — break the attach
+		// so the output stream ends with Unavailable and the
+		// client re-attaches, instead of typing into a void.
+		// (Resize errors stay swallowed: a lost resize is
+		// cosmetic, and closing the stream over it would be worse.)
+		if err := entry.sub.SendInput(req.Msg.Stdin); err != nil {
+			s.breakAttach(entry, err)
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("terminal: attach input was not delivered: %w", err))
+		}
+	}
+	if req.Msg.Cols > 0 && req.Msg.Rows > 0 {
+		_ = entry.sub.Resize(int(req.Msg.Cols), int(req.Msg.Rows))
+	}
+	return connect.NewResponse(&nexusv1.SendInputResponse{}), nil
+}
+
+// breakAttach marks an attach broken and ends its output stream:
+// the AttachStream loop reports the error as Unavailable.
+func (s *TerminalService) breakAttach(entry *attachEntry, err error) {
+	entry.brokenMu.Lock()
+	if entry.brokenErr == nil {
+		entry.brokenErr = err
+	}
+	entry.brokenMu.Unlock()
+	entry.cancel()
 }
 
 // Exec runs one command and returns the structured result (R09/R19):

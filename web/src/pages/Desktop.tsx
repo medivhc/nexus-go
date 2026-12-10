@@ -10,10 +10,12 @@
 // Routes (not in the sidebar — a desktop is opened from a service
 // or a share, never browsed to):
 //   #/desktop?share=<token>&service=<name>   guest, via a share
-//   #/desktop?service=<name>&token=<loopback> owner, via the token
-// The loopback token also rides on the page URL (?token=) when the
-// console was opened by `nexus ui`, and is read from there as a
-// fallback.
+//   #/desktop?service=<name>                 owner, via the token
+// The owner token comes from the ApiClient's in-memory loopback
+// token (api.loopbackToken()), never from the page URL: the app
+// strips ?token= at startup (R32), so window.location.search is
+// empty by the time any page reads it, and the hash token below is
+// only a fallback for hand-made direct links.
 import { useEffect, useRef, useState } from "react";
 import RFB from "@novnc/novnc";
 import { useApi } from "../api/context.js";
@@ -51,7 +53,12 @@ export function Desktop() {
   const [viewOnly, setViewOnly] = useState(true);
 
   useEffect(() => {
-    const { share, service, token } = desktopQuery();
+    // Owner token: the ApiClient's in-memory loopback token first
+    // (the only reliable source — the app strips ?token= at
+    // startup, R32), the URL token only as a fallback for
+    // hand-made direct links.
+    const { share, service } = desktopQuery();
+    const token = api.loopbackToken() ?? desktopQuery().token;
     if (!service) {
       setError("缺少 service 参数：从服务页的“在浏览器中打开”进入，或用分享链接。");
       setStatus("未连接");
@@ -87,9 +94,15 @@ export function Desktop() {
       el.innerHTML = "";
       let rfb: RFB;
       try {
+        // No password here on purpose (route B, I5-E): noVNC only
+        // fires `credentialsrequired` — the page's password box —
+        // when the password is undefined. An empty password goes
+        // straight to VncAuth and is rejected ("Authentication
+        // failure"), so the box never appeared and the owner
+        // could never type the real password.
         rfb = new RFB(el, wsUrl(service, share, token), {
           shared: true,
-          credentials: { password: "" },
+          credentials: {},
         });
       } catch (e) {
         // A browser without canvas/WebSocket (or jsdom) cannot run

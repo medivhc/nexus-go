@@ -1374,10 +1374,11 @@
         ]
       }
     },
-    "/nexus.v1.TerminalService/Attach": {
+    "/nexus.v1.TerminalService/AttachStream": {
       "post": {
-        "summary": "Attach streams a session both ways: client stdin / resize in,\nsession output out. Each attached client is isolated (R08).",
-        "operationId": "TerminalService_Attach",
+        "summary": "AttachStream opens a server-streaming attach: the client sends\none request (session, device, read_only, attach_id, size) and\nthe server replays scrollback first, then live output, until\nthe session ends or the client disconnects. Input travels on\nSendInput, keyed by the same attach_id.",
+        "description": "The split exists because the browser's fetch transport cannot\nsend a streaming request body (connect-web 1.7.0: \"The fetch\nAPI does not support streaming request bodies\"), so the old\nbidi Attach could never establish from the console (route B,\nI5-E: the request never left the browser). The CLI uses the\nsame two RPCs (G03: one control-plane API for CLI/Web/agent/\ndoctor) — the old bidi Attach is gone, not kept alongside.",
+        "operationId": "TerminalService_AttachStream",
         "responses": {
           "200": {
             "description": "A successful response.(streaming responses)",
@@ -1385,13 +1386,13 @@
               "type": "object",
               "properties": {
                 "result": {
-                  "$ref": "#/definitions/v1AttachResponse"
+                  "$ref": "#/definitions/v1AttachStreamResponse"
                 },
                 "error": {
                   "$ref": "#/definitions/rpcStatus"
                 }
               },
-              "title": "Stream result of v1AttachResponse"
+              "title": "Stream result of v1AttachStreamResponse"
             }
           },
           "default": {
@@ -1404,11 +1405,10 @@
         "parameters": [
           {
             "name": "body",
-            "description": " (streaming inputs)",
             "in": "body",
             "required": true,
             "schema": {
-              "$ref": "#/definitions/v1AttachRequest"
+              "$ref": "#/definitions/v1AttachStreamRequest"
             }
           }
         ],
@@ -1617,6 +1617,39 @@
             "required": true,
             "schema": {
               "$ref": "#/definitions/v1ResizeRequest"
+            }
+          }
+        ],
+        "tags": [
+          "TerminalService"
+        ]
+      }
+    },
+    "/nexus.v1.TerminalService/SendInput": {
+      "post": {
+        "summary": "SendInput delivers stdin bytes and/or a resize to a live\nattach, keyed by attach_id. Unknown attach -\u003e NotFound\n(re-attach); a delivery failure -\u003e Unavailable, and the server\nalso ends the output stream, so the client re-attaches instead\nof typing into a void. Read-only attaches drop input at the\ndoor (same as the old bidi pump): the call succeeds, the bytes\nnever reach the session.",
+        "operationId": "TerminalService_SendInput",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1SendInputResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1SendInputRequest"
             }
           }
         ],
@@ -1939,15 +1972,23 @@
         }
       }
     },
-    "v1AttachRequest": {
+    "v1AttachStreamRequest": {
       "type": "object",
       "properties": {
         "sessionId": {
           "type": "string"
         },
-        "stdin": {
+        "device": {
           "type": "string",
-          "format": "byte"
+          "description": "device names the owning device (I5 C1, terminal shares): empty\nmeans this device; a remote device attaches through this\ndaemon's terminal Manager (remote ref, re-dial on drop, same as\n`nexus run \u003cdevice\u003e`). Unknown device -\u003e NotFound."
+        },
+        "readOnly": {
+          "type": "boolean",
+          "description": "read_only attaches without input (I5 C1, R73 terminal shares):\nSendInput frames and resizes are ignored server-side, so a guest\ncan watch but never type. It does not change what the session\nshows."
+        },
+        "attachId": {
+          "type": "string",
+          "description": "attach_id is client-generated, unique per attach: SendInput keys\non it. The server never invents one — the client must know it\nbefore the first input, and the output stream carries no ID."
         },
         "cols": {
           "type": "integer",
@@ -1956,18 +1997,10 @@
         "rows": {
           "type": "integer",
           "format": "int32"
-        },
-        "device": {
-          "type": "string",
-          "description": "device names the owning device (I5 C1, terminal shares): empty\nmeans this device; a remote device attaches through this\ndaemon's terminal Manager (remote ref, re-dial on drop, same as\n`nexus run \u003cdevice\u003e`). Unknown device -\u003e NotFound."
-        },
-        "readOnly": {
-          "type": "boolean",
-          "description": "read_only attaches without input (I5 C1, R73 terminal shares):\nstdin frames and resizes are ignored server-side, so a guest\ncan watch but never type. It does not change what the session\nshows."
         }
       }
     },
-    "v1AttachResponse": {
+    "v1AttachStreamResponse": {
       "type": "object",
       "properties": {
         "data": {
@@ -1978,7 +2011,8 @@
           "type": "string",
           "title": "stdout | stderr"
         }
-      }
+      },
+      "description": "AttachStreamResponse mirrors AttachResponse field-for-field (same\nnumbers): a separate message so AttachStream does not reuse a\nresponse type (buf lint RPC_REQUEST_RESPONSE_UNIQUE), and so the\nname matches the RPC (RPC_RESPONSE_STANDARD_NAME). The old bidi\nAttach and its AttachResponse are gone (route B, I5-E)."
     },
     "v1CancelTaskRequest": {
       "type": "object",
@@ -3224,6 +3258,33 @@
           "$ref": "#/definitions/v1CheckEvent"
         }
       }
+    },
+    "v1SendInputRequest": {
+      "type": "object",
+      "properties": {
+        "attachId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "session_id echoes the attach's session, for logging and for\ncatching a client that mixed up two attaches: empty means \"do\nnot check\", a mismatch is InvalidArgument."
+        },
+        "stdin": {
+          "type": "string",
+          "format": "byte"
+        },
+        "cols": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "rows": {
+          "type": "integer",
+          "format": "int32"
+        }
+      }
+    },
+    "v1SendInputResponse": {
+      "type": "object"
     },
     "v1Service": {
       "type": "object",

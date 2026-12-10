@@ -1242,6 +1242,12 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// syncer persists a received config, so the poll is a no-op
 	// there (a version that is not newer is skipped).
 	go applyConnConfigPoller(ctx, dir, pool, logger, connConfigLog)
+	// Relay prober (I5-E, route B): ListRelays/ListPaths read the
+	// probe cache but nothing ever filled it (Probe was only called
+	// by tests), so the network page's relay pool showed "未探测"
+	// forever. The prober sweeps the pool every 20s (under the 30s
+	// cache TTL) so real RTTs stay fresh; it stops with the daemon.
+	pool.StartProbing(ctx)
 	if _, err := store.Root(); err != nil {
 		channel := &relay.ControlChannel{
 			Transport: adapted,
