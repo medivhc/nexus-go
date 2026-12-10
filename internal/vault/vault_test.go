@@ -439,6 +439,85 @@ func TestSyncerPushesOnPut(t *testing.T) {
 	}
 }
 
+// TestPushSecretPushesPeersConcurrently (I5-D2, M-1): a slow peer must
+// not stall the push to a fast peer — the round's wall time is the
+// slowest peer's, not the sum. One peer blocks 500ms in DialPeer;
+// the round must finish well under 1000ms and both peers must still
+// receive the secret.
+func TestPushSecretPushesPeersConcurrently(t *testing.T) {
+	ctx := context.Background()
+	local, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowRemote, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastRemote, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Put(ctx, "pushed", []byte("push-value")); err != nil {
+		t.Fatal(err)
+	}
+	store, self, _ := newTwoDeviceStore(t, t.TempDir(), "local-dev", "slow-dev")
+	// Second peer: add a fast device to the same roster.
+	root, err := store.Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastID, _, err := identity.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastDev := core.Device{
+		PeerID:  fastID,
+		Name:    core.NodeID("fast-dev"),
+		Addrs:   []netip.AddrPort{netip.MustParseAddrPort("10.144.144.10:4433")},
+		Caps:    core.CapabilitySet(relay.DefaultCaps()),
+		Version: relay.Version,
+		Online:  true,
+	}
+	sig, err := identity.SignDevice(root, fastDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddDevice(fastDev, sig); err != nil {
+		t.Fatal(err)
+	}
+	var dials int32
+	syncer := &Syncer{
+		Store: store,
+		Vault: local,
+		Self:  self,
+		DialPeer: func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (RemoteVault, func(), error) {
+			atomic.AddInt32(&dials, 1)
+			if peer == fastID {
+				return fakeRemoteVault{fastRemote}, func() {}, nil
+			}
+			time.Sleep(500 * time.Millisecond)
+			return fakeRemoteVault{slowRemote}, func() {}, nil
+		},
+	}
+	start := time.Now()
+	if err := syncer.PushSecret(ctx, "pushed"); err != nil {
+		t.Fatalf("PushSecret: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
+		t.Fatalf("PushSecret took %v with one 500ms peer, want < 900ms (peers push concurrently)", elapsed)
+	}
+	if atomic.LoadInt32(&dials) != 2 {
+		t.Fatalf("PushSecret dialed %d peers, want 2", dials)
+	}
+	for _, remote := range []Vault{slowRemote, fastRemote} {
+		got, err := remote.Get(ctx, "pushed")
+		if err != nil || string(got) != "push-value" {
+			t.Fatalf("remote Get pushed = %q, %v", got, err)
+		}
+	}
+}
+
 func TestSyncerSurvivesPeerFailure(t *testing.T) {
 	ctx := context.Background()
 	local, err := New(t.TempDir())
