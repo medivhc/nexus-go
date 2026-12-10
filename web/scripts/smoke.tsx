@@ -3,6 +3,7 @@
 // Run: `npm run smoke` (bundles this file with esbuild, runs it in node).
 // Not part of `npm run build`; it lives outside src/ so it never ships.
 import { JSDOM } from "jsdom";
+import { controllerHint } from "../src/components/helpers.js";
 
 const dom = new JSDOM(
   `<!doctype html><html><body><div id="root"></div></body></html>`,
@@ -71,7 +72,40 @@ async function main(): Promise<void> {
     // Questions card (I5 C1, m8 push): the mock's pending question.
     "待回答的问题",
     "是否把这次构建部署到测试节点？",
+    // v0.1.1 M2: the overview counts every published service (P3
+    // ListAllServices), exactly like the service page — the mock has 8.
+    "8 个已发布",
   ]);
+
+  // v0.1.1 M1 regression: every roster device owns its topology node and
+  // no two node boxes (124x36) overlap. The old fixed-name layout fell
+  // back to a circle and stacked rk-e4 on NU-SH-1217 in the live roster;
+  // the mock roster (7 devices) exercises the same path.
+  {
+    const nodes = Array.from(document.querySelectorAll("[data-node]")).map((el) => ({
+      name: el.getAttribute("data-node") ?? "",
+      x: Number(el.getAttribute("data-x")),
+      y: Number(el.getAttribute("data-y")),
+    }));
+    if (nodes.length !== 7) {
+      throw new Error(`[topology] ${nodes.length} nodes, want 7 (${nodes.map((n) => n.name).join(", ")})`);
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const dx = Math.abs(nodes[i].x - nodes[j].x);
+        const dy = Math.abs(nodes[i].y - nodes[j].y);
+        if (dx < 124 && dy < 36) {
+          throw new Error(
+            `[topology] nodes overlap: ${nodes[i].name}(${nodes[i].x},${nodes[i].y}) vs ${nodes[j].name}(${nodes[j].x},${nodes[j].y})`,
+          );
+        }
+      }
+    }
+    if (!nodes.some((n) => n.name === "xc-pc-linux")) {
+      throw new Error("[topology] local device node missing");
+    }
+    console.log("[topology] ok: 7 distinct nodes, no overlap");
+  }
 
   // Sidebar order (M8): Terminal is 5th, per the design draft —
   // Overview, Devices, Services, Paths, Terminal, Rules, Vault.
@@ -107,6 +141,12 @@ async function main(): Promise<void> {
     "离线",
     "本机自检",
   ]);
+  // v0.1.1 m1: capabilities come from the live service registry, so the
+  // stale "服务未知" placeholder is gone and the real counts show.
+  if ((document.body.textContent ?? "").includes("服务未知")) {
+    throw new Error('[devices] stale placeholder "服务未知" still rendered');
+  }
+  expectContains("devices-caps", ["服务 3"]);
 
   window.location.hash = "#/services";
   window.dispatchEvent(new window.Event("hashchange"));
@@ -274,6 +314,21 @@ async function main(): Promise<void> {
     "设备级地址",
     "多端口服务组",
   ]);
+  // v0.1.1 m2: a controller failure must print a next step, not just the
+  // daemon's OS error. The mock's controller is up, so the branch is
+  // checked on the pure helper the page renders.
+  {
+    const hint = controllerHint(
+      "127.0.0.1:9090",
+      "external-controller 127.0.0.1:9090 already in use: listen tcp 127.0.0.1:9090: bind: address already in use",
+    );
+    for (const needle of ["下一步", "9090", "ss -ltnp"]) {
+      if (!hint.includes(needle)) {
+        throw new Error(`[network] controller hint missing ${needle}: ${hint}`);
+      }
+    }
+    console.log("[network] ok: controller failure carries a next step");
+  }
 
   window.location.hash = "#/browser";
   window.dispatchEvent(new window.Event("hashchange"));
