@@ -39,15 +39,20 @@ const MAX_BUFFER = 200 * 1024;
 // stripAnsi removes ANSI escape sequences from pty output before
 // rendering: the <pre> shows them raw otherwise (prompt colours,
 // window-title sequences), and the console has no ANSI parser
-// (I5-E route B round 3). Covers CSI (ESC [ ... letter), OSC
-// (ESC ] ... BEL or ESC \) and bare BEL. A sequence split across
-// two stream chunks can leave a fragment visible; the scrollback
-// replay and ordinary output arrive whole, so this is the
-// cosmetic case, not a parser.
+// (I5-E route B round 3). Covers CSI (ESC [ ... final byte, with
+// parameter and intermediate bytes, e.g. ESC[>4;2m and ESC[1 q),
+// OSC (ESC ] ... BEL or ESC \) and non-CSI escapes with an
+// intermediate byte (e.g. charset switch ESC(B), I5-E route B
+// round 4 / m-RB3-3). Single-byte escapes with no intermediate
+// byte (e.g. ESC c) are not stripped — vanishingly rare in shell
+// output. A sequence split across two stream chunks can leave a
+// fragment visible; the scrollback replay and ordinary output
+// arrive whole, so this is the cosmetic case, not a parser.
 function stripAnsi(text: string): string {
   return text
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+    .replace(/\x1b\[[\x30-\x3F]*[\x20-\x2F]*[\x40-\x7E]/g, "")
+    .replace(/\x1b[\x20-\x2F]+[\x30-\x7E]/g, "")
     .replace(/\x07/g, "");
 }
 
