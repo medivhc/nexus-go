@@ -61,9 +61,15 @@ type Manager struct {
 	livenessTimeoutOverride time.Duration
 	frameTimeoutOverride    time.Duration
 	execGrace               time.Duration
-	dirty                   bool
-	lastSave                time.Time
-	closed                  bool
+	// closeMuTimeout bounds how long Close waits to acquire m.mu
+	// (I5-D4, M6): zero means closeMuTimeoutDefault. A wedged
+	// manager (a goroutine holding m.mu forever, as B1's
+	// AttachRemote self-deadlock did) used to hang Close — and
+	// therefore the daemon's whole SIGTERM shutdown — forever.
+	closeMuTimeout time.Duration
+	dirty          bool
+	lastSave       time.Time
+	closed         bool
 	// closing is set by Close before it kills the sessions: a pump
 	// whose process dies during shutdown must NOT mark its session
 	// dead (see pumpSession) — the next Load rebirths it, and a
@@ -147,6 +153,43 @@ func (m *Manager) resumeGrace() time.Duration {
 		return m.execGrace
 	}
 	return execResumeGrace
+}
+
+// closeMuTimeoutDefault bounds how long Close waits to acquire m.mu
+// (I5-D4, M6). Basis: every legitimate m.mu hold in this package is
+// a map/flag update or a bounded snapshot — the longest is Save's
+// scrollback copy, at most MaxSessions (64) x MaxScrollbackBytes
+// (64 KiB), single-digit milliseconds on any machine in the fleet —
+// and no critical section does network I/O. 5s is >100x that worst
+// case, so it never fires spuriously, and it keeps a wedged daemon's
+// SIGTERM shutdown well inside systemd's 90s TimeoutStopSec and
+// Docker's 10s stop grace.
+const closeMuTimeoutDefault = 5 * time.Second
+
+// closeLockTimeout returns the bound Close waits to acquire m.mu.
+func (m *Manager) closeLockTimeout() time.Duration {
+	if m.closeMuTimeout != 0 {
+		return m.closeMuTimeout
+	}
+	return closeMuTimeoutDefault
+}
+
+// lockMuTimeout acquires m.mu, waiting at most d. It reports whether
+// the lock was acquired; on false the caller must NOT touch
+// m.mu-guarded state. Polling TryLock (instead of a goroutine
+// blocked on Lock) leaves no goroutine behind that could acquire
+// the lock after the caller gave up and hold it forever.
+func (m *Manager) lockMuTimeout(d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		if m.mu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // session is one live session: its persisted record plus runtime state.
@@ -751,8 +794,19 @@ func (m *Manager) List() []SessionRecord {
 // Close kills every local session process and saves the records. It is
 // the daemon's graceful-shutdown path; a killed daemon loses at most
 // persistThrottle of scrollback.
+//
+// A wedged manager does not hang Close (I5-D4, M6): if m.mu cannot
+// be acquired within closeLockTimeout, Close logs and returns a
+// wedge error at once, and the daemon proceeds to exit. The
+// sessions are then neither killed nor saved — the same outcome as
+// a SIGKILL, reached via SIGTERM instead of needing one: the
+// process exit closes the pty masters, which hangs the session
+// processes up, and at most persistThrottle of scrollback is lost.
 func (m *Manager) Close() error {
-	m.mu.Lock()
+	if !m.lockMuTimeout(m.closeLockTimeout()) {
+		m.logf("terminal: close: manager lock wedged (could not acquire it within %v); sessions were not killed or saved", m.closeLockTimeout())
+		return fmt.Errorf("terminal: manager is wedged (could not acquire manager lock within %v); sessions were not killed or saved", m.closeLockTimeout())
+	}
 	if m.closed {
 		m.mu.Unlock()
 		return nil

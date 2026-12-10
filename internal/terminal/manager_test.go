@@ -403,7 +403,12 @@ func TestCloseSessionHangup(t *testing.T) {
 		t.Fatal(err)
 	}
 	has58 := func() bool {
-		out, _ := exec.Command("pgrep", "-f", "[s]leep 58").Output()
+		// Anchored: the wrapper `sh -c '...; sleep 58'` forks the
+		// sleep, and the wrapper's own cmdline also contains
+		// "sleep 58" — an unanchored match fires as soon as sh
+		// starts, before the real sleep exists. The readiness
+		// check must wait for the sleep itself.
+		out, _ := exec.Command("pgrep", "-f", "^sleep 58").Output()
 		return len(out) > 0
 	}
 	waitFor(t, 10*time.Second, has58)
@@ -426,7 +431,11 @@ func TestCloseSessionHangup(t *testing.T) {
 		t.Fatal(err)
 	}
 	has57 := func() bool {
-		out, _ := exec.Command("pgrep", "-f", "[s]leep 57").Output()
+		// Anchored, same reason as has58: an unanchored match fires
+		// on the wrapper sh before it runs `trap "" HUP`, so the
+		// hangup can kill sh before the trap is set and the sleep
+		// never spawns — the exact NU run-3 failure (0.58s).
+		out, _ := exec.Command("pgrep", "-f", "^sleep 57").Output()
 		return len(out) > 0
 	}
 	waitFor(t, 10*time.Second, has57)
@@ -507,6 +516,20 @@ func TestJournalReplaysAfterCrash(t *testing.T) {
 	if err := m2.Load(); err != nil {
 		t.Fatal(err)
 	}
+	// Load's rebirth is async: the test must not close m2 before it
+	// registers its pump, or Close collects no handle, waits for no
+	// pump, and returns while the rebirth is still spawning — its
+	// pump then writes to the journal after the test's TempDir is
+	// gone (the TempDir RemoveAll "directory not empty" flake under
+	// -race -count=10; I5-D4). Wait for the rebirth to register (a
+	// live pump) or to give up (session dead) before asserting.
+	waitFor(t, 10*time.Second, func() bool {
+		m2.mu.Lock()
+		n := m2.pumpCount
+		m2.mu.Unlock()
+		s := sessionByID(m2, id)
+		return n > 0 || (s != nil && s.isDead())
+	})
 	found := false
 	for _, rec := range m2.List() {
 		if rec.ID != id {

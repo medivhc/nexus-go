@@ -27,6 +27,14 @@ func (m *Manager) openTerminalStream(ctx context.Context, dev core.Device) (Conn
 	if err != nil {
 		return nil, nil, err
 	}
+	if conn == nil {
+		// Last line of defence (I5-D4): Dial must never return
+		// (nil, nil), but if any dial path ever does, fail the
+		// exchange instead of panicking on conn.OpenStream below
+		// and taking the daemon's terminal RPC handler — and the
+		// daemon — down with it.
+		return nil, nil, fmt.Errorf("terminal: dial to %q returned no connection and no error", dev.Name)
+	}
 	stream, err := conn.OpenStream(0x02)
 	if err != nil {
 		_ = conn.Close()
