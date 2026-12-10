@@ -379,8 +379,19 @@ func (g *GuestHandler) daemonVNCPassword(service string) []byte {
 
 // pumpWS copies WebSocket binary messages <-> conn, applying the
 // pump's read-only filter. It returns when either side ends.
+// pumpWS pumps a browser websocket against a VNC service conn
+// through the read-only filter. Either pump goroutine can write
+// to either sink (one filter feed can produce output in both
+// directions, see share.RFBOut); the two writes go through
+// pump.forward, which serialises them on the pump's wmu. It
+// returns on ctx.Done or the first error; the caller then closes
+// ws and conn, which unblocks both goroutines' Reads. A forward
+// still in flight at return races the ws close the same way the
+// downstream goroutine's ws.Write already did (coder's writeMu
+// serialises the two writers; a Write racing Close fails cleanly).
 func (g *GuestHandler) pumpWS(ctx context.Context, ws *websocket.Conn, conn io.ReadWriteCloser, pump *sharePump) {
 	errCh := make(chan error, 2)
+	sendWS := func(b []byte) error { return ws.Write(ctx, websocket.MessageBinary, b) }
 	go func() {
 		for {
 			_, msg, err := ws.Read(ctx)
@@ -393,10 +404,7 @@ func (g *GuestHandler) pumpWS(ctx context.Context, ws *websocket.Conn, conn io.R
 				errCh <- ferr
 				return
 			}
-			if len(out) == 0 {
-				continue
-			}
-			if _, werr := conn.Write(out); werr != nil {
+			if werr := pump.forward(out, conn, sendWS); werr != nil {
 				errCh <- werr
 				return
 			}
@@ -412,11 +420,9 @@ func (g *GuestHandler) pumpWS(ctx context.Context, ws *websocket.Conn, conn io.R
 					errCh <- ferr
 					return
 				}
-				if len(out) > 0 {
-					if werr := ws.Write(ctx, websocket.MessageBinary, out); werr != nil {
-						errCh <- werr
-						return
-					}
+				if werr := pump.forward(out, conn, sendWS); werr != nil {
+					errCh <- werr
+					return
 				}
 			}
 			if err != nil {

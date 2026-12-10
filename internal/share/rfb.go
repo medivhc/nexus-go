@@ -39,7 +39,16 @@ import (
 // A filter is used by one connection only and is not safe for
 // concurrent use: the pump calls Client and Server from its two
 // pump goroutines, so the caller serialises them with a mutex (the
-// pump in internal/control owns that lock).
+// pump in internal/control owns that lock). Either call can return
+// output in both directions (see RFBOut): the server can batch
+// SecurityResult and ServerInit into one read, so a Client feed
+// that advances the state machine flushes server bytes, and a
+// pipelining client can leave a selection for a Server feed to
+// flush. The caller must forward both halves of every return;
+// dropping one side stalls the peer silently (observed 2026-12-10:
+// ServerInit flushed by a Client feed and dropped, noVNC stuck on
+// "connecting" while the server waited for the framebuffer update
+// request).
 type RFBFilter struct {
 	// state is the handshake state; stTyped means the filter is
 	// active on client messages.
@@ -107,40 +116,41 @@ func NewRFBFilterWithDaemonAuth(password []byte) *RFBFilter {
 	return f
 }
 
-// Client feeds client->server bytes and returns the bytes safe to
-// forward (possibly empty while a message is buffered, possibly
-// shorter than the input when input messages were dropped).
-func (f *RFBFilter) Client(p []byte) ([]byte, error) {
+// Client feeds client->server bytes and returns the bytes to
+// forward in both directions (see RFBOut): normally only the
+// ToServer half is non-empty, but a feed that advances the state
+// machine can also flush buffered server bytes into ToClient.
+func (f *RFBFilter) Client(p []byte) (RFBOut, error) {
 	f.cpend = append(f.cpend, p...)
-	out, err := f.process()
-	if err != nil {
-		return nil, err
-	}
-	return out.client, nil
+	return f.process()
 }
 
-// Server feeds server->client bytes and returns the bytes safe to
-// forward.
-func (f *RFBFilter) Server(p []byte) ([]byte, error) {
+// Server feeds server->client bytes and returns the bytes to
+// forward in both directions (see RFBOut): normally only the
+// ToClient half is non-empty, but a feed that advances the state
+// machine can also flush buffered client bytes into ToServer.
+func (f *RFBFilter) Server(p []byte) (RFBOut, error) {
 	f.spend = append(f.spend, p...)
-	out, err := f.process()
-	if err != nil {
-		return nil, err
-	}
-	return out.server, nil
+	return f.process()
 }
 
-type rfbOut struct {
-	client []byte
-	server []byte
+// RFBOut is the two directions of output from one filter feed.
+// Callers must forward both halves: dropping either side stalls
+// the peer silently instead of failing closed.
+type RFBOut struct {
+	// ToServer is forwarded to the VNC server.
+	ToServer []byte
+	// ToClient is forwarded to the viewer.
+	ToClient []byte
 }
 
 // process advances the state machine as far as the buffered bytes
 // allow. It loops because one feed can complete several states
 // (a pipelining client) — but RFB is lockstep in practice, so the
-// loop normally runs once.
-func (f *RFBFilter) process() (rfbOut, error) {
-	var out rfbOut
+// loop normally runs once. It returns the output produced so far,
+// in both directions; the caller forwards both halves.
+func (f *RFBFilter) process() (RFBOut, error) {
+	var out RFBOut
 	for {
 		progress := false
 		switch f.state {
@@ -156,7 +166,7 @@ func (f *RFBFilter) process() (rfbOut, error) {
 			// server bytes as they arrive; the state still only
 			// advances on the client's version.
 			if len(f.spend) > 0 {
-				out.server = append(out.server, f.spend...)
+				out.ToClient = append(out.ToClient, f.spend...)
 				f.spend = nil
 				progress = true
 			}
@@ -176,7 +186,7 @@ func (f *RFBFilter) process() (rfbOut, error) {
 			default:
 				return out, fmt.Errorf("%w: RFB 3.%c", ErrUnsupportedSecurity, ver[10])
 			}
-			out.client = append(out.client, f.cpend[:12]...)
+			out.ToServer = append(out.ToServer, f.cpend[:12]...)
 			f.cpend = f.cpend[12:]
 			f.state = stServerSecList
 			progress = true
@@ -194,7 +204,7 @@ func (f *RFBFilter) process() (rfbOut, error) {
 						return out, fmt.Errorf("%w: server offers security type %d", ErrUnsupportedSecurity, t)
 					}
 				}
-				out.server = append(out.server, f.spend[:4]...)
+				out.ToClient = append(out.ToClient, f.spend[:4]...)
 				f.spend = f.spend[4:]
 				f.state = stClientSecSel
 				progress = true
@@ -223,10 +233,10 @@ func (f *RFBFilter) process() (rfbOut, error) {
 					if len(kept) == 0 {
 						return out, fmt.Errorf("%w: server offers no enforceable security type", ErrUnsupportedSecurity)
 					}
-					out.server = append(out.server, byte(len(kept)))
-					out.server = append(out.server, kept...)
+					out.ToClient = append(out.ToClient, byte(len(kept)))
+					out.ToClient = append(out.ToClient, kept...)
 				} else {
-					out.server = append(out.server, f.spend[:1+f.secCount]...)
+					out.ToClient = append(out.ToClient, f.spend[:1+f.secCount]...)
 				}
 				f.spend = f.spend[1+f.secCount:]
 				f.state = stClientSecSel
@@ -237,7 +247,7 @@ func (f *RFBFilter) process() (rfbOut, error) {
 				return out, nil
 			}
 			f.secType = f.cpend[0]
-			out.client = append(out.client, f.cpend[0])
+			out.ToServer = append(out.ToServer, f.cpend[0])
 			f.cpend = f.cpend[1:]
 			switch f.secType {
 			case 1:
@@ -268,9 +278,9 @@ func (f *RFBFilter) process() (rfbOut, error) {
 					return out, fmt.Errorf("share: cannot mint VNC challenge: %w", err)
 				}
 				f.authResp = resp
-				out.server = append(out.server, fake...)
+				out.ToClient = append(out.ToClient, fake...)
 			} else {
-				out.server = append(out.server, f.spend[:16]...)
+				out.ToClient = append(out.ToClient, f.spend[:16]...)
 			}
 			f.spend = f.spend[16:]
 			f.state = stClientResponse
@@ -282,10 +292,10 @@ func (f *RFBFilter) process() (rfbOut, error) {
 			if f.authPassword != nil {
 				// Discard the guest's response (computed from
 				// the dummy password) and emit the real one.
-				out.client = append(out.client, f.authResp...)
+				out.ToServer = append(out.ToServer, f.authResp...)
 				f.authResp = nil
 			} else {
-				out.client = append(out.client, f.cpend[:16]...)
+				out.ToServer = append(out.ToServer, f.cpend[:16]...)
 			}
 			f.cpend = f.cpend[16:]
 			f.state = stServerSecResult
@@ -294,7 +304,7 @@ func (f *RFBFilter) process() (rfbOut, error) {
 			if len(f.spend) < 4 {
 				return out, nil
 			}
-			out.server = append(out.server, f.spend[:4]...)
+			out.ToClient = append(out.ToClient, f.spend[:4]...)
 			ok := binary.BigEndian.Uint32(f.spend[:4]) == 0
 			f.spend = f.spend[4:]
 			if ok {
@@ -307,7 +317,7 @@ func (f *RFBFilter) process() (rfbOut, error) {
 			if len(f.cpend) < 1 {
 				return out, nil
 			}
-			out.client = append(out.client, f.cpend[0])
+			out.ToServer = append(out.ToServer, f.cpend[0])
 			f.cpend = f.cpend[1:]
 			f.state = stServerInit
 			f.initName = -1
@@ -319,14 +329,14 @@ func (f *RFBFilter) process() (rfbOut, error) {
 					return out, nil
 				}
 				f.initName = int(binary.BigEndian.Uint32(f.spend[24:28]))
-				out.server = append(out.server, f.spend[:28]...)
+				out.ToClient = append(out.ToClient, f.spend[:28]...)
 				f.spend = f.spend[28:]
 				progress = true
 			} else {
 				if len(f.spend) < f.initName {
 					return out, nil
 				}
-				out.server = append(out.server, f.spend[:f.initName]...)
+				out.ToClient = append(out.ToClient, f.spend[:f.initName]...)
 				f.spend = f.spend[f.initName:]
 				f.state = stTyped
 				progress = true
@@ -334,7 +344,7 @@ func (f *RFBFilter) process() (rfbOut, error) {
 		case stTyped:
 			// Server bytes pass through untouched.
 			if len(f.spend) > 0 {
-				out.server = append(out.server, f.spend...)
+				out.ToClient = append(out.ToClient, f.spend...)
 				f.spend = nil
 				progress = true
 			}
@@ -350,17 +360,17 @@ func (f *RFBFilter) process() (rfbOut, error) {
 				if consumed == 0 {
 					return out, nil // need more bytes for this message
 				}
-				out.client = append(out.client, emit...)
+				out.ToServer = append(out.ToServer, emit...)
 				progress = true
 			}
 		case stDead:
 			if len(f.cpend) > 0 {
-				out.client = append(out.client, f.cpend...)
+				out.ToServer = append(out.ToServer, f.cpend...)
 				f.cpend = nil
 				progress = true
 			}
 			if len(f.spend) > 0 {
-				out.server = append(out.server, f.spend...)
+				out.ToClient = append(out.ToClient, f.spend...)
 				f.spend = nil
 				progress = true
 			}

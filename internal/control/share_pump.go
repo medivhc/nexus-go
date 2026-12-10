@@ -29,10 +29,16 @@ import (
 //
 // The RFB filter is fed from both directions and is not safe for
 // concurrent use, so filterUp/filterDown serialise on p.mu — the
-// two pump directions call them from different goroutines.
+// two pump directions call them from different goroutines. One
+// filter feed can produce output in both directions (see
+// share.RFBOut), so either pump goroutine can write to either
+// sink; those writes serialise on wmu (see forward). wmu is never
+// held while acquiring p.mu, and stopDown's conn.Close unblocks
+// any write holding wmu, so the two locks cannot deadlock.
 type sharePump struct {
 	sh   *share.Share
 	mu   sync.Mutex
+	wmu  sync.Mutex
 	rfb  *share.RFBFilter
 	http *httpReadOnlyFilter
 	drop bool // read-only non-VNC TCP: drop all upstream bytes
@@ -71,28 +77,60 @@ func newSharePumpAuth(sh *share.Share, password []byte) *sharePump {
 	return p
 }
 
-func (p *sharePump) filterUp(b []byte) ([]byte, error) {
+// filterUp feeds upstream bytes through the filter and returns
+// the output in both directions (see share.RFBOut). The caller
+// must forward both halves.
+func (p *sharePump) filterUp(b []byte) (share.RFBOut, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.drop {
-		return nil, nil
+		return share.RFBOut{}, nil
 	}
 	if p.rfb != nil {
 		return p.rfb.Client(b)
 	}
 	if p.http != nil {
-		return p.http.Feed(b)
+		out, err := p.http.Feed(b)
+		if err != nil {
+			return share.RFBOut{}, err
+		}
+		return share.RFBOut{ToServer: out}, nil
 	}
-	return b, nil
+	return share.RFBOut{ToServer: b}, nil
 }
 
-func (p *sharePump) filterDown(b []byte) ([]byte, error) {
+// filterDown feeds downstream bytes through the filter and returns
+// the output in both directions (see share.RFBOut). The caller
+// must forward both halves.
+func (p *sharePump) filterDown(b []byte) (share.RFBOut, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.rfb != nil {
 		return p.rfb.Server(b)
 	}
-	return b, nil
+	return share.RFBOut{ToClient: b}, nil
+}
+
+// forward writes one filter result to its two sinks under wmu:
+// ToServer to conn, ToClient via send. Either half may be empty.
+// Both pump goroutines call it, so the two directions cannot
+// interleave writes to the same sink (connect's stream.Send and
+// coder's ws.Write are each serialised internally, but a conn
+// Write racing a stream Send from the other goroutine is not).
+func (p *sharePump) forward(out share.RFBOut, conn io.Writer, send func([]byte) error) error {
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	if len(out.ToServer) > 0 {
+		if _, err := conn.Write(out.ToServer); err != nil {
+			return err
+		}
+	}
+	if len(out.ToClient) > 0 {
+		if err := send(out.ToClient); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // run pumps a local OpenShare bidi stream against a target conn.
@@ -105,27 +143,37 @@ func (p *sharePump) run(ctx context.Context, stream *connect.BidiStream[nexusv1.
 		if err != nil {
 			return err
 		}
-		if len(out) > 0 {
-			if _, err := conn.Write(out); err != nil {
-				return err
-			}
+		if err := p.forward(out, conn, func(b []byte) error {
+			return stream.Send(&nexusv1.OpenShareResponse{Data: b})
+		}); err != nil {
+			return err
 		}
 	}
 	errCh := make(chan error, 2)
-	// downDone closes when the downstream pump (the only
-	// goroutine that calls stream.Send) has exited. run must not
-	// return before that: the handler's return closes the stream,
-	// and a Send still in flight at that point races the close
-	// inside connect's bufio.Writer (M1: DATA RACE under -race).
-	// The upstream pump is not joined — it is blocked in
-	// stream.Receive, which only unblocks when the handler has
-	// returned and connect closes the stream; after that it only
-	// sends on errCh (buffered) and exits, touching no shared
-	// state. Closing conn unblocks the downstream pump's Read.
+	// downDone closes when the downstream pump has exited. run
+	// must not return before that: the handler's return closes the
+	// stream, and a Send still in flight at that point races the
+	// close inside connect's bufio.Writer (M1: DATA RACE under
+	// -race). Both pump goroutines can Send now — one filter feed
+	// can produce output in both directions, so the upstream pump
+	// Sends cross-direction output too; the two Sends serialise
+	// on wmu (see forward), and run drains wmu after stopDown so
+	// no Send is in flight when it returns. The upstream pump is
+	// not joined — it is blocked in stream.Receive, which only
+	// unblocks when the handler has returned and connect closes
+	// the stream; after that it only sends on errCh (buffered)
+	// and exits, touching no shared state. Closing conn unblocks
+	// the downstream pump's Read.
 	downDone := make(chan struct{})
 	stopDown := func() {
 		_ = conn.Close()
 		<-downDone
+		// Drain any write still in flight from the upstream
+		// pump (it can Send cross-direction output): the
+		// handler's return closes the stream right after run
+		// returns, and that close must not race a Send.
+		p.wmu.Lock()
+		p.wmu.Unlock()
 	}
 	// Upstream: CLI stream -> target.
 	go func() {
@@ -140,10 +188,9 @@ func (p *sharePump) run(ctx context.Context, stream *connect.BidiStream[nexusv1.
 				errCh <- ferr
 				return
 			}
-			if len(out) == 0 {
-				continue
-			}
-			if _, werr := conn.Write(out); werr != nil {
+			if werr := p.forward(out, conn, func(b []byte) error {
+				return stream.Send(&nexusv1.OpenShareResponse{Data: b})
+			}); werr != nil {
 				errCh <- werr
 				return
 			}
@@ -161,11 +208,11 @@ func (p *sharePump) run(ctx context.Context, stream *connect.BidiStream[nexusv1.
 					errCh <- ferr
 					return
 				}
-				if len(out) > 0 {
-					if serr := stream.Send(&nexusv1.OpenShareResponse{Data: out}); serr != nil {
-						errCh <- serr
-						return
-					}
+				if serr := p.forward(out, conn, func(b []byte) error {
+					return stream.Send(&nexusv1.OpenShareResponse{Data: b})
+				}); serr != nil {
+					errCh <- serr
+					return
 				}
 			}
 			if err != nil {

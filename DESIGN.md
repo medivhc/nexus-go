@@ -89,6 +89,7 @@ nexus-go/
 | D4 | 身份 = ed25519 PeerID 绑定自签 TLS 证书；入网只认短码；恢复码 + Shamir 分片 | 中心账号登录；WebAuthn 全网通行 | 根密钥丢失 = 全网重建，靠恢复码分片与轮换流程兜底 | 低：身份体系是地基，换代价大 |
 | D5 | 管理控制台 = Vite + TypeScript SPA，connect-es 生成客户端，Tailwind + Liquid Obsidian 设计 token | Go 服务端渲染（htmx/templ）；Tauri 桌面壳 | 前端与后端类型要同步生成；Stitch 出的是设计稿不是实现，复刻有偏差风险，用产品验收（§8）卡 | 中：只换前端实现，不动 API |
 | D6 | Android 与 Go 核心共享：gomobile 导出核心库 | Android 各写一套（Kotlin 直调 daemon）；Flutter | gomobile 维护状态不明，SPK-2 验证；失败则 Android 先只做加入 + 终端（调 daemon 的 Connect API，不嵌核心） | 中：核心接口不变，只换打包方式 |
+| D7 | 只读桌面分享（R78）的 VNC-Auth 由宿主 daemon 代答（I5-E route B round 3）：安全列表重写为 {1,2}、真 challenge 换随机假 challenge、guest 响应丢弃并替换为 daemon 算出的 DES 响应；guest 只持分享 token 与 dummy 口令，真实口令不出 daemon；非宿主 daemon 回落 plain，VeNCrypt 上 fail-closed | guest 直接持 VNC 口令；口令随分享 token 下发 | 代答只在宿主 daemon 上武装（口令文件只在宿主机上）；远程只读分享仍 fail-closed，待 origin 侧武装（后续工作） | 中：只换认证路径，不换分享 token 模型 |
 
 ## 2. 分层与依赖规则（R25）
 
@@ -343,6 +344,7 @@ type Task struct {
 - 栈：Vite + TypeScript + connect-es 生成客户端 + Tailwind；设计 token 取自 Stitch 设计系统“Liquid Obsidian”（`assets/bef9d7e277934fc9879dc32d03c13f8d`）：深色 obsidian 底、磨砂玻璃面板、12 列栅格、边栏 240–260px；Stitch 屏幕是设计稿正本，实现按稿复刻，偏差由产品验收卡（§8）。
 - 页面（与 R163 七大分区一一对应）：总览（拓扑图 + 指标卡 + 快捷操作，首屏已出）、设备、服务、路径、终端、规则、Vault；总览页首屏设计稿：Stitch screen `4eff98cd32974fb18c21cecc37e92e75`。
 - 关键点：所有数据走 M3 的 Connect API（同一套 CLI 用的接口）；实时性用 server streaming（TerminalService/DoctorService 的流）；单卡失败隔离（某卡片加载失败只影响自己）；状态用颜色 + 文字双通道表达；本机离线管理走 `nexus ui` 回环入口（同一套控制台）。
+- 只读桌面分享（R78，见 D7）：guest 的 VNC-Auth 由宿主 daemon 代答，控制台只传分享 token 与 dummy 口令 `nexus-guest`，不接触真实 VNC 口令；桌面页的密码框只用于 owner 直连。RFB 过滤器只认 None(1)/VNC-Auth(2)，握手按 RFB 3.7/3.8 走；一个 filter feed 可能双向产出，pump 必须转发双向输出（I5-E route B round 4）。
 - 并行边界：只依赖 M3 的 proto 契约 + 设计系统；与后端实现零耦合，可与 M1–M9 并行开发（用 mock server 先行）。
 - 验收：产品验收 agent 按设计稿逐屏核对（§8）；同一操作在控制台与 CLI 上结果一致；离线本机 `nexus ui` 可打开同一套控制台。
 

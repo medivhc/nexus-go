@@ -238,36 +238,36 @@ func TestRFBFilterHandshakeAndDrop(t *testing.T) {
 	f := NewRFBFilter()
 	// Client version.
 	out, err := f.Client([]byte("RFB 003.008\n"))
-	if err != nil || string(out) != "RFB 003.008\n" {
-		t.Fatalf("version: out=%q err=%v", out, err)
+	if err != nil || string(out.ToServer) != "RFB 003.008\n" {
+		t.Fatalf("version: out=%q err=%v", out.ToServer, err)
 	}
 	// Server security list: 1 type, None.
 	out, err = f.Server([]byte{0x01, 0x01})
-	if err != nil || !bytes.Equal(out, []byte{0x01, 0x01}) {
-		t.Fatalf("seclist: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToClient, []byte{0x01, 0x01}) {
+		t.Fatalf("seclist: out=%x err=%v", out.ToClient, err)
 	}
 	// Client selects None.
 	out, err = f.Client([]byte{0x01})
-	if err != nil || !bytes.Equal(out, []byte{0x01}) {
-		t.Fatalf("select: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToServer, []byte{0x01}) {
+		t.Fatalf("select: out=%x err=%v", out.ToServer, err)
 	}
 	// Server SecurityResult OK.
 	out, err = f.Server([]byte{0x00, 0x00, 0x00, 0x00})
-	if err != nil || !bytes.Equal(out, []byte{0x00, 0x00, 0x00, 0x00}) {
-		t.Fatalf("secresult: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToClient, []byte{0x00, 0x00, 0x00, 0x00}) {
+		t.Fatalf("secresult: out=%x err=%v", out.ToClient, err)
 	}
 	// ClientInit (shared).
 	out, err = f.Client([]byte{0x01})
-	if err != nil || !bytes.Equal(out, []byte{0x01}) {
-		t.Fatalf("clientinit: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToServer, []byte{0x01}) {
+		t.Fatalf("clientinit: out=%x err=%v", out.ToServer, err)
 	}
 	// ServerInit: 24 fixed + 4-byte name len + name.
 	init := make([]byte, 28)
 	binary.BigEndian.PutUint32(init[24:28], 4)
 	init = append(init, []byte("test")...)
 	out, err = f.Server(init)
-	if err != nil || !bytes.Equal(out, init) {
-		t.Fatalf("serverinit: out len=%d err=%v", len(out), err)
+	if err != nil || !bytes.Equal(out.ToClient, init) {
+		t.Fatalf("serverinit: out len=%d err=%v", len(out.ToClient), err)
 	}
 	// Typed messages in one chunk: SetPixelFormat (20) + SetEncodings
 	// (4+4) + FramebufferUpdateRequest (10) + KeyEvent (8, DROP) +
@@ -291,13 +291,13 @@ func TestRFBFilterHandshakeAndDrop(t *testing.T) {
 	}
 	want := append(append([]byte{}, make([]byte, 20)...), enc...)
 	want = append(want, fbur...)
-	if !bytes.Equal(out, want) {
-		t.Fatalf("typed forwarded = %d bytes, want %d (allowed only)", len(out), len(want))
+	if !bytes.Equal(out.ToServer, want) {
+		t.Fatalf("typed forwarded = %d bytes, want %d (allowed only)", len(out.ToServer), len(want))
 	}
 	// Server bytes in typed state pass through.
 	out, err = f.Server([]byte{0x00, 0x01, 0x02, 0x03})
-	if err != nil || !bytes.Equal(out, []byte{0x00, 0x01, 0x02, 0x03}) {
-		t.Fatalf("server typed: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToClient, []byte{0x00, 0x01, 0x02, 0x03}) {
+		t.Fatalf("server typed: out=%x err=%v", out.ToClient, err)
 	}
 }
 
@@ -311,37 +311,37 @@ func TestRFBFilterServerSpeaksFirst(t *testing.T) {
 	f := NewRFBFilter()
 	// The server's banner arrives first, before any client bytes.
 	out, err := f.Server([]byte("RFB 003.008\n"))
-	if err != nil || string(out) != "RFB 003.008\n" {
-		t.Fatalf("server banner held: out=%q err=%v (deadlocks a real client)", out, err)
+	if err != nil || string(out.ToClient) != "RFB 003.008\n" {
+		t.Fatalf("server banner held: out=%q err=%v (deadlocks a real client)", out.ToClient, err)
 	}
 	// Now the client's version flows, and the handshake proceeds.
 	out, err = f.Client([]byte("RFB 003.008\n"))
-	if err != nil || string(out) != "RFB 003.008\n" {
-		t.Fatalf("client version: out=%q err=%v", out, err)
+	if err != nil || string(out.ToServer) != "RFB 003.008\n" {
+		t.Fatalf("client version: out=%q err=%v", out.ToServer, err)
 	}
 	out, err = f.Server([]byte{0x01, 0x02})
-	if err != nil || !bytes.Equal(out, []byte{0x01, 0x02}) {
-		t.Fatalf("seclist: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToClient, []byte{0x01, 0x02}) {
+		t.Fatalf("seclist: out=%x err=%v", out.ToClient, err)
 	}
 	// VNC-Auth selected: the challenge flows, the response flows,
 	// the result flows — the whole auth handshake, server-first.
 	out, err = f.Client([]byte{0x02})
-	if err != nil || !bytes.Equal(out, []byte{0x02}) {
-		t.Fatalf("select auth: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToServer, []byte{0x02}) {
+		t.Fatalf("select auth: out=%x err=%v", out.ToServer, err)
 	}
 	challenge := make([]byte, 16)
 	out, err = f.Server(challenge)
-	if err != nil || !bytes.Equal(out, challenge) {
-		t.Fatalf("challenge: out len=%d err=%v", len(out), err)
+	if err != nil || !bytes.Equal(out.ToClient, challenge) {
+		t.Fatalf("challenge: out len=%d err=%v", len(out.ToClient), err)
 	}
 	response := make([]byte, 16)
 	out, err = f.Client(response)
-	if err != nil || !bytes.Equal(out, response) {
-		t.Fatalf("response: out len=%d err=%v", len(out), err)
+	if err != nil || !bytes.Equal(out.ToServer, response) {
+		t.Fatalf("response: out len=%d err=%v", len(out.ToServer), err)
 	}
 	out, err = f.Server([]byte{0x00, 0x00, 0x00, 0x00})
-	if err != nil || !bytes.Equal(out, []byte{0x00, 0x00, 0x00, 0x00}) {
-		t.Fatalf("secresult: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToClient, []byte{0x00, 0x00, 0x00, 0x00}) {
+		t.Fatalf("secresult: out=%x err=%v", out.ToClient, err)
 	}
 }
 
@@ -349,12 +349,6 @@ func TestRFBFilterSplitChunks(t *testing.T) {
 	f := NewRFBFilter()
 	// Feed the whole handshake + one KeyEvent one byte at a time;
 	// the result must match the unfragmented run.
-	var clientStream []byte
-	clientStream = append(clientStream, []byte("RFB 003.008\n")...)
-	clientStream = append(clientStream, 0x01)                                                      // select None
-	clientStream = append(clientStream, 0x01)                                                      // ClientInit
-	clientStream = append(clientStream, make([]byte, 20)...)                                       // SetPixelFormat
-	clientStream = append(clientStream, []byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61}...) // KeyEvent (drop)
 	serverStream := []byte{0x01, 0x01}
 	serverStream = append(serverStream, []byte{0x00, 0x00, 0x00, 0x00}...)
 	init := make([]byte, 28)
@@ -376,10 +370,10 @@ func TestRFBFilterSplitChunks(t *testing.T) {
 		{"s", serverStream[6:]}, // serverinit (skip the already-fed 6 bytes)
 		{"c", append(append([]byte{}, make([]byte, 20)...), []byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61}...)},
 	}
-	var gotClient []byte
+	var gotToServer, gotToClient []byte
 	for _, st := range steps {
 		for _, b := range st.data {
-			var out []byte
+			var out RFBOut
 			var err error
 			if st.dir == "c" {
 				out, err = f.Client([]byte{b})
@@ -389,16 +383,21 @@ func TestRFBFilterSplitChunks(t *testing.T) {
 			if err != nil {
 				t.Fatalf("feed %s %x: %v", st.dir, b, err)
 			}
-			if st.dir == "c" {
-				gotClient = append(gotClient, out...)
-			}
+			// Both halves of every feed are forwarded, like the
+			// pump does; in lockstep order the cross halves are
+			// empty, but they must not be dropped when present.
+			gotToServer = append(gotToServer, out.ToServer...)
+			gotToClient = append(gotToClient, out.ToClient...)
 		}
 	}
-	_ = clientStream
-	want := append(append([]byte{}, []byte("RFB 003.008\n")...), 0x01, 0x01)
-	want = append(want, make([]byte, 20)...)
-	if !bytes.Equal(gotClient, want) {
-		t.Fatalf("split-chunk client forwarded = %d bytes, want %d", len(gotClient), len(want))
+	wantToServer := append(append([]byte{}, []byte("RFB 003.008\n")...), 0x01, 0x01)
+	wantToServer = append(wantToServer, make([]byte, 20)...)
+	if !bytes.Equal(gotToServer, wantToServer) {
+		t.Fatalf("split-chunk to-server = %d bytes, want %d", len(gotToServer), len(wantToServer))
+	}
+	// The server stream is the full seclist + secresult + serverinit.
+	if !bytes.Equal(gotToClient, serverStream) {
+		t.Fatalf("split-chunk to-client = %d bytes, want %d", len(gotToClient), len(serverStream))
 	}
 }
 
@@ -447,8 +446,8 @@ func TestRFBFilterVNCAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 0 {
-		t.Fatalf("pointer event forwarded %d bytes, want 0", len(out))
+	if len(out.ToServer) != 0 {
+		t.Fatalf("pointer event forwarded %d bytes, want 0", len(out.ToServer))
 	}
 }
 
@@ -643,8 +642,8 @@ func TestRFBFilterDaemonAuth(t *testing.T) {
 	f := NewRFBFilterWithDaemonAuth(pw)
 	// Server banner first (server speaks first).
 	out, err := f.Server([]byte("RFB 003.008\n"))
-	if err != nil || string(out) != "RFB 003.008\n" {
-		t.Fatalf("banner: out=%q err=%v", out, err)
+	if err != nil || string(out.ToClient) != "RFB 003.008\n" {
+		t.Fatalf("banner: out=%q err=%v", out.ToClient, err)
 	}
 	if _, err := f.Client([]byte("RFB 003.008\n")); err != nil {
 		t.Fatal(err)
@@ -654,13 +653,13 @@ func TestRFBFilterDaemonAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(out, []byte{0x01, 0x02}) {
-		t.Fatalf("rewritten seclist = %x, want 01 02", out)
+	if !bytes.Equal(out.ToClient, []byte{0x01, 0x02}) {
+		t.Fatalf("rewritten seclist = %x, want 01 02", out.ToClient)
 	}
 	// Client selects VNC-Auth.
 	out, err = f.Client([]byte{0x02})
-	if err != nil || !bytes.Equal(out, []byte{0x02}) {
-		t.Fatalf("select: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToServer, []byte{0x02}) {
+		t.Fatalf("select: out=%x err=%v", out.ToServer, err)
 	}
 	// Server challenge: the client must get a fresh random one,
 	// never the real challenge.
@@ -669,8 +668,8 @@ func TestRFBFilterDaemonAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 16 || bytes.Equal(out, challenge) {
-		t.Fatalf("challenge forwarded unchanged (or wrong length): %x", out)
+	if len(out.ToClient) != 16 || bytes.Equal(out.ToClient, challenge) {
+		t.Fatalf("challenge forwarded unchanged (or wrong length): %x", out.ToClient)
 	}
 	// The client's response (from the dummy password) is discarded;
 	// the real DES response goes to the server instead.
@@ -683,8 +682,8 @@ func TestRFBFilterDaemonAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(out, want) {
-		t.Fatalf("emitted response = %x, want real response %x", out, want)
+	if !bytes.Equal(out.ToServer, want) {
+		t.Fatalf("emitted response = %x, want real response %x", out.ToServer, want)
 	}
 	// Server accepts.
 	if _, err := f.Server([]byte{0x00, 0x00, 0x00, 0x00}); err != nil {
@@ -696,21 +695,29 @@ func TestRFBFilterDaemonAuth(t *testing.T) {
 	init := make([]byte, 28)
 	binary.BigEndian.PutUint32(init[24:28], 4)
 	init = append(init, []byte("test")...)
-	if _, err := f.Server(init); err != nil {
+	// The ServerInit return must be asserted, not ignored: the
+	// old test dropped it, which hid the batched-order loss
+	// (M-RB3-1). See TestRFBFilterDaemonAuthServerInitBatched
+	// for the batched case.
+	out, err = f.Server(init)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !bytes.Equal(out.ToClient, init) {
+		t.Fatalf("serverinit: out len=%d err=%v", len(out.ToClient), err)
 	}
 	// Read-only still holds: KeyEvent dropped, FramebufferUpdateRequest passes.
 	out, err = f.Client([]byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 0 {
-		t.Fatalf("key event forwarded %d bytes, want 0", len(out))
+	if len(out.ToServer) != 0 {
+		t.Fatalf("key event forwarded %d bytes, want 0", len(out.ToServer))
 	}
 	fbur := []byte{0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 	out, err = f.Client(fbur)
-	if err != nil || !bytes.Equal(out, fbur) {
-		t.Fatalf("fbur: out=%x err=%v", out, err)
+	if err != nil || !bytes.Equal(out.ToServer, fbur) {
+		t.Fatalf("fbur: out=%x err=%v", out.ToServer, err)
 	}
 }
 
@@ -744,8 +751,8 @@ func TestRFBFilterDaemonAuthVeNCryptOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(out, []byte{0x02, 0x01, 0x02}) {
-		t.Fatalf("enforceable list rewritten: %x, want 02 01 02", out)
+	if !bytes.Equal(out.ToClient, []byte{0x02, 0x01, 0x02}) {
+		t.Fatalf("enforceable list rewritten: %x, want 02 01 02", out.ToClient)
 	}
 
 	f = NewRFBFilterWithDaemonAuth([]byte("testpw12"))
@@ -758,4 +765,151 @@ func TestRFBFilterDaemonAuthVeNCryptOnly(t *testing.T) {
 	if _, err := f.Client([]byte{0x02}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// pumpDriver mimics the pump's use of the filter: every feed's
+// output is forwarded in both directions. A test that only checks
+// one half of a feed (or feeds messages in lockstep order) cannot
+// see a cross-direction loss; this driver sees exactly what the
+// viewer and the server see.
+type pumpDriver struct {
+	f        *RFBFilter
+	toServer []byte // bytes the pump forwarded to the server
+	toClient []byte // bytes the pump forwarded to the client
+}
+
+func (d *pumpDriver) feedClient(t *testing.T, b []byte) {
+	t.Helper()
+	out, err := d.f.Client(b)
+	if err != nil {
+		t.Fatalf("feedClient %x: %v", b, err)
+	}
+	d.toServer = append(d.toServer, out.ToServer...)
+	d.toClient = append(d.toClient, out.ToClient...)
+}
+
+func (d *pumpDriver) feedServer(t *testing.T, b []byte) {
+	t.Helper()
+	out, err := d.f.Server(b)
+	if err != nil {
+		t.Fatalf("feedServer %x: %v", b, err)
+	}
+	d.toServer = append(d.toServer, out.ToServer...)
+	d.toClient = append(d.toClient, out.ToClient...)
+}
+
+// TestRFBFilterDaemonAuthServerInitBatched is the regression test
+// for M-RB3-1 / browser round 4 (2026-12-10): the server sends
+// SecurityResult and ServerInit back-to-back, so one conn.Read
+// delivers both; the filter then flushes ServerInit while
+// processing the client's ClientInit. A caller that only took the
+// Client feed's own direction dropped ServerInit, and the guest
+// sat on "connecting" forever while the server waited for the
+// framebuffer update request. The old
+// TestRFBFilterDaemonAuth fed the three messages separately and
+// ignored the ServerInit return, so it never saw the loss.
+func TestRFBFilterDaemonAuthServerInitBatched(t *testing.T) {
+	t.Run("daemon-auth", func(t *testing.T) {
+		pw := []byte("testpw12")
+		d := &pumpDriver{f: NewRFBFilterWithDaemonAuth(pw)}
+		d.feedServer(t, []byte("RFB 003.008\n"))
+		d.feedClient(t, []byte("RFB 003.008\n"))
+		d.feedServer(t, []byte{0x02, 0x13, 0x02}) // server offers [19, 2]
+		d.feedClient(t, []byte{0x02})             // client selects VNC-Auth
+		challenge := []byte{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f}
+		d.feedServer(t, challenge)
+		wantResp, err := VNCAuthResponse(pw, challenge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.feedClient(t, make([]byte, 16)) // dummy response, discarded
+		init := make([]byte, 28)
+		binary.BigEndian.PutUint32(init[24:28], 4)
+		init = append(init, []byte("test")...)
+		// Batched: SecurityResult + ServerInit in one server feed,
+		// exactly as a localhost server sends them.
+		secResult := []byte{0x00, 0x00, 0x00, 0x00}
+		d.feedServer(t, append(append([]byte{}, secResult...), init...))
+		d.feedClient(t, []byte{0x01}) // ClientInit flushes ServerInit
+		// Client stream: banner(12) + rewritten list(2) + fake
+		// challenge(16) + secresult(4) + serverinit(32) = 66.
+		if len(d.toClient) != 66 {
+			t.Fatalf("client stream = %d bytes, want 66 (banner 12 + list 2 + fake challenge 16 + secresult 4 + serverinit 32)", len(d.toClient))
+		}
+		if !bytes.Equal(d.toClient[:12], []byte("RFB 003.008\n")) {
+			t.Fatalf("client stream banner = %q", d.toClient[:12])
+		}
+		if !bytes.Equal(d.toClient[12:14], []byte{0x01, 0x02}) {
+			t.Fatalf("client stream seclist = %x, want 01 02", d.toClient[12:14])
+		}
+		if bytes.Equal(d.toClient[14:30], challenge) {
+			t.Fatal("client stream shows the real challenge (must be a fresh random one)")
+		}
+		if !bytes.Equal(d.toClient[30:34], secResult) {
+			t.Fatalf("client stream secresult = %x", d.toClient[30:34])
+		}
+		if !bytes.Equal(d.toClient[34:66], init) {
+			t.Fatal("client stream is missing ServerInit (M-RB3-1)")
+		}
+		// Server stream: version(12) + select(1) + real DES
+		// response(16) + clientinit(1) + fbur(10) = 40.
+		d.feedClient(t, []byte{0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+		if len(d.toServer) != 40 {
+			t.Fatalf("server stream = %d bytes, want 40 (version 12 + select 1 + response 16 + clientinit 1 + fbur 10)", len(d.toServer))
+		}
+		if !bytes.Equal(d.toServer[:12], []byte("RFB 003.008\n")) {
+			t.Fatalf("server stream version = %q", d.toServer[:12])
+		}
+		if d.toServer[12] != 0x02 {
+			t.Fatalf("server stream select = %x, want 02", d.toServer[12])
+		}
+		if !bytes.Equal(d.toServer[13:29], wantResp) {
+			t.Fatalf("server stream response = %x, want real DES response %x", d.toServer[13:29], wantResp)
+		}
+		if d.toServer[29] != 0x01 {
+			t.Fatalf("server stream clientinit = %x, want 01", d.toServer[29])
+		}
+	})
+
+	t.Run("plain", func(t *testing.T) {
+		// Same batched order without daemon auth (security None):
+		// the loss is in the shared process() plumbing, not in
+		// the daemon-auth branches.
+		d := &pumpDriver{f: NewRFBFilter()}
+		d.feedServer(t, []byte("RFB 003.008\n"))
+		d.feedClient(t, []byte("RFB 003.008\n"))
+		d.feedServer(t, []byte{0x01, 0x01})
+		d.feedClient(t, []byte{0x01})
+		init := make([]byte, 28)
+		binary.BigEndian.PutUint32(init[24:28], 4)
+		init = append(init, []byte("test")...)
+		secResult := []byte{0x00, 0x00, 0x00, 0x00}
+		d.feedServer(t, append(append([]byte{}, secResult...), init...))
+		d.feedClient(t, []byte{0x01})
+		// Client stream: banner(12) + seclist(2) + secresult(4) +
+		// serverinit(32) = 50. Server stream: version(12) +
+		// select(1) + clientinit(1) = 14.
+		if len(d.toClient) != 50 || !bytes.Equal(d.toClient[18:50], init) {
+			t.Fatalf("client stream = %d bytes, want 50 ending in ServerInit", len(d.toClient))
+		}
+		if len(d.toServer) != 14 {
+			t.Fatalf("server stream = %d bytes, want 14", len(d.toServer))
+		}
+	})
+
+	t.Run("pipelined-client", func(t *testing.T) {
+		// A client that pipelines version + selection before the
+		// security list arrives leaves its selection buffered;
+		// the Server feed that consumes the list flushes it in
+		// the cross direction. Same shape, other direction.
+		d := &pumpDriver{f: NewRFBFilter()}
+		d.feedClient(t, append([]byte("RFB 003.008\n"), 0x01))
+		d.feedServer(t, []byte{0x01, 0x01})
+		if !bytes.Equal(d.toServer, append([]byte("RFB 003.008\n"), 0x01)) {
+			t.Fatalf("server stream = %x, want version + select", d.toServer)
+		}
+		if !bytes.Equal(d.toClient, []byte{0x01, 0x01}) {
+			t.Fatalf("client stream = %x, want seclist", d.toClient)
+		}
+	})
 }
