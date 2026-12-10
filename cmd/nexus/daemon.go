@@ -1293,6 +1293,11 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// leave the watcher with no argv at all, and the fallback
 	// exec'd the binary with no subcommand — the daemon never
 	// came back after an upgrade or rollback.)
+	// Stop running agent tasks before the terminal manager: tasks
+	// execute through termMgr, and their goroutines append records and
+	// transcripts under the agent dir, so shutdown waits for them
+	// instead of exiting mid-write.
+	_ = agentRunner.Close()
 	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err

@@ -68,6 +68,11 @@ func testAgentServer(t *testing.T) (nexusv1connect.AgentServiceClient, *agent.Ru
 	srv.RegisterAgent(NewAgentService(runner, qs))
 	httpSrv := httptest.NewServer(srv.Handler())
 	t.Cleanup(httpSrv.Close)
+	// Stop and wait for the runner's task goroutines before t.TempDir
+	// removes dir: a task still appending events/transcript to its
+	// directory races the removal. Cleanups are LIFO, so this one runs
+	// before the TempDir cleanup registered above.
+	t.Cleanup(func() { _ = runner.Close() })
 	return nexusv1connect.NewAgentServiceClient(httpSrv.Client(), httpSrv.URL), runner, qs
 }
 
