@@ -180,7 +180,7 @@ func TestServiceAttachInputQueueFullClosesStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
-		Device: "beta", Command: "echo ready; sleep 30",
+		Device: "beta", Command: "sleep 30",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -658,22 +658,16 @@ func TestServiceAttachReadOnly(t *testing.T) {
 		// bash, not sh: dash's read has no -t (it fails at once
 		// with "Illegal option -t", which would make the test
 		// vacuous — the read must actually wait 3s).
-		// "echo ready" first: the AttachStream call returns only
-		// once the server sends its first message, so without an
-		// early print the call returns at ~3s — exactly when the
-		// session exits and the registry entry is gone, and the
-		// SendInput below races the handler's cleanup (NotFound
-		// 3 times out of 5 in a debug run). With "ready" the
-		// attach is live while the read is still waiting.
-		Device: "", Command: "bash -c 'echo ready; read -t 3 line || true; echo \"got:$line done\"'",
+		Device: "", Command: "bash -c 'read -t 3 line || true; echo \"got:$line done\"'",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The timer starts BEFORE the attach call, not after it: the
-	// call returns only once the server sends its first message,
-	// and this session prints nothing until the 3s read times out
-	// — starting the clock after the call would measure ~0s.
+	// The timer starts BEFORE the attach call: it measures the
+	// read's ~3s wait (from session start to "got: done"), not
+	// the attach itself — the call returns at once (the handler's
+	// empty first frame), so the clock must start here for the
+	// assertion below to mean anything.
 	start := time.Now()
 	stream := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
 		SessionId: open.Msg.SessionId, ReadOnly: true, AttachId: "test-read-only",
@@ -741,17 +735,15 @@ func TestServiceSendInputSessionMismatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
-		Device: "", Command: "echo ready; sleep 30",
+		Device: "", Command: "sleep 30",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The AttachStream call returns only once the server sends its
-	// first message (connect-go flushes response headers on the
-	// first Send — the same property ExecStream has): "ready" is
-	// the first output, so the attach is live by the time this
-	// returns. A session that never prints (bare sleep 30) would
-	// leave the call blocked until the ctx deadline.
+	// The AttachStream call returns at once even though the session
+	// prints nothing (the handler's empty first frame): the attach
+	// is live by the time this returns, so the SendInput below
+	// finds it registered.
 	_ = attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
 		SessionId: open.Msg.SessionId, AttachId: "test-mismatch",
 	})
@@ -774,7 +766,7 @@ func TestServiceAttachStreamDuplicateAttachID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
-		Device: "", Command: "echo ready; sleep 30",
+		Device: "", Command: "sleep 30",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -845,7 +837,7 @@ func TestServiceAttachStreamAppliesInitialSize(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
-		Device: "", Command: "echo ready; sleep 30",
+		Device: "", Command: "sleep 30",
 	}))
 	if err != nil {
 		t.Fatal(err)

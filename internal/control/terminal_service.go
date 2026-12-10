@@ -86,15 +86,15 @@ func (s *TerminalService) OpenSession(ctx context.Context, req *connect.Request[
 // kill). Each attached client is isolated (R08): its own Manager
 // subscription, its own backpressure queue, its own attach_id.
 //
-// Note the call itself returns only once the server sends its
-// first message: connect-go flushes response headers on the first
-// Send, so attaching to a session that prints nothing yet (a bare
-// `sleep`, a waiting `read`) leaves the client's AttachStream call
-// blocked until the first output byte — the same property
-// ExecStream has. Input typed meanwhile is not lost: the CLI's
-// stdin pump and the console's push-queue both start after the
-// call returns, and the terminal/queue buffers the keystrokes
-// until then.
+// Note the call returns promptly even for a session that prints
+// nothing yet: the handler sends one empty frame when the replay
+// is empty (connect-go flushes response headers only on the first
+// Send). Without it the client's AttachStream call would block
+// until the session's first output byte — and a quiet session
+// would stall the attach and all input, since the CLI's stdin
+// pump and the console's push-queue both start only after the
+// call returns. Input typed meanwhile is not lost: it is queued
+// behind the call and delivered once the stream is open.
 func (s *TerminalService) AttachStream(ctx context.Context, req *connect.Request[nexusv1.AttachStreamRequest], stream *connect.ServerStream[nexusv1.AttachStreamResponse]) error {
 	if req.Msg.SessionId == "" {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("terminal: attach-stream needs a session_id"))
@@ -167,6 +167,26 @@ func (s *TerminalService) AttachStream(ctx context.Context, req *connect.Request
 	// means the client went away; the handler returns and detaches.
 	send := func(streamName string, data []byte) error {
 		return stream.Send(&nexusv1.AttachStreamResponse{Data: data, Stream: streamName})
+	}
+	// Open the stream at once when the replay is empty: connect-go
+	// flushes response headers only on the first Send, so without
+	// a first message the client's AttachStream call blocks until
+	// the session's first output byte — and a session that prints
+	// nothing yet (a bare `sleep`, a waiting `read`, a fresh shell
+	// whose prompt never arrived) would stall the attach and all
+	// input: the CLI's stdin pump and the console's push-queue
+	// both start only after the call returns, so keystrokes would
+	// never reach the session at all (the old bidi Attach
+	// returned immediately — the split must not regress quiet
+	// sessions; caught live on xc: a piped `echo` into a fresh
+	// `bash` session sat 30s with no output). The frame carries
+	// no data on the stdout lane; both clients ignore it. It goes
+	// after registration on purpose: the client's SendInput must
+	// find the attach already live.
+	if len(sub.Replay) == 0 {
+		if err := send("stdout", nil); err != nil {
+			return err
+		}
 	}
 	for _, c := range sub.Replay {
 		if err := send(c.Stream, c.Data); err != nil {
