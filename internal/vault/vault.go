@@ -249,6 +249,18 @@ func (v *FileVault) PutVersioned(ctx context.Context, name string, secret []byte
 		// Stale (or equal) version: ignore, store untouched.
 		return false, nil
 	}
+	if ver.IsZero() && stored.IsZero() && v.versionSidecarCorrupt(name) {
+		// A damaged sidecar is not a legacy entry (review m-E3):
+		// the stored version is UNKNOWN, not zero — the entry was
+		// versioned once and its counter is lost. A legacy
+		// zero-version write must not silently overwrite a value
+		// whose version we can no longer prove; refuse it. A
+		// versioned (non-zero) write still adopts above, and the
+		// next local Put re-stamps the version from the stored
+		// counter (which restarts at 1 for a corrupt sidecar —
+		// the counter itself is unrecoverable).
+		return false, nil
+	}
 	old, err := v.readSecret(name)
 	switch {
 	case err == nil:
@@ -333,6 +345,23 @@ func (v *FileVault) readVersion(name string) Version {
 		return Version{}
 	}
 	return ver
+}
+
+// versionSidecarCorrupt reports whether the <name>.ver sidecar
+// exists but does not parse (review m-E3). Callers hold verMu.
+// Missing means legacy (zero version); present-but-damaged means the
+// entry was versioned once and its counter is lost — the version is
+// unknown, not zero, so PutVersioned must not let a legacy
+// zero-version write silently overwrite it. There is no logger in
+// this package by design, so the refusal itself is the signal; the
+// next local Put re-stamps a fresh version.
+func (v *FileVault) versionSidecarCorrupt(name string) bool {
+	raw, err := os.ReadFile(filepath.Join(v.secretsDir, name+".ver"))
+	if err != nil {
+		return false
+	}
+	_, err = ParseVersion(raw)
+	return err != nil
 }
 
 // writeVersion persists ver in the <name>.ver sidecar (0600,

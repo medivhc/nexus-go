@@ -367,6 +367,63 @@ func (s *memStore) TouchDevice(peer core.PeerID, now time.Time) error {
 	return errors.New("memStore: peer not in roster")
 }
 
+// FlipOnlineIfStale flips peer's Online flag to the value its
+// current LastSeen implies, atomically under the store lock (the
+// StaleOnlineFlipper extension; mirrors
+// identity.FileStore.FlipOnlineIfStale so sweep tests exercise the
+// CAS path instead of the legacy read-then-AddDevice fallback).
+func (s *memStore) FlipOnlineIfStale(peer core.PeerID, now time.Time, offlineAfter time.Duration, sig []byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.roster {
+		if s.roster[i].PeerID != peer {
+			continue
+		}
+		d := s.roster[i]
+		wantOnline := now.Sub(d.LastSeen) <= offlineAfter
+		if wantOnline == d.Online {
+			return false, nil
+		}
+		d.Online = wantOnline
+		if !VerifyRosterEntry(s.root.Public, d, sig) {
+			return false, identity.ErrStaleEntry
+		}
+		s.roster[i] = d
+		s.version++
+		return true, nil
+	}
+	return false, errors.New("memStore: peer not in roster")
+}
+
+// PruneAddrsIfStale drops peer's un-re-announced addresses,
+// re-decided from the stored stamps under the store lock (the
+// StaleAddrPruner extension; mirrors
+// identity.FileStore.PruneAddrsIfStale).
+func (s *memStore) PruneAddrsIfStale(peer core.PeerID, now time.Time, ttl time.Duration, sig []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.roster {
+		if s.roster[i].PeerID != peer {
+			continue
+		}
+		d := s.roster[i]
+		kept, keptStamps, pruned := identity.SplitStaleAddrs(d, now.Add(-ttl))
+		if pruned == 0 {
+			return 0, nil
+		}
+		updated := d
+		updated.Addrs = kept
+		updated.AddrStamps = keptStamps
+		if !VerifyRosterEntry(s.root.Public, updated, sig) {
+			return 0, identity.ErrStaleEntry
+		}
+		s.roster[i] = updated
+		s.version++
+		return pruned, nil
+	}
+	return 0, errors.New("memStore: peer not in roster")
+}
+
 func (s *memStore) Revoke(peer core.PeerID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

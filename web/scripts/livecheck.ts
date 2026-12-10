@@ -6,6 +6,7 @@
 // loopback API requires the R158 header; without it every call 401s).
 // DoctorService is live since I3 integration (getReport/runChecks must
 // succeed, not 404).
+import { Code, ConnectError } from "@connectrpc/connect";
 import { ConnectApi } from "../src/api/connect.js";
 
 async function main(): Promise<void> {
@@ -55,16 +56,25 @@ async function main(): Promise<void> {
 
   // Invite is manager-only (I5-E, F3): a member daemon answers
   // FailedPrecondition ("only the managing device can issue join
-  // codes"), which used to abort the whole livecheck before
-  // getReport/runChecks. Skip it on a non-manager and keep going;
-  // any other invite failure still aborts.
+  // codes; this device does not hold the root key"), which used to
+  // abort the whole livecheck before getReport/runChecks. Skip it on
+  // a non-manager and keep going; any other invite failure still
+  // aborts. The match is Code + the exact full wire message (the
+  // m10 rule: never a substring — the server's wording is the
+  // contract, and Invite has a second FailedPrecondition, "this
+  // device is in no network", which must NOT be skipped).
   try {
     const inv = await api.invite();
     console.log(
       `invite ok: code=${inv.code} managerAddrs=${inv.managerAddrs.join(",") || "(none)"}`,
     );
   } catch (e) {
-    if ((e as Error).message.includes("only the managing device")) {
+    if (
+      e instanceof ConnectError &&
+      e.code === Code.FailedPrecondition &&
+      e.message ===
+        "only the managing device can issue join codes; this device does not hold the root key"
+    ) {
       console.log("invite skipped: this device is not the manager (no root key)");
     } else {
       throw e;

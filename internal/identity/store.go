@@ -55,6 +55,16 @@ var (
 	// ErrNotInRoster is returned when an operation names a peer that is
 	// not in the roster.
 	ErrNotInRoster = errors.New("identity: peer not in roster")
+	// ErrStaleEntry is returned by the compare-and-swap roster writes
+	// (FlipOnlineIfStale, PruneAddrsIfStale) when the entry changed
+	// since the caller read it: either the decision inputs moved
+	// (a heartbeat refreshed LastSeen, an announce refreshed a
+	// stamp) or the signed fields moved (a re-announce changed the
+	// addresses), so the caller's signature no longer covers the
+	// entry that would be written. It is not a failure: the caller
+	// re-reads and re-decides (usually a no-op next tick), and must
+	// never retry the same stale write.
+	ErrStaleEntry = errors.New("identity: roster entry changed since it was read; re-read and retry")
 )
 
 // rootFile is the on-disk form of the root key. Private holds the ed25519
@@ -276,6 +286,133 @@ func (s *FileStore) AddDevice(d core.Device, sig []byte) error {
 	return s.saveRosterLocked(rf)
 }
 
+// FlipOnlineIfStale is the compare-and-swap behind the stale-offline
+// sweep (I5-E, F1; review M-E1). It flips peer's Online flag to the
+// value its CURRENT LastSeen implies, and only then: the read, the
+// staleness re-check and the write all happen under s.mu, so a
+// heartbeat (TouchDevice) landing between the sweep's Roster() read
+// and this write cannot be clobbered — the race that made the sweep
+// mark a live member offline for ~5 minutes.
+//
+// The caller supplies sig, the root signature over the entry as it
+// read it (Online already flipped). Online and LastSeen live outside
+// the signature, so the signature verifies against the stored entry
+// exactly when the signed fields (name, version, addresses,
+// capabilities) are unchanged; a re-announce that moved them makes
+// verification fail and the call returns ErrStaleEntry. A caller
+// that gets ErrStaleEntry re-reads and re-decides (next tick is
+// soon enough: the sweep runs every 10 seconds).
+//
+// It returns (false, nil) when the stored entry already has the
+// implied Online value — including when a heartbeat arrived after
+// the caller's read — and (true, nil) when it flipped the flag (the
+// roster version bumps, like AddDevice). Unknown peers fail with
+// ErrNotInRoster.
+func (s *FileStore) FlipOnlineIfStale(peer core.PeerID, now time.Time, offlineAfter time.Duration, sig []byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return false, err
+	}
+	for i := range rf.Devices {
+		if rf.Devices[i].PeerID != peer {
+			continue
+		}
+		d := rf.Devices[i]
+		wantOnline := now.Sub(d.LastSeen) <= offlineAfter
+		if wantOnline == d.Online {
+			return false, nil
+		}
+		d.Online = wantOnline
+		root, err := s.loadRootLocked()
+		if err != nil {
+			return false, err
+		}
+		if !ed25519.Verify(ed25519.PublicKey(root.Public), DeviceSigningBytes(d), sig) {
+			return false, ErrStaleEntry
+		}
+		rf.Devices[i] = d
+		rf.Version++
+		return true, s.saveRosterLocked(rf)
+	}
+	return false, ErrNotInRoster
+}
+
+// PruneAddrsIfStale is the compare-and-swap behind the address
+// pruning (I5-E2, m4; review M-E1, same shape as FlipOnlineIfStale).
+// It drops, from peer's entry, the addresses un-re-announced within
+// ttl — re-decided from the STORED stamps under s.mu, so an announce
+// that refreshed a stamp between the sweep's Roster() read and this
+// write cannot have its address dropped. The caller supplies sig,
+// the root signature over the entry as it read it (addresses already
+// pruned); a re-announce that moved the signed fields makes
+// verification fail and the call returns ErrStaleEntry.
+//
+// It returns (0, nil) when nothing is stale (including when the
+// entry was re-announced after the caller's read), otherwise the
+// number of addresses dropped (the roster version bumps, like
+// AddDevice). Unknown peers fail with ErrNotInRoster.
+func (s *FileStore) PruneAddrsIfStale(peer core.PeerID, now time.Time, ttl time.Duration, sig []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return 0, err
+	}
+	for i := range rf.Devices {
+		if rf.Devices[i].PeerID != peer {
+			continue
+		}
+		d := rf.Devices[i]
+		kept, keptStamps, pruned := SplitStaleAddrs(d, now.Add(-ttl))
+		if pruned == 0 {
+			return 0, nil
+		}
+		updated := d
+		updated.Addrs = kept
+		updated.AddrStamps = keptStamps
+		root, err := s.loadRootLocked()
+		if err != nil {
+			return 0, err
+		}
+		if !ed25519.Verify(ed25519.PublicKey(root.Public), DeviceSigningBytes(updated), sig) {
+			return 0, ErrStaleEntry
+		}
+		rf.Devices[i] = updated
+		rf.Version++
+		return pruned, s.saveRosterLocked(rf)
+	}
+	return 0, ErrNotInRoster
+}
+
+// SplitStaleAddrs partitions d's addresses at cutoff: an address is
+// kept when its stamp (or the entry LastSeen for an unstamped
+// address, the pre-m4 rule) is after the cutoff. It returns the kept
+// addresses, their stamps, and the pruned count. Pure: no I/O, shared
+// by the relay sweep (which signs the pruned entry) and the store
+// CAS (which re-decides under the lock), so the two can never drift
+// apart on what "stale" means.
+func SplitStaleAddrs(d core.Device, cutoff time.Time) (kept []netip.AddrPort, keptStamps map[netip.AddrPort]core.AddrStamp, pruned int) {
+	kept = make([]netip.AddrPort, 0, len(d.Addrs))
+	keptStamps = make(map[netip.AddrPort]core.AddrStamp, len(d.Addrs))
+	for _, a := range d.Addrs {
+		lastSeen := d.LastSeen
+		if stamp, ok := d.AddrStamps[a]; ok && !stamp.LastSeen.IsZero() {
+			lastSeen = stamp.LastSeen
+		}
+		if lastSeen.After(cutoff) {
+			kept = append(kept, a)
+			if stamp, ok := d.AddrStamps[a]; ok {
+				keptStamps[a] = stamp
+			}
+			continue
+		}
+		pruned++
+	}
+	return kept, keptStamps, pruned
+}
+
 // mergeAddrStamps returns the stamps for addrs, merging an existing
 // record (old) with an incoming one: per address the older FirstSeen
 // and the newer LastSeen win; an address with no stamp at all is
@@ -319,7 +456,10 @@ func mergeAddrStamps(old, incoming map[netip.AddrPort]core.AddrStamp, addrs []ne
 // signature and are manager-local knowledge, so a stamp-only
 // refresh (the announce no-change path, the manager's own
 // per-minute refresh) must not churn the roster version for the
-// whole network. Unknown peers and unlisted addresses are ignored.
+// whole network. Unknown peers fail with ErrNotInRoster; addresses
+// not in the entry's Addrs list are skipped, never stamped —
+// stamping one would leave an orphan stamp that survives until the
+// next full entry write drops it (review m-E2).
 func (s *FileStore) TouchAddrs(peer core.PeerID, addrs []netip.AddrPort, now time.Time) error {
 	if len(addrs) == 0 {
 		return nil
@@ -340,6 +480,18 @@ func (s *FileStore) TouchAddrs(peer core.PeerID, addrs []netip.AddrPort, now tim
 		}
 		changed := false
 		for _, a := range addrs {
+			// Unlisted address: not a stamp to refresh, skip
+			// it rather than minting an orphan (review m-E2).
+			listed := false
+			for _, listedAddr := range rf.Devices[i].Addrs {
+				if listedAddr == a {
+					listed = true
+					break
+				}
+			}
+			if !listed {
+				continue
+			}
 			stamp, ok := stamps[a]
 			if !ok {
 				stamps[a] = core.AddrStamp{FirstSeen: now, LastSeen: now}
