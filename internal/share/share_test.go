@@ -779,6 +779,136 @@ type pumpDriver struct {
 	toClient []byte // bytes the pump forwarded to the client
 }
 
+// TestRFBFilterNoVNCSequence is the regression test for browser
+// round 5 (2026-12-10): after ServerInit, noVNC sends
+// SetPixelFormat, SetEncodings (advertising Fence, ContinuousUpdates,
+// QEMU extended keys, …) and FUR — and TigerVNC answers the Fence
+// advertisement with a ServerFence (type 248), which noVNC must
+// answer with a ClientFence (type 248) before any framebuffer
+// update flows. The old filter only knew types 0/2/3/4/5/6, so the
+// ClientFence hit "unknown RFB client message type 248", the pump
+// returned the error, and the ws closed 2.1s after open while the
+// server sat at 0 updates (the fence barrier holds the FBU until
+// the fence is answered). The same gap would have killed the
+// session one step later on EnableContinuousUpdates (type 150,
+// sent after the server's EndOfContinuousUpdates) and on the first
+// keypress (QEMU extended key event, type 255, sent instead of a
+// plain KeyEvent once the server advertises it) — so this test
+// covers the whole noVNC message set: display messages are
+// forwarded (0/2/3/150/248/251), input and server-control messages
+// are dropped (4/5/6/250/255).
+func TestRFBFilterNoVNCSequence(t *testing.T) {
+	pw := []byte("testpw12")
+	d := &pumpDriver{f: NewRFBFilterWithDaemonAuth(pw)}
+	d.feedServer(t, []byte("RFB 003.008\n"))
+	d.feedClient(t, []byte("RFB 003.008\n"))
+	d.feedServer(t, []byte{0x02, 0x13, 0x02}) // server offers [19, 2]
+	d.feedClient(t, []byte{0x02})             // client selects VNC-Auth
+	challenge := []byte{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f}
+	d.feedServer(t, challenge)
+	d.feedClient(t, make([]byte, 16)) // dummy response, discarded
+	init := make([]byte, 24)
+	binary.BigEndian.PutUint32(init[20:24], 13)
+	init = append(init, []byte("xc-pc-linux:1")...)
+	d.feedServer(t, append([]byte{0x00, 0x00, 0x00, 0x00}, init...))
+	d.feedClient(t, []byte{0x01}) // ClientInit
+	// Server stream so far: version(12) + select(1) + real DES
+	// response(16) + clientinit(1) = 30.
+	if len(d.toServer) != 30 {
+		t.Fatalf("server stream after handshake = %d bytes, want 30", len(d.toServer))
+	}
+
+	// noVNC's post-ServerInit burst, as three separate feeds (each
+	// message flushes its own ws message): SetPixelFormat(20) +
+	// SetEncodings(24 encodings, 100) + FUR(10).
+	pixfmt := []byte{0x00, 0x00, 0x00, 0x00, 0x20, 0x18, 0x00, 0x01, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00}
+	encs := []byte{0x02, 0x00, 0x00, 0x18}
+	for _, e := range []uint32{1, 7, 0xFFFFFEFC, 16, 21, 5, 2, 6, 0, 0xFFFFFFE6, 0xFFFFFF02, 0xFFFFFF21, 0xFFFFFF20, 0xFFFFFEFE, 0xFFFFFEFB, 0xFFFFFECC, 0xFFFFFECB, 0xFFFFFEC8, 0xFFFFFEC7, 0xFFFFFECD, 0xC0A1E5CE, 0xFFFFFEC4, 0x574D5664, 0xFFFFFF11} {
+		var v [4]byte
+		binary.BigEndian.PutUint32(v[:], e)
+		encs = append(encs, v[:]...)
+	}
+	fur := []byte{0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x76, 0x02, 0xC9}
+	d.feedClient(t, pixfmt)
+	d.feedClient(t, encs)
+	d.feedClient(t, fur)
+	if len(d.toServer) != 30+130 {
+		t.Fatalf("server stream after noVNC burst = %d bytes, want 160", len(d.toServer))
+	}
+	if !bytes.Equal(d.toServer[30:50], pixfmt) || !bytes.Equal(d.toServer[50:150], encs) || !bytes.Equal(d.toServer[150:160], fur) {
+		t.Fatal("server stream does not carry pixfmt + encodings + FUR in order")
+	}
+
+	// TigerVNC answers the Fence advertisement with a ServerFence
+	// (type 248, 27 bytes: 9-byte header + 18-byte payload), which
+	// passes through to the client untouched.
+	payload := []byte("fence-payload-1234")
+	fence := append([]byte{248, 0, 0, 0, 0, 0, 0, 0, byte(len(payload))}, payload...)
+	d.feedServer(t, fence)
+	if !bytes.HasSuffix(d.toClient, fence) {
+		t.Fatal("client stream does not carry the ServerFence")
+	}
+	// noVNC answers with a ClientFence echoing the payload: it
+	// must reach the server, or the fence barrier holds every
+	// framebuffer update forever (round-5 symptom: 0 updates).
+	d.feedClient(t, fence)
+	if !bytes.HasSuffix(d.toServer, fence) {
+		t.Fatal("server stream does not carry the ClientFence reply")
+	}
+	// The fence answered, the server sends the first framebuffer
+	// update (one Raw rect, 1x1): it must reach the client.
+	fbu := []byte{0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	d.feedServer(t, fbu)
+	if !bytes.HasSuffix(d.toClient, fbu) {
+		t.Fatal("client stream does not carry the first framebuffer update")
+	}
+	// EnableContinuousUpdates (type 150, 10 bytes): noVNC sends it
+	// after the server's EndOfContinuousUpdates. Display control,
+	// forwarded.
+	ecu := []byte{150, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x76, 0x02, 0xC9}
+	before := len(d.toServer)
+	d.feedClient(t, ecu)
+	if !bytes.Equal(d.toServer[before:], ecu) {
+		t.Fatal("EnableContinuousUpdates was not forwarded to the server")
+	}
+	// QEMU extended key event (type 255, 12 bytes): noVNC sends it
+	// instead of a plain KeyEvent once the server advertises the
+	// pseudo-encoding. Input: dropped, connection stays up.
+	qemuKey := []byte{255, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x1E}
+	before = len(d.toServer)
+	d.feedClient(t, qemuKey)
+	if len(d.toServer) != before {
+		t.Fatal("QEMU extended key event reached the server (input must be dropped)")
+	}
+	// XVP op (type 250, 4 bytes): a server-control operation
+	// (shutdown/reboot). Dropped: a read-only guest must not drive it.
+	before = len(d.toServer)
+	d.feedClient(t, []byte{250, 0x00, 0x01, 0x00})
+	if len(d.toServer) != before {
+		t.Fatal("XVP op reached the server (server-control must be dropped)")
+	}
+	// SetDesktopSize (type 251, 8 + 16*1 = 24 bytes): display size,
+	// forwarded.
+	deskSize := []byte{251, 0x00, 0x04, 0x76, 0x02, 0xC9, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x76, 0x02, 0xC9, 0x00, 0x00, 0x00, 0x00}
+	before = len(d.toServer)
+	d.feedClient(t, deskSize)
+	if !bytes.Equal(d.toServer[before:], deskSize) {
+		t.Fatal("SetDesktopSize was not forwarded to the server")
+	}
+	// Plain input is still dropped, and the session stays alive
+	// after all of the above: one more FUR goes through.
+	before = len(d.toServer)
+	d.feedClient(t, []byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41}) // KeyEvent
+	d.feedClient(t, []byte{0x05, 0x01, 0x01, 0x02, 0x02, 0xC9})             // PointerEvent
+	if len(d.toServer) != before {
+		t.Fatal("plain input reached the server (must be dropped)")
+	}
+	d.feedClient(t, fur)
+	if !bytes.Equal(d.toServer[before:], fur) {
+		t.Fatal("FUR after input was not forwarded (session died)")
+	}
+}
+
 func (d *pumpDriver) feedClient(t *testing.T, b []byte) {
 	t.Helper()
 	out, err := d.f.Client(b)
