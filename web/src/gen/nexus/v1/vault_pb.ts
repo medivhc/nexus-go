@@ -4,7 +4,7 @@
 // @ts-nocheck
 
 import type { BinaryReadOptions, FieldList, JsonReadOptions, JsonValue, PartialMessage, PlainMessage } from "@bufbuild/protobuf";
-import { Message, proto3 } from "@bufbuild/protobuf";
+import { Message, proto3, protoInt64 } from "@bufbuild/protobuf";
 
 /**
  * @generated from message nexus.v1.PutSecretRequest
@@ -20,6 +20,25 @@ export class PutSecretRequest extends Message<PutSecretRequest> {
    */
   secret = new Uint8Array(0);
 
+  /**
+   * Versioned writes (I5-E1, M1): Lamport-style per-name version.
+   * version_counter is the per-name counter; version_origin is the
+   * 32-byte PeerID of the node that assigned it. Both absent means
+   * unversioned: a local write (CLI/console), which the receiver
+   * stamps with a fresh version, or a pre-version peer, which
+   * degrades to the old last-writer-wins behaviour (R65). A sync
+   * push always carries both fields, even when the counter is 0
+   * (a legacy entry stamped by its forwarder).
+   *
+   * @generated from field: uint64 version_counter = 3;
+   */
+  versionCounter = protoInt64.zero;
+
+  /**
+   * @generated from field: bytes version_origin = 4;
+   */
+  versionOrigin = new Uint8Array(0);
+
   constructor(data?: PartialMessage<PutSecretRequest>) {
     super();
     proto3.util.initPartial(data, this);
@@ -30,6 +49,8 @@ export class PutSecretRequest extends Message<PutSecretRequest> {
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "name", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 2, name: "secret", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 3, name: "version_counter", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+    { no: 4, name: "version_origin", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PutSecretRequest {
@@ -126,6 +147,20 @@ export class GetSecretResponse extends Message<GetSecretResponse> {
    */
   secret = new Uint8Array(0);
 
+  /**
+   * Version of the stored secret (I5-E1): absent (zero) for a legacy
+   * entry that predates versions. Lets the sync pull compare versions
+   * instead of skipping every name it already holds.
+   *
+   * @generated from field: uint64 version_counter = 2;
+   */
+  versionCounter = protoInt64.zero;
+
+  /**
+   * @generated from field: bytes version_origin = 3;
+   */
+  versionOrigin = new Uint8Array(0);
+
   constructor(data?: PartialMessage<GetSecretResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -135,6 +170,8 @@ export class GetSecretResponse extends Message<GetSecretResponse> {
   static readonly typeName = "nexus.v1.GetSecretResponse";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "secret", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "version_counter", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+    { no: 3, name: "version_origin", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): GetSecretResponse {

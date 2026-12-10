@@ -18,13 +18,13 @@ import (
 // call it (deferred) when the attach ends.
 //
 // Windows has no SIGWINCH — see resize_windows.go, which polls.
-func watchResize(stdinFD int, id string, send func(*nexusv1.AttachRequest) error) func() {
+func watchResize(stdinFD int, id string, send func(*nexusv1.SendInputRequest) error) func() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGWINCH)
 	go func() {
 		for range sigCh {
 			if c, r, err := term.GetSize(stdinFD); err == nil {
-				_ = send(&nexusv1.AttachRequest{SessionId: id, Cols: int32(c), Rows: int32(r)})
+				_ = send(&nexusv1.SendInputRequest{SessionId: id, Cols: int32(c), Rows: int32(r)})
 			}
 		}
 	}()

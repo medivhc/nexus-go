@@ -2,7 +2,6 @@ package control
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -170,10 +169,12 @@ func testRemoteTerminalClient(t *testing.T) (nexusv1connect.TerminalServiceClien
 
 // TestServiceAttachInputQueueFullClosesStream (Mn5a): when the
 // remote pump cannot deliver input (link down, queue past the 64 KiB
-// cap), the Connect Attach handler must close the stream with
+// cap), the Connect AttachStream handler must close the stream with
 // CodeUnavailable so the client sees the disconnect and can
 // re-attach — instead of swallowing the loss and letting the user
-// type into a void.
+// type into a void. (Split, I5-E route B: input now travels on
+// SendInput, keyed by attach_id; the failure still ends the output
+// stream the same way.)
 func TestServiceAttachInputQueueFullClosesStream(t *testing.T) {
 	client, hub := testRemoteTerminalClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -184,8 +185,10 @@ func TestServiceAttachInputQueueFullClosesStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream := client.Attach(ctx)
-	if err := stream.Send(&nexusv1.AttachRequest{SessionId: open.Msg.SessionId}); err != nil {
+	stream, err := client.AttachStream(ctx, connect.NewRequest(&nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, Device: "beta", AttachId: "test-queue-full",
+	}))
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Let the pump attach (local pipes: fast), then sever the path
@@ -207,25 +210,34 @@ func TestServiceAttachInputQueueFullClosesStream(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	// 128 KiB of stdin into a pump with no stream: the queue caps
-	// at 64 KiB, so the handler's input pump must hit the error.
+	// at 64 KiB, so the handler's SendInput must hit the error.
 	big := make([]byte, 8*1024)
 	for i := 0; i < 16; i++ {
-		if err := stream.Send(&nexusv1.AttachRequest{Stdin: big}); err != nil {
+		if _, err := client.SendInput(ctx, connect.NewRequest(&nexusv1.SendInputRequest{
+			AttachId: "test-queue-full", Stdin: big,
+		})); err != nil {
 			break
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		_, err := stream.Receive()
-		if err != nil {
-			if connect.CodeOf(err) != connect.CodeUnavailable {
-				t.Fatalf("attach ended with code %v (%v), want Unavailable", connect.CodeOf(err), err)
-			}
-			return
+	// Drain the output stream in a goroutine: Receive blocks while
+	// the session is quiet, so the 5s bound needs a select, not a
+	// check after each message.
+	done := make(chan error, 1)
+	go func() {
+		for stream.Receive() {
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("attach stream stayed open after queue-full input, want it closed with Unavailable")
+		done <- stream.Err()
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("attach stream ended cleanly after queue-full input, want Unavailable")
 		}
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("attach ended with code %v (%v), want Unavailable", connect.CodeOf(err), err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("attach stream stayed open after queue-full input, want it closed with Unavailable")
 	}
 }
 
@@ -240,13 +252,54 @@ func testTerminalClient(t *testing.T) (nexusv1connect.TerminalServiceClient, *te
 	mux := http.NewServeMux()
 	pattern, handler := nexusv1connect.NewTerminalServiceHandler(svc)
 	mux.Handle(pattern, handler)
-	// Bidi streaming (Attach) needs HTTP/2: an httptest TLS server
+	// Streaming (AttachStream) needs HTTP/2: an httptest TLS server
 	// negotiates it, a plain httptest server does not (505).
 	srv := httptest.NewUnstartedServer(mux)
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return nexusv1connect.NewTerminalServiceClient(srv.Client(), srv.URL), mgr
+}
+
+// attachStream opens an AttachStream for a test: the client call
+// returns the stream, and the handler's error (unknown session or
+// device, duplicate attach_id) surfaces on stream.Err() after
+// Receive returns false — not at the call. Tests that expect an
+// error must drain and read Err; see TestServiceAttachUnknownSession.
+func attachStream(t *testing.T, client nexusv1connect.TerminalServiceClient, ctx context.Context, req *nexusv1.AttachStreamRequest) *connect.ServerStreamForClient[nexusv1.AttachStreamResponse] {
+	t.Helper()
+	stream, err := client.AttachStream(ctx, connect.NewRequest(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stream
+}
+
+// drainAttach reads an attach stream until it ends or the deadline
+// passes, and returns everything it saw plus the terminal error
+// (nil on a clean end). The deadline is a select around a
+// goroutine: Receive blocks while the session is quiet.
+func drainAttach(t *testing.T, stream *connect.ServerStreamForClient[nexusv1.AttachStreamResponse], deadline time.Duration) (string, error) {
+	t.Helper()
+	type result struct {
+		out string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var sb strings.Builder
+		for stream.Receive() {
+			sb.Write(stream.Msg().Data)
+		}
+		done <- result{sb.String(), stream.Err()}
+	}()
+	select {
+	case r := <-done:
+		return r.out, r.err
+	case <-time.After(deadline):
+		t.Fatal("attach stream did not end before the deadline")
+		return "", nil
+	}
 }
 
 // TestServiceExecStream: ExecStream streams chunks as they arrive
@@ -439,7 +492,7 @@ func TestServiceExecUnknownDevice(t *testing.T) {
 }
 
 // TestServiceOpenAttach: open a session, then attach and read its
-// output (replay or live) through the bidi stream.
+// output (replay or live) through the AttachStream.
 func TestServiceOpenAttach(t *testing.T) {
 	client, _ := testTerminalClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -453,33 +506,33 @@ func TestServiceOpenAttach(t *testing.T) {
 	if open.Msg.SessionId == "" {
 		t.Fatal("empty session id")
 	}
-	stream := client.Attach(ctx)
-	if err := stream.Send(&nexusv1.AttachRequest{SessionId: open.Msg.SessionId}); err != nil {
-		t.Fatal(err)
-	}
-	var sb strings.Builder
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		msg, err := stream.Receive()
-		if err != nil {
-			// A clean end (the session exited, the handler closed
-			// the stream) is an error wrapping io.EOF in
-			// connect-go, not a failure — check what we got.
-			if errors.Is(err, io.EOF) {
-				break
+	stream := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, AttachId: "test-open-attach",
+	})
+	// Read until hello-attach arrives, in a goroutine with a
+	// deadline: the stream ends cleanly when the session exits, so
+	// a plain drain would wait for the end; here the content is
+	// the assertion, not the end.
+	found := make(chan string, 1)
+	go func() {
+		var sb strings.Builder
+		for stream.Receive() {
+			sb.Write(stream.Msg().Data)
+			if strings.Contains(sb.String(), "hello-attach") {
+				found <- sb.String()
+				return
 			}
-			t.Fatalf("receive: %v (got %q)", err, sb.String())
 		}
-		sb.Write(msg.Data)
-		if strings.Contains(sb.String(), "hello-attach") {
-			break
+		found <- sb.String()
+	}()
+	select {
+	case out := <-found:
+		if !strings.Contains(out, "hello-attach") {
+			t.Fatalf("attach output %q never contained hello-attach", out)
 		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("attach output never contained hello-attach")
 	}
-	if !strings.Contains(sb.String(), "hello-attach") {
-		t.Fatalf("attach output %q never contained hello-attach", sb.String())
-	}
-	_ = stream.CloseRequest()
-	_ = stream.CloseResponse()
 }
 
 // TestServiceListSessions: ListSessions returns exactly what
@@ -561,13 +614,14 @@ func TestServiceAttachUnknownSession(t *testing.T) {
 	client, _ := testTerminalClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream := client.Attach(ctx)
-	if err := stream.Send(&nexusv1.AttachRequest{SessionId: "sess-nope"}); err != nil {
-		t.Fatal(err)
-	}
-	_, err := stream.Receive()
+	stream := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: "sess-nope", AttachId: "test-unknown-session",
+	})
+	// The handler's NotFound surfaces on the stream, not at the
+	// call: drain and read Err.
+	out, err := drainAttach(t, stream, 10*time.Second)
 	if err == nil {
-		t.Fatal("expected an error for an unknown session")
+		t.Fatalf("expected NotFound for an unknown session, stream ended cleanly (got %q)", out)
 	}
 	if connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("code = %v, want NotFound (%v)", connect.CodeOf(err), err)
@@ -609,42 +663,32 @@ func TestServiceAttachReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream := client.Attach(ctx)
-	if err := stream.Send(&nexusv1.AttachRequest{SessionId: open.Msg.SessionId, ReadOnly: true}); err != nil {
-		t.Fatal(err)
-	}
-	// Type into the read-only attach: the bytes must be dropped.
+	// The timer starts BEFORE the attach call: it measures the
+	// read's ~3s wait (from session start to "got: done"), not
+	// the attach itself — the call returns at once (the handler's
+	// empty first frame), so the clock must start here for the
+	// assertion below to mean anything.
 	start := time.Now()
-	if err := stream.Send(&nexusv1.AttachRequest{SessionId: open.Msg.SessionId, Stdin: []byte("typed-input\n")}); err != nil {
+	stream := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, ReadOnly: true, AttachId: "test-read-only",
+	})
+	// Type into the read-only attach: the bytes must be dropped.
+	if _, err := client.SendInput(ctx, connect.NewRequest(&nexusv1.SendInputRequest{
+		AttachId: "test-read-only", SessionId: open.Msg.SessionId, Stdin: []byte("typed-input\n"),
+	})); err != nil {
 		t.Fatal(err)
 	}
-	var sb strings.Builder
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		msg, err := stream.Receive()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			t.Fatalf("receive: %v (got %q)", err, sb.String())
-		}
-		sb.Write(msg.Data)
-		if strings.Contains(sb.String(), " done") {
-			break
-		}
-	}
+	out, _ := drainAttach(t, stream, 10*time.Second)
 	elapsed := time.Since(start)
-	if !strings.Contains(sb.String(), "got: done") {
-		t.Fatalf("attach output %q never contained \"got: done\" (input leaked or read failed)", sb.String())
+	if !strings.Contains(out, "got: done") {
+		t.Fatalf("attach output %q never contained \"got: done\" (input leaked or read failed)", out)
 	}
-	if strings.Contains(sb.String(), "typed-input") {
-		t.Fatalf("read-only attach leaked input into the session: %q", sb.String())
+	if strings.Contains(out, "typed-input") {
+		t.Fatalf("read-only attach leaked input into the session: %q", out)
 	}
 	if elapsed < 2*time.Second {
 		t.Fatalf("read returned after %v, want ~3s (input must have been delivered, not dropped)", elapsed)
 	}
-	_ = stream.CloseRequest()
-	_ = stream.CloseResponse()
 }
 
 // TestServiceAttachUnknownDevice maps a remote attach to an unknown
@@ -653,15 +697,165 @@ func TestServiceAttachUnknownDevice(t *testing.T) {
 	client, _ := testTerminalClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	stream := client.Attach(ctx)
-	if err := stream.Send(&nexusv1.AttachRequest{SessionId: "sess-1", Device: "no-such-device"}); err != nil {
-		t.Fatal(err)
-	}
-	_, err := stream.Receive()
+	stream := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: "sess-1", Device: "no-such-device", AttachId: "test-unknown-device",
+	})
+	out, err := drainAttach(t, stream, 10*time.Second)
 	if err == nil {
-		t.Fatal("expected an error for an unknown device")
+		t.Fatalf("expected NotFound for an unknown device, stream ended cleanly (got %q)", out)
 	}
 	if connect.CodeOf(err) != connect.CodeNotFound {
 		t.Fatalf("code = %v, want NotFound (%v)", connect.CodeOf(err), err)
 	}
+}
+
+// TestServiceSendInputUnknownAttach (split, I5-E route B): SendInput
+// to an attach_id with no live AttachStream is NotFound — the
+// client re-attaches instead of believing its keystrokes arrived.
+func TestServiceSendInputUnknownAttach(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := client.SendInput(ctx, connect.NewRequest(&nexusv1.SendInputRequest{
+		AttachId: "no-such-attach", Stdin: []byte("x"),
+	}))
+	if err == nil {
+		t.Fatal("expected NotFound for an unknown attach_id")
+	}
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (%v)", connect.CodeOf(err), err)
+	}
+}
+
+// TestServiceSendInputSessionMismatch (split, I5-E route B): a
+// SendInput whose session_id names a different session than the
+// attach's is InvalidArgument — the caller mixed up two attaches.
+func TestServiceSendInputSessionMismatch(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		Device: "", Command: "sleep 30",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The AttachStream call returns at once even though the session
+	// prints nothing (the handler's empty first frame): the attach
+	// is live by the time this returns, so the SendInput below
+	// finds it registered.
+	_ = attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, AttachId: "test-mismatch",
+	})
+	_, err = client.SendInput(ctx, connect.NewRequest(&nexusv1.SendInputRequest{
+		AttachId: "test-mismatch", SessionId: "sess-other", Stdin: []byte("x"),
+	}))
+	if err == nil {
+		t.Fatal("expected InvalidArgument for a session_id mismatch")
+	}
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("code = %v, want InvalidArgument (%v)", connect.CodeOf(err), err)
+	}
+}
+
+// TestServiceAttachStreamDuplicateAttachID (split, I5-E route B): a
+// second AttachStream with an attach_id that is already live ends
+// with AlreadyExists, and the first attach keeps working.
+func TestServiceAttachStreamDuplicateAttachID(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		Device: "", Command: "sleep 30",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Long-lived session: the first attach must stay registered
+	// while the second attempts — an `echo` session exits at once
+	// and its handler unregisters before the second attach runs,
+	// which would make the duplicate check vacuous.
+	first := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, AttachId: "test-dup",
+	})
+	second := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, AttachId: "test-dup",
+	})
+	out, err := drainAttach(t, second, 10*time.Second)
+	if err == nil {
+		t.Fatalf("expected AlreadyExists for a duplicate attach_id, stream ended cleanly (got %q)", out)
+	}
+	if connect.CodeOf(err) != connect.CodeAlreadyExists {
+		t.Fatalf("code = %v, want AlreadyExists (%v)", connect.CodeOf(err), err)
+	}
+	// The first attach is untouched: SendInput on its attach_id
+	// still succeeds (NotFound would mean the registry entry died
+	// with the duplicate attempt).
+	if _, err := client.SendInput(ctx, connect.NewRequest(&nexusv1.SendInputRequest{
+		AttachId: "test-dup", Stdin: []byte("x"),
+	})); err != nil {
+		t.Fatalf("SendInput on the first attach failed: %v", err)
+	}
+	_ = first
+}
+
+// TestServiceAttachStreamTwoAttachesIsolated (split, I5-E route B,
+// R08): two attaches to one session each get the full output, and
+// detaching one does not close the other.
+func TestServiceAttachStreamTwoAttachesIsolated(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		Device: "", Command: "echo hello-two",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, AttachId: "test-two-a",
+	})
+	b := attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, AttachId: "test-two-b",
+	})
+	outA, _ := drainAttach(t, a, 10*time.Second)
+	outB, _ := drainAttach(t, b, 10*time.Second)
+	if !strings.Contains(outA, "hello-two") {
+		t.Fatalf("attach A output %q never contained hello-two", outA)
+	}
+	if !strings.Contains(outB, "hello-two") {
+		t.Fatalf("attach B output %q never contained hello-two", outB)
+	}
+}
+
+// TestServiceAttachStreamAppliesInitialSize (split, I5-E route B):
+// the old bidi Attach ignored the first message's size (it only
+// applied cols/rows from later frames). The split carries the size
+// in the one request, so the session's record shows it right away.
+func TestServiceAttachStreamAppliesInitialSize(t *testing.T) {
+	client, _ := testTerminalClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	open, err := client.OpenSession(ctx, connect.NewRequest(&nexusv1.OpenSessionRequest{
+		Device: "", Command: "sleep 30",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = attachStream(t, client, ctx, &nexusv1.AttachStreamRequest{
+		SessionId: open.Msg.SessionId, AttachId: "test-size", Cols: 120, Rows: 30,
+	})
+	list, err := client.ListSessions(ctx, connect.NewRequest(&nexusv1.ListSessionsRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range list.Msg.GetSessions() {
+		if s.GetSessionId() == open.Msg.SessionId {
+			if s.GetCols() != 120 || s.GetRows() != 30 {
+				t.Fatalf("session size = %dx%d, want 120x30", s.GetCols(), s.GetRows())
+			}
+			return
+		}
+	}
+	t.Fatalf("session %s not in ListSessions", open.Msg.SessionId)
 }

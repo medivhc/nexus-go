@@ -30,15 +30,13 @@ export function Services() {
   const unreachable = servicesLoad.data?.unreachableDevices ?? [];
   // Remote desktop (R77/R78, I5 C1): discover this machine's
   // VNC/RDP servers on demand; published VNC/RDP services open
-  // in the browser viewer (owner mode, via the loopback token the
-  // console itself was opened with).
+  // in the browser viewer (owner mode — the Desktop page reads the
+  // token from the ApiClient's memory, so the link carries no
+  // token; the old window.location.search source was dead code:
+  // the app strips ?token= at startup, R32).
   const [servers, setServers] = useState<DesktopServer[] | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const [discoverError, setDiscoverError] = useState("");
-  const loopbackToken =
-    typeof window !== "undefined"
-      ? new URLSearchParams(window.location.search).get("token") ?? ""
-      : "";
   const discover = async () => {
     setDiscovering(true);
     setDiscoverError("");
@@ -53,7 +51,12 @@ export function Services() {
   const desktopServices = services.filter(
     (s) =>
       s.proto === "tcp" &&
-      (s.name.split(".")[0] === "vnc" || s.name.split(".")[0] === "rdp"),
+      (s.name.split(".")[0] === "vnc" ||
+        s.name.split(".")[0] === "rdp" ||
+        // The desktop group's own services (e.g. desktop-xc) are
+        // VNC/RDP too, but their names do not start with vnc/rdp
+        // (route B: desktop-xc had no "在浏览器中打开" entry).
+        s.group === "desktop"),
   );
   // Revoke only applies to services published on this device: the
   // daemon refuses a remote revoke, so the button is hidden for
@@ -185,7 +188,7 @@ export function Services() {
                   </span>
                   <a
                     className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/10"
-                    href={`#/desktop?service=${encodeURIComponent(s.name)}${loopbackToken ? `&token=${encodeURIComponent(loopbackToken)}` : ""}`}
+                    href={`#/desktop?service=${encodeURIComponent(s.name)}`}
                   >
                     在浏览器中打开
                   </a>

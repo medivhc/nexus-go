@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -237,8 +239,15 @@ func closeSession(client nexusv1connect.TerminalServiceClient, id string, kill b
 // detaches (Ctrl-]), when the session's process exits, or when the
 // daemon closes the stream. Stdin EOF only stops input (see the
 // handler); the attach then waits for the session to exit.
+//
+// Split (I5-E, route B): the old bidi Attach is gone. Output comes
+// from AttachStream (server streaming), input goes on SendInput
+// (unary), keyed by one client-generated attach_id. The browser's
+// fetch transport cannot send a streaming request body, so the
+// bidi form could never establish from the console; the split is
+// the one control-plane API for CLI, Web, agent, and doctor (G03).
 func attachLoop(client nexusv1connect.TerminalServiceClient, id string) error {
-	return attachLoopFirst(client, &nexusv1.AttachRequest{SessionId: id})
+	return attachLoopFirst(client, &nexusv1.AttachStreamRequest{SessionId: id})
 }
 
 // attachLoopFirst is attachLoop with a caller-built first message:
@@ -246,7 +255,7 @@ func attachLoop(client nexusv1connect.TerminalServiceClient, id string) error {
 // (Device set) as a read-only guest (ReadOnly set), and the server
 // drops the guest's keystrokes — the stdin pump still runs, but
 // its bytes never reach the session.
-func attachLoopFirst(client nexusv1connect.TerminalServiceClient, first *nexusv1.AttachRequest) error {
+func attachLoopFirst(client nexusv1connect.TerminalServiceClient, first *nexusv1.AttachStreamRequest) error {
 	id := first.GetSessionId()
 	stdinFD := int(os.Stdin.Fd())
 	isTTY := term.IsTerminal(stdinFD)
@@ -270,25 +279,55 @@ func attachLoopFirst(client nexusv1connect.TerminalServiceClient, first *nexusv1
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stream := client.Attach(ctx)
+	// The attach_id keys SendInput to this AttachStream. The server
+	// never invents one, so the client generates it: 16 random
+	// bytes, hex — unique per attach even across processes, no new
+	// dependency.
+	var randBuf [16]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		return fmt.Errorf("terminal: cannot generate attach_id: %w", err)
+	}
+	attachID := "cli-" + hex.EncodeToString(randBuf[:])
+	stream, err := client.AttachStream(ctx, connect.NewRequest(&nexusv1.AttachStreamRequest{
+		SessionId: first.GetSessionId(),
+		Device:    first.GetDevice(),
+		ReadOnly:  first.GetReadOnly(),
+		AttachId:  attachID,
+		Cols:      int32(cols),
+		Rows:      int32(rows),
+	}))
+	if err != nil {
+		return err
+	}
+
+	// send delivers one SendInput. A chain, not a pool: the stdin
+	// pump and the resize watcher share it under a mutex, so
+	// keystrokes arrive in order. A SendInput error is swallowed
+	// here (the output pump below is the one that reports it):
+	// the server ends the output stream with Unavailable when
+	// delivery fails, so the attach ends there, not in a pump
+	// that has no stdout to write to.
 	var sendMu sync.Mutex
-	send := func(m *nexusv1.AttachRequest) error {
+	send := func(stdin []byte, c, r int32) {
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		return stream.Send(m)
-	}
-	if err := send(func() *nexusv1.AttachRequest {
-		first.Cols, first.Rows = int32(cols), int32(rows)
-		return first
-	}()); err != nil {
-		return err
+		_, _ = client.SendInput(ctx, connect.NewRequest(&nexusv1.SendInputRequest{
+			AttachId:  attachID,
+			SessionId: id,
+			Stdin:     stdin,
+			Cols:      c,
+			Rows:      r,
+		}))
 	}
 
 	// Window resizes follow the local terminal (TTY only). The
 	// mechanism is per-platform (SIGWINCH on Unix, polling on
 	// Windows) — see resize_unix.go / resize_windows.go.
 	if isTTY {
-		stopResize := watchResize(stdinFD, id, send)
+		stopResize := watchResize(stdinFD, id, func(m *nexusv1.SendInputRequest) error {
+			send(m.GetStdin(), m.GetCols(), m.GetRows())
+			return nil
+		})
 		defer stopResize()
 	}
 
@@ -303,52 +342,47 @@ func attachLoopFirst(client nexusv1connect.TerminalServiceClient, first *nexusv1
 				if isTTY {
 					if idx := bytes.IndexByte(chunk, 0x1d); idx >= 0 {
 						if idx > 0 {
-							_ = send(&nexusv1.AttachRequest{SessionId: id, Stdin: chunk[:idx]})
+							send(chunk[:idx], 0, 0)
 						}
-						_ = stream.CloseRequest()
 						cancel()
 						return
 					}
 				}
-				if err := send(&nexusv1.AttachRequest{SessionId: id, Stdin: chunk}); err != nil {
-					return
-				}
+				send(chunk, 0, 0)
 			}
 			if err != nil {
-				// io.EOF (or a read error): half-close the request
-				// stream, which tells the server no more input is
-				// coming. The attach does NOT end here: the server
-				// keeps sending output until the session's process
-				// exits (like ssh, where stdin EOF does not end
-				// the session). Do not cancel the context — that
-				// would discard the replay the server is about to
-				// send. A dead daemon closes its sockets, which
-				// ends our Receive promptly; there is no grace
-				// timer to get wrong.
-				_ = stream.CloseRequest()
+				// io.EOF (or a read error): no more input is
+				// coming. The attach does NOT end here: the
+				// server keeps sending output until the session's
+				// process exits (like ssh, where stdin EOF does
+				// not end the session). Do not cancel the
+				// context — that would discard the replay the
+				// server is about to send. A dead daemon closes
+				// its sockets, which ends our Receive promptly;
+				// there is no grace timer to get wrong.
 				return
 			}
 		}
 	}()
 
-	// Output pump: session bytes to stdout. Any receive error ends
-	// the attach: an error wrapping io.EOF when the server closes
-	// the stream (session ended, or we detached) — that is
-	// connect-go's end-of-stream signal, not a failure — or a real
-	// error when the daemon went away.
-	for {
-		msg, err := stream.Receive()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil // we detached; that is not an error.
-			}
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-		if _, err := os.Stdout.Write(msg.Data); err != nil {
+	// Output pump: session bytes to stdout. The stream ends when
+	// the server closes it (session ended, or we detached) — then
+	// Receive returns false and Err is nil (a clean end, not a
+	// failure) — or with a real error when the daemon went away or
+	// broke the attach (SendInput delivery failure: Unavailable).
+	for stream.Receive() {
+		if _, err := os.Stdout.Write(stream.Msg().Data); err != nil {
 			return err
 		}
 	}
+	if err := stream.Err(); err != nil {
+		if ctx.Err() != nil {
+			return nil // we detached; that is not an error.
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }

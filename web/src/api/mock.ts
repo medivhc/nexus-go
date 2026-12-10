@@ -814,6 +814,13 @@ export class MockApi implements Api {
     // falls back to copying the .internal address.
     return null;
   }
+
+  loopbackToken(): string | undefined {
+    // Mock mode has no loopback token: owner desktop correctly
+    // reports "缺少凭证" instead of opening a viewer that cannot
+    // connect.
+    return undefined;
+  }
   // ask_human push + shares (I5 C1): canned mock data in the same
   // shape as the live API, so the new pages render in mock mode.
   // watchQuestions replays the one pending question and then ends

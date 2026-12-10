@@ -20,7 +20,7 @@ import (
 // by attachLoop before this starts, so a resize is never lost, only
 // briefly delayed. The returned func stops the poller; call it
 // (deferred) when the attach ends.
-func watchResize(stdinFD int, id string, send func(*nexusv1.AttachRequest) error) func() {
+func watchResize(stdinFD int, id string, send func(*nexusv1.SendInputRequest) error) func() {
 	stop := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(500 * time.Millisecond)
@@ -36,7 +36,7 @@ func watchResize(stdinFD int, id string, send func(*nexusv1.AttachRequest) error
 			case <-ticker.C:
 				if c, r, err := term.GetSize(stdinFD); err == nil && (c != cols || r != rows) {
 					cols, rows = c, r
-					_ = send(&nexusv1.AttachRequest{SessionId: id, Cols: int32(c), Rows: int32(r)})
+					_ = send(&nexusv1.SendInputRequest{SessionId: id, Cols: int32(c), Rows: int32(r)})
 				}
 			}
 		}

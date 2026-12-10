@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { AttachRequest, AttachResponse, CloseSessionRequest, CloseSessionResponse, ExecRequest, ExecResponse, ExecStreamRequest, ExecStreamResponse, ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse } from "./terminal_pb.js";
+import { AttachStreamRequest, AttachStreamResponse, CloseSessionRequest, CloseSessionResponse, ExecRequest, ExecResponse, ExecStreamRequest, ExecStreamResponse, ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse, ResizeRequest, ResizeResponse, SendInputRequest, SendInputResponse } from "./terminal_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -28,16 +28,44 @@ export const TerminalService = {
       kind: MethodKind.Unary,
     },
     /**
-     * Attach streams a session both ways: client stdin / resize in,
-     * session output out. Each attached client is isolated (R08).
+     * AttachStream opens a server-streaming attach: the client sends
+     * one request (session, device, read_only, attach_id, size) and
+     * the server replays scrollback first, then live output, until
+     * the session ends or the client disconnects. Input travels on
+     * SendInput, keyed by the same attach_id.
      *
-     * @generated from rpc nexus.v1.TerminalService.Attach
+     * The split exists because the browser's fetch transport cannot
+     * send a streaming request body (connect-web 1.7.0: "The fetch
+     * API does not support streaming request bodies"), so the old
+     * bidi Attach could never establish from the console (route B,
+     * I5-E: the request never left the browser). The CLI uses the
+     * same two RPCs (G03: one control-plane API for CLI/Web/agent/
+     * doctor) — the old bidi Attach is gone, not kept alongside.
+     *
+     * @generated from rpc nexus.v1.TerminalService.AttachStream
      */
-    attach: {
-      name: "Attach",
-      I: AttachRequest,
-      O: AttachResponse,
-      kind: MethodKind.BiDiStreaming,
+    attachStream: {
+      name: "AttachStream",
+      I: AttachStreamRequest,
+      O: AttachStreamResponse,
+      kind: MethodKind.ServerStreaming,
+    },
+    /**
+     * SendInput delivers stdin bytes and/or a resize to a live
+     * attach, keyed by attach_id. Unknown attach -> NotFound
+     * (re-attach); a delivery failure -> Unavailable, and the server
+     * also ends the output stream, so the client re-attaches instead
+     * of typing into a void. Read-only attaches drop input at the
+     * door (same as the old bidi pump): the call succeeds, the bytes
+     * never reach the session.
+     *
+     * @generated from rpc nexus.v1.TerminalService.SendInput
+     */
+    sendInput: {
+      name: "SendInput",
+      I: SendInputRequest,
+      O: SendInputResponse,
+      kind: MethodKind.Unary,
     },
     /**
      * Exec runs one command and returns structured output (R09, R19).

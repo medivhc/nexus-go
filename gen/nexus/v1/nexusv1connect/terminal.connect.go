@@ -36,8 +36,12 @@ const (
 	// TerminalServiceOpenSessionProcedure is the fully-qualified name of the TerminalService's
 	// OpenSession RPC.
 	TerminalServiceOpenSessionProcedure = "/nexus.v1.TerminalService/OpenSession"
-	// TerminalServiceAttachProcedure is the fully-qualified name of the TerminalService's Attach RPC.
-	TerminalServiceAttachProcedure = "/nexus.v1.TerminalService/Attach"
+	// TerminalServiceAttachStreamProcedure is the fully-qualified name of the TerminalService's
+	// AttachStream RPC.
+	TerminalServiceAttachStreamProcedure = "/nexus.v1.TerminalService/AttachStream"
+	// TerminalServiceSendInputProcedure is the fully-qualified name of the TerminalService's SendInput
+	// RPC.
+	TerminalServiceSendInputProcedure = "/nexus.v1.TerminalService/SendInput"
 	// TerminalServiceExecProcedure is the fully-qualified name of the TerminalService's Exec RPC.
 	TerminalServiceExecProcedure = "/nexus.v1.TerminalService/Exec"
 	// TerminalServiceExecStreamProcedure is the fully-qualified name of the TerminalService's
@@ -57,9 +61,28 @@ const (
 type TerminalServiceClient interface {
 	// OpenSession starts a persistent session on a device.
 	OpenSession(context.Context, *connect.Request[v1.OpenSessionRequest]) (*connect.Response[v1.OpenSessionResponse], error)
-	// Attach streams a session both ways: client stdin / resize in,
-	// session output out. Each attached client is isolated (R08).
-	Attach(context.Context) *connect.BidiStreamForClient[v1.AttachRequest, v1.AttachResponse]
+	// AttachStream opens a server-streaming attach: the client sends
+	// one request (session, device, read_only, attach_id, size) and
+	// the server replays scrollback first, then live output, until
+	// the session ends or the client disconnects. Input travels on
+	// SendInput, keyed by the same attach_id.
+	//
+	// The split exists because the browser's fetch transport cannot
+	// send a streaming request body (connect-web 1.7.0: "The fetch
+	// API does not support streaming request bodies"), so the old
+	// bidi Attach could never establish from the console (route B,
+	// I5-E: the request never left the browser). The CLI uses the
+	// same two RPCs (G03: one control-plane API for CLI/Web/agent/
+	// doctor) — the old bidi Attach is gone, not kept alongside.
+	AttachStream(context.Context, *connect.Request[v1.AttachStreamRequest]) (*connect.ServerStreamForClient[v1.AttachStreamResponse], error)
+	// SendInput delivers stdin bytes and/or a resize to a live
+	// attach, keyed by attach_id. Unknown attach -> NotFound
+	// (re-attach); a delivery failure -> Unavailable, and the server
+	// also ends the output stream, so the client re-attaches instead
+	// of typing into a void. Read-only attaches drop input at the
+	// door (same as the old bidi pump): the call succeeds, the bytes
+	// never reach the session.
+	SendInput(context.Context, *connect.Request[v1.SendInputRequest]) (*connect.Response[v1.SendInputResponse], error)
 	// Exec runs one command and returns structured output (R09, R19).
 	Exec(context.Context, *connect.Request[v1.ExecRequest]) (*connect.Response[v1.ExecResponse], error)
 	// ExecStream is Exec with live output (I4 M4 polish): one message
@@ -101,10 +124,16 @@ func NewTerminalServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(terminalServiceMethods.ByName("OpenSession")),
 			connect.WithClientOptions(opts...),
 		),
-		attach: connect.NewClient[v1.AttachRequest, v1.AttachResponse](
+		attachStream: connect.NewClient[v1.AttachStreamRequest, v1.AttachStreamResponse](
 			httpClient,
-			baseURL+TerminalServiceAttachProcedure,
-			connect.WithSchema(terminalServiceMethods.ByName("Attach")),
+			baseURL+TerminalServiceAttachStreamProcedure,
+			connect.WithSchema(terminalServiceMethods.ByName("AttachStream")),
+			connect.WithClientOptions(opts...),
+		),
+		sendInput: connect.NewClient[v1.SendInputRequest, v1.SendInputResponse](
+			httpClient,
+			baseURL+TerminalServiceSendInputProcedure,
+			connect.WithSchema(terminalServiceMethods.ByName("SendInput")),
 			connect.WithClientOptions(opts...),
 		),
 		exec: connect.NewClient[v1.ExecRequest, v1.ExecResponse](
@@ -143,7 +172,8 @@ func NewTerminalServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 // terminalServiceClient implements TerminalServiceClient.
 type terminalServiceClient struct {
 	openSession  *connect.Client[v1.OpenSessionRequest, v1.OpenSessionResponse]
-	attach       *connect.Client[v1.AttachRequest, v1.AttachResponse]
+	attachStream *connect.Client[v1.AttachStreamRequest, v1.AttachStreamResponse]
+	sendInput    *connect.Client[v1.SendInputRequest, v1.SendInputResponse]
 	exec         *connect.Client[v1.ExecRequest, v1.ExecResponse]
 	execStream   *connect.Client[v1.ExecStreamRequest, v1.ExecStreamResponse]
 	closeSession *connect.Client[v1.CloseSessionRequest, v1.CloseSessionResponse]
@@ -156,9 +186,14 @@ func (c *terminalServiceClient) OpenSession(ctx context.Context, req *connect.Re
 	return c.openSession.CallUnary(ctx, req)
 }
 
-// Attach calls nexus.v1.TerminalService.Attach.
-func (c *terminalServiceClient) Attach(ctx context.Context) *connect.BidiStreamForClient[v1.AttachRequest, v1.AttachResponse] {
-	return c.attach.CallBidiStream(ctx)
+// AttachStream calls nexus.v1.TerminalService.AttachStream.
+func (c *terminalServiceClient) AttachStream(ctx context.Context, req *connect.Request[v1.AttachStreamRequest]) (*connect.ServerStreamForClient[v1.AttachStreamResponse], error) {
+	return c.attachStream.CallServerStream(ctx, req)
+}
+
+// SendInput calls nexus.v1.TerminalService.SendInput.
+func (c *terminalServiceClient) SendInput(ctx context.Context, req *connect.Request[v1.SendInputRequest]) (*connect.Response[v1.SendInputResponse], error) {
+	return c.sendInput.CallUnary(ctx, req)
 }
 
 // Exec calls nexus.v1.TerminalService.Exec.
@@ -190,9 +225,28 @@ func (c *terminalServiceClient) ListSessions(ctx context.Context, req *connect.R
 type TerminalServiceHandler interface {
 	// OpenSession starts a persistent session on a device.
 	OpenSession(context.Context, *connect.Request[v1.OpenSessionRequest]) (*connect.Response[v1.OpenSessionResponse], error)
-	// Attach streams a session both ways: client stdin / resize in,
-	// session output out. Each attached client is isolated (R08).
-	Attach(context.Context, *connect.BidiStream[v1.AttachRequest, v1.AttachResponse]) error
+	// AttachStream opens a server-streaming attach: the client sends
+	// one request (session, device, read_only, attach_id, size) and
+	// the server replays scrollback first, then live output, until
+	// the session ends or the client disconnects. Input travels on
+	// SendInput, keyed by the same attach_id.
+	//
+	// The split exists because the browser's fetch transport cannot
+	// send a streaming request body (connect-web 1.7.0: "The fetch
+	// API does not support streaming request bodies"), so the old
+	// bidi Attach could never establish from the console (route B,
+	// I5-E: the request never left the browser). The CLI uses the
+	// same two RPCs (G03: one control-plane API for CLI/Web/agent/
+	// doctor) — the old bidi Attach is gone, not kept alongside.
+	AttachStream(context.Context, *connect.Request[v1.AttachStreamRequest], *connect.ServerStream[v1.AttachStreamResponse]) error
+	// SendInput delivers stdin bytes and/or a resize to a live
+	// attach, keyed by attach_id. Unknown attach -> NotFound
+	// (re-attach); a delivery failure -> Unavailable, and the server
+	// also ends the output stream, so the client re-attaches instead
+	// of typing into a void. Read-only attaches drop input at the
+	// door (same as the old bidi pump): the call succeeds, the bytes
+	// never reach the session.
+	SendInput(context.Context, *connect.Request[v1.SendInputRequest]) (*connect.Response[v1.SendInputResponse], error)
 	// Exec runs one command and returns structured output (R09, R19).
 	Exec(context.Context, *connect.Request[v1.ExecRequest]) (*connect.Response[v1.ExecResponse], error)
 	// ExecStream is Exec with live output (I4 M4 polish): one message
@@ -230,10 +284,16 @@ func NewTerminalServiceHandler(svc TerminalServiceHandler, opts ...connect.Handl
 		connect.WithSchema(terminalServiceMethods.ByName("OpenSession")),
 		connect.WithHandlerOptions(opts...),
 	)
-	terminalServiceAttachHandler := connect.NewBidiStreamHandler(
-		TerminalServiceAttachProcedure,
-		svc.Attach,
-		connect.WithSchema(terminalServiceMethods.ByName("Attach")),
+	terminalServiceAttachStreamHandler := connect.NewServerStreamHandler(
+		TerminalServiceAttachStreamProcedure,
+		svc.AttachStream,
+		connect.WithSchema(terminalServiceMethods.ByName("AttachStream")),
+		connect.WithHandlerOptions(opts...),
+	)
+	terminalServiceSendInputHandler := connect.NewUnaryHandler(
+		TerminalServiceSendInputProcedure,
+		svc.SendInput,
+		connect.WithSchema(terminalServiceMethods.ByName("SendInput")),
 		connect.WithHandlerOptions(opts...),
 	)
 	terminalServiceExecHandler := connect.NewUnaryHandler(
@@ -270,8 +330,10 @@ func NewTerminalServiceHandler(svc TerminalServiceHandler, opts ...connect.Handl
 		switch r.URL.Path {
 		case TerminalServiceOpenSessionProcedure:
 			terminalServiceOpenSessionHandler.ServeHTTP(w, r)
-		case TerminalServiceAttachProcedure:
-			terminalServiceAttachHandler.ServeHTTP(w, r)
+		case TerminalServiceAttachStreamProcedure:
+			terminalServiceAttachStreamHandler.ServeHTTP(w, r)
+		case TerminalServiceSendInputProcedure:
+			terminalServiceSendInputHandler.ServeHTTP(w, r)
 		case TerminalServiceExecProcedure:
 			terminalServiceExecHandler.ServeHTTP(w, r)
 		case TerminalServiceExecStreamProcedure:
@@ -295,8 +357,12 @@ func (UnimplementedTerminalServiceHandler) OpenSession(context.Context, *connect
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.OpenSession is not implemented"))
 }
 
-func (UnimplementedTerminalServiceHandler) Attach(context.Context, *connect.BidiStream[v1.AttachRequest, v1.AttachResponse]) error {
-	return connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.Attach is not implemented"))
+func (UnimplementedTerminalServiceHandler) AttachStream(context.Context, *connect.Request[v1.AttachStreamRequest], *connect.ServerStream[v1.AttachStreamResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.AttachStream is not implemented"))
+}
+
+func (UnimplementedTerminalServiceHandler) SendInput(context.Context, *connect.Request[v1.SendInputRequest]) (*connect.Response[v1.SendInputResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.TerminalService.SendInput is not implemented"))
 }
 
 func (UnimplementedTerminalServiceHandler) Exec(context.Context, *connect.Request[v1.ExecRequest]) (*connect.Response[v1.ExecResponse], error) {

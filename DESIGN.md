@@ -211,7 +211,7 @@ func Join(code string) (RosterEntry, error)  // 凭短码入网（唯一入网�
   | 服务 | 方法（示例） | 消费方 |
   | --- | --- | --- |
   | NodeService | ListDevices、GetDevice、Join、Revoke、RotateRoot | M10、M11 |
-  | TerminalService | OpenSession、Attach、Exec、Resize（server streaming 回推输出） | M4、M9、M10 |
+  | TerminalService | OpenSession、AttachStream、SendInput、Exec、Resize（server streaming 回推输出） | M4、M9、M10 |
   | DirectoryService | ListServices、PublishService、Resolve | M5、M10 |
   | RoutingService | ListRules、SetRule、ExplainRoute、Simulate | M5、M10 |
   | DoctorService | RunChecks（streaming 逐项回推）、GetReport | M11 |

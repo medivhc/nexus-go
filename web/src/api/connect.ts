@@ -67,10 +67,11 @@ import {
   RunRemoteChecksRequest,
 } from "../gen/nexus/v1/doctor_pb.js";
 import {
-  AttachRequest,
+  AttachStreamRequest,
   CloseSessionRequest,
   ListSessionsRequest,
   OpenSessionRequest,
+  SendInputRequest,
 } from "../gen/nexus/v1/terminal_pb.js";
 import {
   GetSecretRequest,
@@ -107,6 +108,24 @@ function b64urlDecode(s: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+// newAttachId generates one client-side attach_id for AttachStream /
+// SendInput: 16 random bytes, hex. getRandomValues (unlike
+// randomUUID) is available outside secure contexts too — the console
+// is also served over mesh/LAN IPs — with a Math.random fallback so
+// an attach never fails for want of an ID.
+function newAttachId(): string {
+  try {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    return (
+      "web-" +
+      [...b].map((x) => x.toString(16).padStart(2, "0")).join("")
+    );
+  } catch {
+    return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
+}
+
 export class ConnectApi implements Api {
   private node: PromiseClient<typeof NodeService>;
   private directory: PromiseClient<typeof DirectoryService>;
@@ -117,7 +136,7 @@ export class ConnectApi implements Api {
   private agent: PromiseClient<typeof AgentService>;
   private share: PromiseClient<typeof ShareService>;
   private baseUrl: string;
-  private loopbackToken: string | undefined;
+  private loopbackTokenValue: string | undefined;
   private sessionToken: string | undefined;
   private sessionReady: Promise<void>;
 
@@ -132,7 +151,7 @@ export class ConnectApi implements Api {
         ? new URLSearchParams(window.location.search).get("token") ??
           undefined
         : undefined);
-    this.loopbackToken = token;
+    this.loopbackTokenValue = token;
     const transport = createConnectTransport({
       baseUrl,
       // Auth header is resolved per call (after the session
@@ -143,8 +162,8 @@ export class ConnectApi implements Api {
           await this.sessionReady;
           if (this.sessionToken) {
             req.header.set("X-Nexus-Web-Session", this.sessionToken);
-          } else if (this.loopbackToken) {
-            req.header.set("X-Nexus-Loopback-Token", this.loopbackToken);
+          } else if (this.loopbackTokenValue) {
+            req.header.set("X-Nexus-Loopback-Token", this.loopbackTokenValue);
           }
           return next(req);
         },
@@ -194,7 +213,7 @@ export class ConnectApi implements Api {
   private async webHeaders(): Promise<Record<string, string>> {
     await this.sessionReady;
     if (this.sessionToken) return { "X-Nexus-Web-Session": this.sessionToken };
-    if (this.loopbackToken) return { "X-Nexus-Loopback-Token": this.loopbackToken };
+    if (this.loopbackTokenValue) return { "X-Nexus-Loopback-Token": this.loopbackTokenValue };
     return {};
   }
 
@@ -401,34 +420,52 @@ export class ConnectApi implements Api {
   }
 
   attachSession(sessionId: string, cb: TerminalCallbacks): TerminalAttach {
-    // Bidi stream: a push queue feeds the request generator; an
-    // AbortController ends the call when the user detaches (R30:
-    // detach keeps the session running server-side).
-    const queue: AttachRequest[] = [];
-    let notify: (() => void) | null = null;
+    // Split (I5-E, route B): the old bidi Attach could never
+    // establish from the browser — connect-web's fetch transport
+    // throws "The fetch API does not support streaming request
+    // bodies" for bidi methods (the request never left the
+    // browser; route B's terminal page sat in a permanent
+    // reconnect loop). Output now comes from AttachStream
+    // (server streaming, which fetch supports); input goes on
+    // SendInput (unary), keyed by one client-generated attach_id.
+    // The Api surface (TerminalAttach) is unchanged — Terminal.tsx
+    // needs no changes.
+    const attachId = newAttachId();
     let closed = false;
     const abort = new AbortController();
-    const push = (req: AttachRequest) => {
+    // Input is a serial chain, not a pool: each SendInput awaits
+    // the previous one, so keystrokes arrive in order. A failed
+    // send is swallowed here — the server ends the output stream
+    // with Unavailable when delivery fails, and the onError below
+    // is the one the page acts on.
+    let chain: Promise<void> = Promise.resolve();
+    const sendInput = (req: SendInputRequest) => {
       if (closed) return;
-      queue.push(req);
-      notify?.();
-      notify = null;
+      chain = chain.then(async () => {
+        if (closed) return;
+        try {
+          await this.terminal.sendInput(req, { signal: abort.signal });
+        } catch {
+          // Swallowed: the stream's onError carries the break.
+        }
+      });
     };
-    const requests = (async function* () {
-      yield new AttachRequest({ sessionId });
-      while (!closed) {
-        while (queue.length > 0) yield queue.shift()!;
-        if (closed) break;
-        await new Promise<void>((resolve) => {
-          notify = resolve;
-        });
-      }
-    })();
     void (async () => {
       try {
-        for await (const res of this.terminal.attach(requests, {
-          signal: abort.signal,
-        })) {
+        // 120x30 is the console's fixed attach size (Terminal.tsx
+        // also sends a resize right after attach): the server
+        // applies it from the request at subscribe time, instead
+        // of ignoring it the way the old bidi first message did.
+        const stream = await this.terminal.attachStream(
+          new AttachStreamRequest({
+            sessionId,
+            attachId,
+            cols: 120,
+            rows: 30,
+          }),
+          { signal: abort.signal },
+        );
+        for await (const res of stream) {
           cb.onData(res.data, res.stream || "stdout");
         }
         if (!closed) cb.onEnd();
@@ -440,14 +477,16 @@ export class ConnectApi implements Api {
     })();
     return {
       send: (data: Uint8Array<ArrayBuffer>) =>
-        push(new AttachRequest({ sessionId, stdin: data })),
+        sendInput(
+          new SendInputRequest({ attachId, sessionId, stdin: data }),
+        ),
       resize: (cols: number, rows: number) =>
-        push(new AttachRequest({ sessionId, cols, rows })),
+        sendInput(
+          new SendInputRequest({ attachId, sessionId, cols, rows }),
+        ),
       close: () => {
         if (closed) return;
         closed = true;
-        notify?.();
-        notify = null;
         abort.abort();
       },
     };
@@ -671,10 +710,14 @@ export class ConnectApi implements Api {
   }
 
   serviceProxyUrl(name: string, path = "/"): string | null {
-    const token = this.sessionToken ?? this.loopbackToken;
+    const token = this.sessionToken ?? this.loopbackTokenValue;
     if (!token) return null;
     const p = path.startsWith("/") ? path : `/${path}`;
     return `${this.baseUrl}/svc/${encodeURIComponent(name)}${p}?token=${encodeURIComponent(token)}`;
+  }
+
+  loopbackToken(): string | undefined {
+    return this.loopbackTokenValue;
   }
   // ask_human push (I5 C1, m8): the console subscribes to the same
   // WatchQuestions stream `nexus agent watch` uses — questions

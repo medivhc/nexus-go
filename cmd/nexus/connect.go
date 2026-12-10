@@ -207,7 +207,7 @@ func connectTerminal(c *control.Client, token string, sh *nexusv1.Share) error {
 	} else {
 		fmt.Fprintf(os.Stderr, "attached to session %s on %s (Ctrl-] detaches)\n", parts[1], parts[0])
 	}
-	return attachLoopFirst(c.Terminal, &nexusv1.AttachRequest{
+	return attachLoopFirst(c.Terminal, &nexusv1.AttachStreamRequest{
 		SessionId: parts[1], Device: parts[0], ReadOnly: sh.GetReadOnly(),
 	})
 }

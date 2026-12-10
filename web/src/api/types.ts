@@ -201,6 +201,14 @@ export interface Api {
    *  proxy in a new tab (R69/R71); null when the console cannot
    *  build one (mock mode). */
   serviceProxyUrl(name: string, path?: string): string | null;
+  /** The loopback token this console was opened with (R32), kept
+   *  only in the ApiClient's memory — the Desktop page reads the
+   *  owner-mode VNC token from here, never from the URL: the app
+   *  strips ?token= at startup, so window.location.search is
+   *  empty by the time any page reads it. Undefined in mock mode
+   *  and when the console was opened without a token (passkey
+   *  login): owner desktop then correctly reports "缺少凭证". */
+  loopbackToken(): string | undefined;
   /** Pending questions on this daemon: the owner's own plus remote
    *  notices pushed from other devices (I5 C1, m8 push). A remote
    *  notice is answered on its origin device, never here. */
