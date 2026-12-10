@@ -311,7 +311,8 @@ func (g *GuestHandler) serveVNCWS(w http.ResponseWriter, r *http.Request) {
 		}
 		// The requested service must be the shared one (compare
 		// resolved full names, so "vnc" matches
-		// "vnc.<device>.internal").
+		// "vnc.<device>.internal" and "desktop-xc" matches
+		// "desktop-xc.<device>.internal").
 		if !sameService(ctx, g.Engine, service, sh.Target) {
 			http.Error(w, "service does not match the share", http.StatusForbidden)
 			return

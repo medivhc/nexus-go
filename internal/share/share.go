@@ -384,11 +384,25 @@ type Guidance struct {
 }
 
 // IsVNCService reports whether a service target is a VNC server
-// (R160): the service name is "vnc" or starts with "vnc.". The
-// same rule picks the RFB-aware filter (Guide's native hint uses it
-// too) — one rule, one place.
+// (R160): the service name is "vnc" or starts with "vnc.", or the
+// service is a desktop service, named "desktop" or starting with
+// "desktop-" / "desktop.". The same rule picks the RFB-aware filter
+// (Guide's native hint uses it too) — one rule, one place.
+//
+// The rule is name-based because the share record carries only the
+// target string: the service group ("desktop" in the registry,
+// which is what the console's Services page filters on) is not
+// available at every call site — Guide is a pure function on the
+// Share, and newSharePump takes only the Share. Desktop services
+// are named desktop-* by the project's convention (E4's desktop-xc),
+// so the name rule and the group filter agree on what counts as a
+// desktop/VNC service. The gate (serveVNCWS) and the filter
+// (newSharePump) MUST agree — a share that passes the gate but gets
+// drop=true would be read-only VNC with no input at all — which is
+// why both call this one function.
 func IsVNCService(target string) bool {
-	return target == "vnc" || strings.HasPrefix(target, "vnc.")
+	return target == "vnc" || strings.HasPrefix(target, "vnc.") ||
+		target == "desktop" || strings.HasPrefix(target, "desktop-") || strings.HasPrefix(target, "desktop.")
 }
 
 // Guide builds the three tiers for a share. The token is needed for

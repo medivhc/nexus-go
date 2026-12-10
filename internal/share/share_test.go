@@ -195,6 +195,40 @@ func TestGuideTiers(t *testing.T) {
 	}
 }
 
+// TestIsVNCService (I5-E route B round 2): the VNC gate covers
+// auto-discovered "vnc" services and hand-published "desktop-*"
+// services alike — the guest /vnc/ws 400 ("share is not a VNC
+// share") came from desktop-xc not matching the vnc-only rule.
+// The gate (serveVNCWS) and the filter (newSharePump) must agree,
+// so both call this one function.
+func TestIsVNCService(t *testing.T) {
+	cases := []struct {
+		target string
+		want   bool
+	}{
+		{"vnc", true},
+		{"vnc.xc-pc-linux.internal", true},
+		{"vnc.2.xc-pc-linux.internal", true},
+		{"desktop", true},
+		{"desktop-xc", true},
+		{"desktop-xc.xc-pc-linux.internal", true},
+		{"desktop.xc-pc-linux.internal", true},
+		{"web-xc", false},
+		{"web-xc.xc-pc-linux.internal", false},
+		{"rdp", false},
+		{"rdp.xc-pc-linux.internal", false},
+		{"vncx", false},
+		{"desktopx", false},
+		{"api-xc", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsVNCService(tc.target); got != tc.want {
+			t.Errorf("IsVNCService(%q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+}
+
 // --- RFB filter ---
 
 // fakeVNCServer drives one side of a handshake against the filter:
