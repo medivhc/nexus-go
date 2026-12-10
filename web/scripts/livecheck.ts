@@ -62,7 +62,10 @@ async function main(): Promise<void> {
   // aborts. The match is Code + the exact full wire message (the
   // m10 rule: never a substring — the server's wording is the
   // contract, and Invite has a second FailedPrecondition, "this
-  // device is in no network", which must NOT be skipped).
+  // device is in no network", which must NOT be skipped). Compare
+  // against rawMessage, not message: ConnectError.message always
+  // carries the "[code] " prefix, so only rawMessage holds the
+  // bare server text (I5-E, R-E1).
   try {
     const inv = await api.invite();
     console.log(
@@ -72,7 +75,7 @@ async function main(): Promise<void> {
     if (
       e instanceof ConnectError &&
       e.code === Code.FailedPrecondition &&
-      e.message ===
+      e.rawMessage ===
         "only the managing device can issue join codes; this device does not hold the root key"
     ) {
       console.log("invite skipped: this device is not the manager (no root key)");
