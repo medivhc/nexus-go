@@ -168,6 +168,14 @@ func (m *Manager) AttachRemote(ctx context.Context, device core.NodeID, id strin
 		m.mu.Unlock()
 		return nil, fmt.Errorf("terminal: session %q is local, not on %q", id, device)
 	}
+	// New remote ref: record it before attaching. saveSoon must
+	// run AFTER the unlock: it needs m.mu itself (Go's Mutex is
+	// not reentrant), and calling it under the lock deadlocks the
+	// handler goroutine holding m.mu forever — wedging every later
+	// terminal operation on this daemon (B1: one share attach
+	// wedged the whole terminal service until restart; direct
+	// attaches never hit it because openRemote saves unlocked).
+	created := false
 	if !ok {
 		s = &session{
 			rec: SessionRecord{
@@ -181,9 +189,12 @@ func (m *Manager) AttachRemote(ctx context.Context, device core.NodeID, id strin
 			logf:     m.logf,
 		}
 		m.sessions[id] = s
-		m.saveSoon()
+		created = true
 	}
 	m.mu.Unlock()
+	if created {
+		m.saveSoon()
+	}
 	return m.attachRemote(ctx, s, fromSeq)
 }
 

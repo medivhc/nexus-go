@@ -159,6 +159,7 @@ func isGuestPath(p string) bool {
 	return len(p) > len("/share/") && p[:len("/share/")] == "/share/" ||
 		len(p) > len("/vnc/") && p[:len("/vnc/")] == "/vnc/"
 }
+
 // SetConsoleHandler mounts the M10 web console's static files on the
 // loopback listener (I3 integration). Call it before ListenLoopback;
 // a nil handler means no console (tests, headless daemons). The

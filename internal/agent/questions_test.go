@@ -284,3 +284,58 @@ func TestQuestionNoteRemoteValidation(t *testing.T) {
 		t.Fatal("remote notice without an id was accepted")
 	}
 }
+
+// TestQuestionNoteAnswered (I5 fix waveC, M2): answering a remote
+// notice on this daemon (the answer is forwarded to the origin)
+// must mark the notice answered locally and emit the [answered]
+// event to live subscribers. Before the fix the notice stayed
+// pending forever and `agent watch` on the answering side never
+// printed the answer.
+func TestQuestionNoteAnswered(t *testing.T) {
+	qs := NewQuestionStore(filepath.Join(t.TempDir(), "questions"))
+	qs.Device = "dev-a"
+	ch, cancel := qs.Subscribe()
+	defer cancel()
+	if err := qs.NoteRemote(Question{
+		ID: "q-remote1", Question: "From elsewhere?", Kind: QuestionText,
+		Options: nil, Status: "pending", CreatedAt: time.Now().Unix(),
+	}, "dev-b"); err != nil {
+		t.Fatal(err)
+	}
+	// Drain the notice event.
+	select {
+	case ev := <-ch:
+		if ev.Event != "notice" {
+			t.Fatalf("first event = %q, want notice", ev.Event)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscriber never heard the remote notice")
+	}
+	qs.NoteAnswered("q-remote1", "the answer")
+	var answered QuestionEvent
+	select {
+	case answered = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscriber never heard the answer to the remote notice")
+	}
+	if answered.Event != "answered" || answered.Question.ID != "q-remote1" || answered.Question.Answer != "the answer" {
+		t.Fatalf("answered event = %+v", answered)
+	}
+	// ListAll shows the notice as answered (not pending).
+	all, err := qs.ListAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Status != "answered" || all[0].Answer != "the answer" {
+		t.Fatalf("ListAll = %+v, want the notice answered", all)
+	}
+	// Re-answering is a no-op: no second event.
+	qs.NoteAnswered("q-remote1", "again")
+	select {
+	case ev := <-ch:
+		t.Fatalf("second NoteAnswered emitted %+v, want silence", ev)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// Unknown ids are no-ops.
+	qs.NoteAnswered("q-nope", "x")
+}

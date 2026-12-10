@@ -637,6 +637,39 @@ func cmdAgentQuestions(args []string) error {
 	if len(args) != 0 {
 		return fmt.Errorf("usage: nexus agent questions")
 	}
+	// List over the daemon RPC, not the files: the RPC returns
+	// ListAll (owned questions plus remote notices), while the
+	// files hold only owned ones — the old file read never showed
+	// a notice from another device, though the help promised
+	// "own + notices" (M2). If the daemon cannot be dialed at
+	// all, fall back to the files (own questions only): the
+	// command stays usable with the daemon down, when there are
+	// no live notices to show anyway.
+	if c, err := control.DialLocal(); err == nil {
+		list, err := c.Agent.ListQuestions(context.Background(), connect.NewRequest(&nexusv1.ListQuestionsRequest{}))
+		if err != nil {
+			return err
+		}
+		if len(list.Msg.Questions) == 0 {
+			fmt.Println("no questions")
+			return nil
+		}
+		for _, q := range list.Msg.Questions {
+			opts := ""
+			if len(q.GetOptions()) > 0 {
+				opts = " [" + strings.Join(q.GetOptions(), ", ") + "]"
+			}
+			fmt.Printf("%s  %s  [%s]%s  %s", q.GetId(), q.GetStatus(), q.GetKind(), opts, q.GetQuestion())
+			if q.GetRemote() {
+				fmt.Printf("  (from %s)", q.GetOriginDevice())
+			}
+			if q.GetStatus() == "answered" {
+				fmt.Printf("  -> %s", q.GetAnswer())
+			}
+			fmt.Println()
+		}
+		return nil
+	}
 	dir, err := agentDir()
 	if err != nil {
 		return err

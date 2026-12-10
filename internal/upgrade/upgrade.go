@@ -169,6 +169,11 @@ func (m *Manager) LoadStatus() (Status, error) {
 	return st, nil
 }
 
+// saveStatus persists st atomically (tmp file + rename, the
+// same shape as shares.json/listen.json): a truncating WriteFile
+// lets a concurrent LoadStatus read a torn file mid-write and
+// report "state file is corrupt" (M2). Readers only ever see the
+// old complete file or the new complete file.
 func (m *Manager) saveStatus(st Status) error {
 	st.UpdatedUnix = time.Now().Unix()
 	data, err := json.Marshal(st)
@@ -178,7 +183,14 @@ func (m *Manager) saveStatus(st Status) error {
 	if err := os.MkdirAll(m.Dir, 0o700); err != nil {
 		return fmt.Errorf("upgrade: create state dir: %w", err)
 	}
-	return os.WriteFile(m.statePath(), data, 0o600)
+	tmp := m.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("upgrade: write state: %w", err)
+	}
+	if err := os.Rename(tmp, m.statePath()); err != nil {
+		return fmt.Errorf("upgrade: commit state: %w", err)
+	}
+	return nil
 }
 
 // SaveStatus persists st (exported for the watcher, which owns the

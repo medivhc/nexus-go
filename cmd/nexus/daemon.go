@@ -223,9 +223,11 @@ func binarySHA256Prefix() string {
 // writeDaemonArgv records the daemon's exact start argv in
 // daemon-argv.json (0600) for the upgrade watcher's re-exec path
 // (R67): a foreground daemon restarted after a swap must come back
-// with the same flags. The file is removed on graceful shutdown,
-// next to daemon.json. It holds the raw argv (a flag value could
-// carry credentials), so it is never 0644 and never printed.
+// with the same flags. The file is written on every daemon start
+// and survives shutdown — the watcher reads it after this process
+// has exited, so removing it would leave the watcher with no argv
+// at all. It holds the raw argv (a flag value could carry
+// credentials), so it is never 0644 and never printed.
 func writeDaemonArgv(dir string) (string, error) {
 	data, err := json.Marshal(struct {
 		Argv []string `json:"argv"`
@@ -234,7 +236,14 @@ func writeDaemonArgv(dir string) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(dir, "daemon-argv.json")
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	// Atomic write (tmp + rename, like upgrade.json): the watcher
+	// reads this file after the daemon exits, and must never see
+	// a torn write.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		return "", err
 	}
 	return path, nil

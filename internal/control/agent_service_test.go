@@ -459,3 +459,86 @@ func TestAgentWatchQuestions(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestAgentRemoteAnswerEmitsAnswered (I5 fix waveC, M2): answering
+// a remote notice forwards the answer to the origin AND marks the
+// notice answered locally, so this daemon's watchers see the
+// [answered] event and its questions list stops showing the notice
+// as pending. Before the fix the forward happened but the local
+// notice stayed pending forever and no answered event was emitted.
+func TestAgentRemoteAnswerEmitsAnswered(t *testing.T) {
+	dir := t.TempDir()
+	qs := agent.NewQuestionStore(dir + "/questions")
+	qs.Device = "dev-a"
+	exec := &fakeAgentExec{sleepStarted: make(chan struct{}, 1)}
+	runner, err := agent.NewRunner(dir, exec, nil, qs)
+	if err != nil {
+		t.Fatalf("agent.NewRunner: %v", err)
+	}
+	svc := NewAgentService(runner, qs)
+	var forwarded struct {
+		device, id, answer string
+	}
+	svc.RemoteAnswer = func(ctx context.Context, device, questionID, answer string) (string, error) {
+		forwarded.device, forwarded.id, forwarded.answer = device, questionID, answer
+		return answer, nil // origin accepted it (already normalized: text)
+	}
+	srv := New()
+	srv.RegisterAgent(svc)
+	httpSrv := httptest.NewServer(srv.Handler())
+	t.Cleanup(httpSrv.Close)
+	client := nexusv1connect.NewAgentServiceClient(httpSrv.Client(), httpSrv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// A notice from another device arrives first.
+	if _, err := client.NotifyQuestion(ctx, connect.NewRequest(&nexusv1.NotifyQuestionRequest{
+		Question: &nexusv1.QuestionInfo{
+			Id: "q-remote9", Question: "Proceed?", Kind: "text",
+			Status: "pending", CreatedAtUnix: time.Now().Unix(), OriginDevice: "dev-b",
+		},
+	})); err != nil {
+		t.Fatalf("NotifyQuestion: %v", err)
+	}
+	// Watch from now: the answered event must arrive on this stream.
+	stream, err := client.WatchQuestions(ctx, connect.NewRequest(&nexusv1.WatchQuestionsRequest{}))
+	if err != nil {
+		t.Fatalf("WatchQuestions: %v", err)
+	}
+	// Answer it for the origin device.
+	resp, err := client.AnswerQuestion(ctx, connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+		Device: "dev-b", QuestionId: "q-remote9", Answer: "yes, go",
+	}))
+	if err != nil {
+		t.Fatalf("AnswerQuestion (remote): %v", err)
+	}
+	if resp.Msg.GetNormalizedAnswer() != "yes, go" || forwarded.device != "dev-b" || forwarded.id != "q-remote9" {
+		t.Fatalf("forwarded = %+v, resp = %+v", forwarded, resp.Msg)
+	}
+	// The watch stream carries the answered event (replay may
+	// deliver the notice first; skip to the answered event).
+	deadline := time.Now().Add(10 * time.Second)
+	var answered *nexusv1.WatchQuestionsResponse
+	for answered == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("watch stream never delivered the answered event for the remote notice")
+		}
+		if !stream.Receive() {
+			t.Fatalf("watch stream ended: %v", stream.Err())
+		}
+		if stream.Msg().GetEvent() == "answered" {
+			answered = stream.Msg()
+		}
+	}
+	if answered.GetQuestion().GetId() != "q-remote9" || answered.GetQuestion().GetAnswer() != "yes, go" {
+		t.Fatalf("answered event = %+v", answered)
+	}
+	// And the list shows the notice answered, not pending.
+	list, err := client.ListQuestions(ctx, connect.NewRequest(&nexusv1.ListQuestionsRequest{}))
+	if err != nil {
+		t.Fatalf("ListQuestions: %v", err)
+	}
+	if len(list.Msg.Questions) != 1 || list.Msg.Questions[0].GetStatus() != "answered" {
+		t.Fatalf("ListQuestions = %+v, want the notice answered", list.Msg.Questions)
+	}
+}

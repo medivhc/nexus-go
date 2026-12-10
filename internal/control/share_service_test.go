@@ -319,6 +319,8 @@ func TestShareOpenShareReadOnlyDropsUpstream(t *testing.T) {
 type fakeRemoteShareDialer struct {
 	resolve func(peer core.PeerID, token string) (*nexusv1.ResolveShareResponse, error)
 	consume func(peer core.PeerID, token string) (*nexusv1.ConsumeShareResponse, error)
+	// openShare, when set, scripts OpenShare (proxy-pump tests).
+	openShare func(ctx context.Context, peer core.PeerID, token string) (ShareStream, error)
 }
 
 func (f *fakeRemoteShareDialer) ResolveShare(ctx context.Context, peer core.PeerID, token string) (*nexusv1.ResolveShareResponse, error) {
@@ -341,6 +343,9 @@ func (f *fakeRemoteShareDialer) FetchShareFileChunk(ctx context.Context, peer co
 }
 
 func (f *fakeRemoteShareDialer) OpenShare(ctx context.Context, peer core.PeerID, token string) (ShareStream, error) {
+	if f.openShare != nil {
+		return f.openShare(ctx, peer, token)
+	}
 	return nil, connect.NewError(connect.CodeUnimplemented, fmt.Errorf("fake: OpenShare not scripted"))
 }
 
@@ -511,5 +516,117 @@ func TestShareConsumeFansOutToOrigin(t *testing.T) {
 	}
 	if called.Load() {
 		t.Fatal("remote-marked consume fanned out — the origin must consume locally only")
+	}
+}
+
+// TestFetchShareFileChunkBadPathSpendsNoUse (I5 fix waveC, M4): a
+// download that fails path validation (escape, absolute, a
+// directory, a missing file) must not consume one of the share's
+// uses. Before the fix Use ran before ResolveRel, so even the
+// first failing fetch spent the share's only use and a retry with
+// the right path failed "no uses left".
+func TestFetchShareFileChunkBadPathSpendsNoUse(t *testing.T) {
+	svc, _, _ := testShareService(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "hello.txt"), []byte("hello share\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	created, err := svc.CreateShare(ctx, connect.NewRequest(&nexusv1.CreateShareRequest{
+		Kind: "file", Target: root, TtlSeconds: 3600, MaxUses: 1,
+	}))
+	if err != nil {
+		t.Fatalf("CreateShare (dir): %v", err)
+	}
+	token := created.Msg.Token
+	bad := []string{"../escape.txt", "/abs.txt", "sub", "nope.txt"}
+	for _, rel := range bad {
+		if _, err := svc.FetchShareFileChunk(ctx, connect.NewRequest(&nexusv1.FetchShareFileChunkRequest{
+			Token: token, RelPath: rel, Offset: 0, Length: 1 << 20,
+		})); err == nil {
+			t.Errorf("FetchShareFileChunk(%q) = nil error, want failure", rel)
+		}
+	}
+	// The share still has its one use: a good fetch succeeds.
+	resp, err := svc.FetchShareFileChunk(ctx, connect.NewRequest(&nexusv1.FetchShareFileChunkRequest{
+		Token: token, RelPath: "hello.txt", Offset: 0, Length: 1 << 20,
+	}))
+	if err != nil {
+		t.Fatalf("FetchShareFileChunk(hello.txt) after bad paths: %v", err)
+	}
+	if string(resp.Msg.Data) != "hello share\n" {
+		t.Fatalf("data = %q, want the file contents", resp.Msg.Data)
+	}
+	// And the use is now spent: a second good fetch is refused.
+	if _, err := svc.FetchShareFileChunk(ctx, connect.NewRequest(&nexusv1.FetchShareFileChunkRequest{
+		Token: token, RelPath: "hello.txt", Offset: 0, Length: 1 << 20,
+	})); err == nil {
+		t.Fatal("second fetch after the only use was spent succeeded, want failure")
+	}
+
+	// Same for a single-file share: rel "" is the file itself, and
+	// a bad rel spends nothing.
+	single := filepath.Join(root, "hello.txt")
+	created2, err := svc.CreateShare(ctx, connect.NewRequest(&nexusv1.CreateShareRequest{
+		Kind: "file", Target: single, TtlSeconds: 3600, MaxUses: 1,
+	}))
+	if err != nil {
+		t.Fatalf("CreateShare (file): %v", err)
+	}
+	if _, err := svc.FetchShareFileChunk(ctx, connect.NewRequest(&nexusv1.FetchShareFileChunkRequest{
+		Token: created2.Msg.Token, RelPath: "hello.txt", Offset: 0, Length: 1 << 20,
+	})); err == nil {
+		t.Fatal("FetchShareFileChunk on a single-file share with a non-empty rel succeeded, want failure")
+	}
+	resp2, err := svc.FetchShareFileChunk(ctx, connect.NewRequest(&nexusv1.FetchShareFileChunkRequest{
+		Token: created2.Msg.Token, RelPath: "", Offset: 0, Length: 1 << 20,
+	}))
+	if err != nil {
+		t.Fatalf("FetchShareFileChunk(single, rel=\"\") after a bad rel: %v", err)
+	}
+	if string(resp2.Msg.Data) != "hello share\n" {
+		t.Fatalf("single-file data = %q", resp2.Msg.Data)
+	}
+}
+
+// TestResolveShareTargetIsFile (I5 fix waveC, M3): the resolve
+// response says whether a file share's target is a single file,
+// so the CLI can give --download a meaning for it.
+func TestResolveShareTargetIsFile(t *testing.T) {
+	svc, _, _ := testShareService(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	file := filepath.Join(root, "one.bin")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirShare, err := svc.CreateShare(ctx, connect.NewRequest(&nexusv1.CreateShareRequest{
+		Kind: "file", Target: root, TtlSeconds: 3600, MaxUses: 5,
+	}))
+	if err != nil {
+		t.Fatalf("CreateShare (dir): %v", err)
+	}
+	fileShare, err := svc.CreateShare(ctx, connect.NewRequest(&nexusv1.CreateShareRequest{
+		Kind: "file", Target: file, TtlSeconds: 3600, MaxUses: 5,
+	}))
+	if err != nil {
+		t.Fatalf("CreateShare (file): %v", err)
+	}
+	resDir, err := svc.ResolveShare(ctx, connect.NewRequest(&nexusv1.ResolveShareRequest{Token: dirShare.Msg.Token}))
+	if err != nil {
+		t.Fatalf("ResolveShare (dir): %v", err)
+	}
+	if resDir.Msg.GetTargetIsFile() {
+		t.Fatal("ResolveShare (dir share): TargetIsFile = true, want false")
+	}
+	resFile, err := svc.ResolveShare(ctx, connect.NewRequest(&nexusv1.ResolveShareRequest{Token: fileShare.Msg.Token}))
+	if err != nil {
+		t.Fatalf("ResolveShare (file): %v", err)
+	}
+	if !resFile.Msg.GetTargetIsFile() {
+		t.Fatal("ResolveShare (single-file share): TargetIsFile = false, want true")
 	}
 }

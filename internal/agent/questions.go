@@ -203,6 +203,30 @@ func (s *QuestionStore) NoteRemote(q Question, originDevice string) error {
 	return nil
 }
 
+// NoteAnswered marks a remote notice answered (m8 push): the
+// answer was given on this daemon and forwarded to the origin,
+// which owns the question and wakes its waiter. The notice stays
+// listed as answered, and live WatchQuestions subscribers get the
+// [answered] event — without this the answering side never saw
+// its own answer land (M2: `agent watch` printed no [answered]
+// line after a remote answer, and `agent questions` kept the
+// notice pending forever). Unknown ids and already-answered
+// notices are no-ops.
+func (s *QuestionStore) NoteAnswered(id, answer string) {
+	s.mu.Lock()
+	q, ok := s.remote[id]
+	if !ok || q.Status == "answered" {
+		s.mu.Unlock()
+		return
+	}
+	q.Status = "answered"
+	q.Answer = answer
+	q.AnsweredAt = time.Now().Unix()
+	s.remote[id] = q
+	s.mu.Unlock()
+	s.emitAnswered(q)
+}
+
 // ListAll returns owned questions (from the files) plus remote
 // notices, pending first, newest first within each group.
 func (s *QuestionStore) ListAll() ([]Question, error) {

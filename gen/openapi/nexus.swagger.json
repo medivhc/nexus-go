@@ -3028,6 +3028,10 @@
         "nativeHint": {
           "type": "string",
           "description": "native_hint is the tier-3 native-client guidance, e.g. for VNC\n\"point a VNC viewer at 127.0.0.1:15900 after running:\nnexus connect --share \u003ctoken\u003e --listen 127.0.0.1:15900\"."
+        },
+        "targetIsFile": {
+          "type": "boolean",
+          "description": "target_is_file is true when a file share's target is a single\nfile (false: a directory). The CLI needs it to give --download\na meaning for single-file shares: for a directory the value is\nthe path inside the share, for a single file it is the local\ndestination (the file itself is rel_path \"\"), since no\nin-share path is valid there (M3)."
         }
       }
     },

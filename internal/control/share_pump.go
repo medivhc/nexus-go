@@ -96,6 +96,21 @@ func (p *sharePump) run(ctx context.Context, stream *connect.BidiStream[nexusv1.
 		}
 	}
 	errCh := make(chan error, 2)
+	// downDone closes when the downstream pump (the only
+	// goroutine that calls stream.Send) has exited. run must not
+	// return before that: the handler's return closes the stream,
+	// and a Send still in flight at that point races the close
+	// inside connect's bufio.Writer (M1: DATA RACE under -race).
+	// The upstream pump is not joined — it is blocked in
+	// stream.Receive, which only unblocks when the handler has
+	// returned and connect closes the stream; after that it only
+	// sends on errCh (buffered) and exits, touching no shared
+	// state. Closing conn unblocks the downstream pump's Read.
+	downDone := make(chan struct{})
+	stopDown := func() {
+		_ = conn.Close()
+		<-downDone
+	}
 	// Upstream: CLI stream -> target.
 	go func() {
 		for {
@@ -120,6 +135,7 @@ func (p *sharePump) run(ctx context.Context, stream *connect.BidiStream[nexusv1.
 	}()
 	// Downstream: target -> CLI stream.
 	go func() {
+		defer close(downDone)
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := conn.Read(buf)
@@ -144,8 +160,10 @@ func (p *sharePump) run(ctx context.Context, stream *connect.BidiStream[nexusv1.
 	}()
 	select {
 	case <-ctx.Done():
+		stopDown()
 		return nil
 	case err := <-errCh:
+		stopDown()
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return nil
 		}
@@ -169,6 +187,21 @@ func proxyShareStreams(ctx context.Context, local *connect.BidiStream[nexusv1.Op
 		}
 	}
 	errCh := make(chan error, 2)
+	// downDone closes when the downstream pump (the only
+	// goroutine that calls local.Send) has exited. proxyShareStreams
+	// must not return before that: the handler's return closes the
+	// local stream, and a Send still in flight races the close
+	// inside connect's bufio.Writer (same M1 root cause as
+	// sharePump.run). Closing the remote stream unblocks the
+	// downstream pump's Receive; the upstream pump is blocked in
+	// local.Receive and only exits once the handler has returned
+	// and connect closes the local stream, after which it only
+	// sends on errCh (buffered) and exits.
+	downDone := make(chan struct{})
+	stopDown := func() {
+		_ = remote.Close()
+		<-downDone
+	}
 	go func() {
 		for {
 			msg, err := local.Receive()
@@ -183,6 +216,7 @@ func proxyShareStreams(ctx context.Context, local *connect.BidiStream[nexusv1.Op
 		}
 	}()
 	go func() {
+		defer close(downDone)
 		for {
 			resp, err := remote.Receive()
 			if err != nil {
@@ -197,8 +231,10 @@ func proxyShareStreams(ctx context.Context, local *connect.BidiStream[nexusv1.Op
 	}()
 	select {
 	case <-ctx.Done():
+		stopDown()
 		return nil
 	case err := <-errCh:
+		stopDown()
 		if err == io.EOF || err == io.ErrUnexpectedEOF || isStreamClosed(err) {
 			return nil
 		}

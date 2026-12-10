@@ -73,6 +73,26 @@ async function main(): Promise<void> {
     "是否把这次构建部署到测试节点？",
   ]);
 
+  // Sidebar order (M8): Terminal is 5th, per the design draft —
+  // Overview, Devices, Services, Paths, Terminal, Rules, Vault.
+  {
+    const links = Array.from(document.querySelectorAll("aside nav a")).map(
+      (a) => a.textContent ?? "",
+    );
+    const want = ["总览", "设备", "服务", "路径", "终端", "规则", "Vault"];
+    if (links.length !== want.length) {
+      throw new Error(`[sidebar] ${links.length} nav links, want ${want.length}`);
+    }
+    for (let i = 0; i < want.length; i++) {
+      if (!links[i].includes(want[i])) {
+        throw new Error(
+          `[sidebar] link ${i} = ${JSON.stringify(links[i])}, want ${want[i]} (order: ${links.join(" / ")})`,
+        );
+      }
+    }
+    console.log(`[sidebar] ok: ${want.join(" / ")}`);
+  }
+
   window.location.hash = "#/devices";
   window.dispatchEvent(new window.Event("hashchange"));
   await sleep(2500);
@@ -147,6 +167,15 @@ async function main(): Promise<void> {
     "项通过",
   ]);
 
+  window.location.hash = "#/terminal";
+  window.dispatchEvent(new window.Event("hashchange"));
+  await sleep(2500);
+  expectContains("terminal", [
+    "新建会话",
+    "服务端会话",
+    "列出服务端全部会话",
+  ]);
+
   window.location.hash = "#/rules";
   window.dispatchEvent(new window.Event("hashchange"));
   await sleep(2500);
@@ -171,15 +200,6 @@ async function main(): Promise<void> {
     "github-token",
     "wifi-password",
     "查看",
-  ]);
-
-  window.location.hash = "#/terminal";
-  window.dispatchEvent(new window.Event("hashchange"));
-  await sleep(2500);
-  expectContains("terminal", [
-    "新建会话",
-    "服务端会话",
-    "列出服务端全部会话",
   ]);
 
   window.location.hash = "#/network";

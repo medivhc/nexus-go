@@ -212,7 +212,13 @@ func (s *FileStore) RecordRecoveryVerified() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.dir, recoveryCheckFile), data, 0o600)
+	// Atomic write (tmp + rename, like upgrade.json): a reader
+	// must never see a torn file.
+	tmp := filepath.Join(s.dir, recoveryCheckFile+".tmp")
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(s.dir, recoveryCheckFile))
 }
 
 // resetRecoveryCheckLocked removes the verification record (R144): a

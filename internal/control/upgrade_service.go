@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -51,6 +52,16 @@ type UpgradeService struct {
 	// The daemon wires it to `nexus upgrade apply`; without it a
 	// restart upgrade stages but never restarts.
 	spawnWatcher func(target string, rollback bool) error
+	// dialPeer dials a peer's control plane (default DialPeer).
+	// Tests override it with a scripted dial to simulate a
+	// restart: the first client dies with the old daemon, the
+	// next dial reaches the restarted one (M3).
+	dialPeer func(ctx context.Context, peer core.PeerID, addrs []netip.AddrPort) (*Client, func(), error)
+	// fleetTimeout / fleetPollInterval override the fleet
+	// defaults below; zero means the defaults. Tests shrink
+	// them so the restart-redial path runs in milliseconds.
+	fleetTimeout      time.Duration
+	fleetPollInterval time.Duration
 
 	Logger interface {
 		Printf(format string, args ...any)
@@ -342,30 +353,59 @@ func (s *UpgradeService) fleetTargets(names []string, all bool) ([]core.Device, 
 // restart + verify) before it is reported as failed.
 const fleetDeviceTimeout = 3 * time.Minute
 
+// fleetPollInterval is the gap between status polls of one device.
+const fleetPollInterval = 5 * time.Second
+
+// fleetPollTimeout bounds one poll attempt (dial + status). A poll
+// on the pre-restart connection can hang while the dead QUIC
+// connection is being noticed; without a per-attempt bound that
+// hang would eat the whole device budget before any redial.
+const fleetPollTimeout = 10 * time.Second
+
+// dial dials dev's control plane, through the test override when
+// one is set.
+func (s *UpgradeService) dial(ctx context.Context, dev core.Device) (*Client, func(), error) {
+	if s.dialPeer != nil {
+		return s.dialPeer(ctx, dev.PeerID, dev.Addrs)
+	}
+	return DialPeer(ctx, s.transport, dev.PeerID, dev.Addrs)
+}
+
 func (s *UpgradeService) upgradeOneDevice(ctx context.Context, dev core.Device, src upgrade.Source) *nexusv1.DeviceUpgradeResult {
 	res := &nexusv1.DeviceUpgradeResult{Device: string(dev.Name)}
-	dctx, cancel := context.WithTimeout(ctx, fleetDeviceTimeout)
+	timeout := s.fleetTimeout
+	if timeout <= 0 {
+		timeout = fleetDeviceTimeout
+	}
+	interval := s.fleetPollInterval
+	if interval <= 0 {
+		interval = fleetPollInterval
+	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	client, closeFn, err := DialPeer(dctx, s.transport, dev.PeerID, dev.Addrs)
+	client, closeFn, err := s.dial(dctx, dev)
 	if err != nil {
 		res.State = nexusv1.UpgradeState_UPGRADE_STATE_FAILED
 		res.Error = fmt.Sprintf("dial: %v", err)
 		return res
 	}
-	defer closeFn()
 	_, err = client.Upgrade.StartUpgrade(dctx, connect.NewRequest(&nexusv1.StartUpgradeRequest{
 		Source:  &nexusv1.UpgradeSource{Version: src.Version, Url: src.URL, Sha256: src.SHA256},
 		Restart: true,
 	}))
+	// The StartUpgrade client is done here: the remote daemon
+	// exits during its restart, so that connection is dead by the
+	// time polling matters and never recovers (M3). Close it and
+	// dial fresh for every poll below.
+	closeFn()
 	if err != nil {
 		res.State = nexusv1.UpgradeState_UPGRADE_STATE_FAILED
 		res.Error = fmt.Sprintf("start upgrade: %v", err)
 		return res
 	}
-	// Poll until a terminal state: the remote daemon exits during
-	// its restart, so dial errors while polling mean "restarting",
-	// not "failed" — only the timeout decides that.
-	tick := time.NewTicker(5 * time.Second)
+	// Poll until a terminal state. Dial errors while polling mean
+	// "restarting", not "failed" — only the timeout decides that.
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
 		select {
@@ -374,7 +414,15 @@ func (s *UpgradeService) upgradeOneDevice(ctx context.Context, dev core.Device, 
 			res.Error = "timed out waiting for the device to report its upgrade result"
 			return res
 		case <-tick.C:
-			st, err := client.Upgrade.GetUpgradeStatus(dctx, connect.NewRequest(&nexusv1.GetUpgradeStatusRequest{}))
+			pctx, pcancel := context.WithTimeout(dctx, fleetPollTimeout)
+			pollClient, pollClose, err := s.dial(pctx, dev)
+			if err != nil {
+				pcancel()
+				continue
+			}
+			st, err := pollClient.Upgrade.GetUpgradeStatus(pctx, connect.NewRequest(&nexusv1.GetUpgradeStatusRequest{}))
+			pollClose()
+			pcancel()
 			if err != nil {
 				continue
 			}

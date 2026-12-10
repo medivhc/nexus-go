@@ -29,9 +29,15 @@ here: resolving is free, one use is spent per data-plane session.
   --listen <addr>   local forward address for tcp/http shares
                     (default 127.0.0.1:0 — a free port, printed
                     when the forward is up; Ctrl-C stops it)
-  --download <path> file shares only: download <path> from the
-                    shared directory (or the shared file itself)
-                    to a file of the same name here
+  --download <path> file shares only: download from the share.
+                    directory share: <path> is the file inside
+                    the shared directory (saved here under its
+                    base name). single-file share: <path> is the
+                    LOCAL destination the shared file is saved
+                    to (the file itself is the share; no in-share
+                    path is valid — use any filename, e.g.
+                    --download copy.bin). Illegal values error
+                    here, before any byte is fetched.
 
 Kinds:
   file     without --download, prints the browser URL for the
@@ -92,6 +98,48 @@ func cmdConnect(args []string) error {
 	}
 }
 
+// downloadTarget resolves a --download value to the in-share
+// path to fetch and the local file to write (M3). The meaning
+// depends on the share shape, which the resolve response reports
+// (target_is_file):
+//
+//   - directory share: the value is the path inside the shared
+//     directory; the local file is its base name.
+//   - single-file share: the value is the local destination
+//     (the shared file itself is rel_path ""); before this fix
+//     no value was valid here — "" meant the browser tier, any
+//     other value was joined onto the file's own path, and "."
+//     died in os.Create(".").
+//
+// Illegal values fail here, locally, before the first chunk is
+// fetched — so a bad value never spends one of the share's uses
+// on the origin (M4) and never fails only on the guest side.
+func downloadTarget(download string, singleFile bool) (relPath, outPath string, err error) {
+	if download == "" {
+		return "", "", fmt.Errorf("--download needs a value")
+	}
+	if download == "." || download == ".." || strings.HasSuffix(download, string(filepath.Separator)) {
+		return "", "", fmt.Errorf("--download %q does not name a file", download)
+	}
+	if singleFile {
+		if fi, serr := os.Stat(download); serr == nil && fi.IsDir() {
+			return "", "", fmt.Errorf("--download %q is a directory", download)
+		}
+		return "", download, nil
+	}
+	if filepath.IsAbs(download) {
+		return "", "", fmt.Errorf("--download %q must be relative to the share", download)
+	}
+	out := filepath.Base(download)
+	if out == "." || out == ".." || out == "" {
+		return "", "", fmt.Errorf("--download %q does not name a file", download)
+	}
+	if fi, serr := os.Stat(out); serr == nil && fi.IsDir() {
+		return "", "", fmt.Errorf("--download %q would overwrite directory %q", download, out)
+	}
+	return download, out, nil
+}
+
 // connectFile serves a file share: without --download it prints
 // the browser tier; with --download it fetches the file through
 // the daemon's FetchShareFileChunk (which fans out to the origin
@@ -99,12 +147,19 @@ func cmdConnect(args []string) error {
 func connectFile(c *control.Client, token string, resolved *connect.Response[nexusv1.ResolveShareResponse], download string) error {
 	if download == "" {
 		fmt.Printf("open in a browser: %s\n", resolved.Msg.GetBrowserPath())
-		fmt.Printf("or download a file: nexus connect --share %s --download <path>\n", token)
+		if resolved.Msg.GetTargetIsFile() {
+			fmt.Printf("or download the file: nexus connect --share %s --download <local-file>\n", token)
+		} else {
+			fmt.Printf("or download a file: nexus connect --share %s --download <path>\n", token)
+		}
 		fmt.Printf("native hint: %s\n", resolved.Msg.GetNativeHint())
 		return nil
 	}
+	relPath, out, err := downloadTarget(download, resolved.Msg.GetTargetIsFile())
+	if err != nil {
+		return err
+	}
 	ctx := context.Background()
-	out := filepath.Base(download)
 	f, err := os.Create(out)
 	if err != nil {
 		return err
@@ -113,7 +168,7 @@ func connectFile(c *control.Client, token string, resolved *connect.Response[nex
 	var offset int64
 	for {
 		resp, err := c.Share.FetchShareFileChunk(ctx, connect.NewRequest(&nexusv1.FetchShareFileChunkRequest{
-			Token: token, RelPath: download, Offset: offset, Length: 1 << 20,
+			Token: token, RelPath: relPath, Offset: offset, Length: 1 << 20,
 		}))
 		if err != nil {
 			return err

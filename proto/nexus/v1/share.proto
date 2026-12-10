@@ -133,6 +133,13 @@ message ResolveShareResponse {
   // "point a VNC viewer at 127.0.0.1:15900 after running:
   // nexus connect --share <token> --listen 127.0.0.1:15900".
   string native_hint = 5;
+  // target_is_file is true when a file share's target is a single
+  // file (false: a directory). The CLI needs it to give --download
+  // a meaning for single-file shares: for a directory the value is
+  // the path inside the share, for a single file it is the local
+  // destination (the file itself is rel_path ""), since no
+  // in-share path is valid there (M3).
+  bool target_is_file = 6;
 }
 
 message DiscoverDesktopRequest {}

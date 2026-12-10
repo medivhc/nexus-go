@@ -155,6 +155,11 @@ func (s *AgentService) AnswerQuestion(ctx context.Context, req *connect.Request[
 		if err != nil {
 			return nil, err
 		}
+		// The answer landed on the origin; record it on the
+		// local notice too, so this daemon's watchers see the
+		// [answered] event and its questions list stops showing
+		// the notice as pending (M2).
+		s.qs.NoteAnswered(req.Msg.GetQuestionId(), norm)
 		return connect.NewResponse(&nexusv1.AnswerQuestionResponse{NormalizedAnswer: norm}), nil
 	}
 	norm, err := s.qs.Answer(req.Msg.QuestionId, req.Msg.Answer)
@@ -186,6 +191,11 @@ func (s *AgentService) ListQuestions(ctx context.Context, req *connect.Request[n
 // immediately. The stream ends when the caller goes away; there is
 // no terminal event — questions keep coming for the life of the
 // daemon.
+//
+// Caveat: the call blocks until the first event is sent —
+// connect-go only flushes the stream head on the first Send, so a
+// subscriber must do its setup (channels, watchers) before
+// calling, not after the call returns.
 func (s *AgentService) WatchQuestions(ctx context.Context, req *connect.Request[nexusv1.WatchQuestionsRequest], stream *connect.ServerStream[nexusv1.WatchQuestionsResponse]) error {
 	ch, cancel := s.qs.Subscribe()
 	defer cancel()

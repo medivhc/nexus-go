@@ -788,6 +788,12 @@ func deviceToProto(d core.Device) *nexusv1.Device {
 		Version:      d.Version,
 		LastSeenUnix: d.LastSeen.Unix(),
 		Online:       d.Online,
+		// MachineId is a display hint (R148), not covered by the
+		// roster signature — but it must still ride the wire:
+		// without it every roster pull/join response drops the
+		// member's machine id, the member's local store stays "",
+		// and maybeAnnounce never converges (B2).
+		MachineId: d.MachineID,
 	}
 }
 

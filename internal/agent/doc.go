@@ -111,7 +111,10 @@
 // A member that is offline learns nothing new; its periodic
 // ListQuestions (or a re-ask) is the backstop. The daemon log line
 // ("ASK_HUMAN <qid> ...") and `nexus agent questions` remain as
-// the local, always-available view.
+// the local, always-available view. Caveat: a WatchQuestions call
+// blocks until the first event is sent (connect-go only flushes
+// the stream head on the first Send), so a subscriber must do its
+// setup before calling, not after the call returns.
 //
 // V1 limitation: a waiting ask does not survive a daemon restart —
 // the waiter exits with "unavailable: unexpected EOF" and the ask

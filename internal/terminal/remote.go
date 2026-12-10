@@ -261,6 +261,12 @@ func (p *remoteAttachPump) run() {
 				p.mgr.markRemoteDead(p.sess)
 				return
 			}
+			// A silent retry leaves no trace when the attach
+			// never lands (B1: the share-attach wedge was
+			// diagnosed from an empty daemon log) — log every
+			// failed attempt with its backoff, so a stuck pump
+			// is visible in the log instead of invisible.
+			p.mgr.logf("terminal: attach to session %s on %q failed (%v); retrying in %v", p.sess.rec.ID, p.dev.Name, err, backoff)
 			select {
 			case <-p.ctx.Done():
 				return
@@ -285,6 +291,7 @@ func (p *remoteAttachPump) run() {
 				p.mgr.markRemoteDead(p.sess)
 				return
 			}
+			p.mgr.logf("terminal: attach to session %s on %q lost its stream (%v); re-dialing in %v", p.sess.rec.ID, p.dev.Name, err, backoff)
 			p.closeCurrent()
 			select {
 			case <-p.ctx.Done():

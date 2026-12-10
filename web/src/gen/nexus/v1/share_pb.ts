@@ -513,6 +513,18 @@ export class ResolveShareResponse extends Message<ResolveShareResponse> {
    */
   nativeHint = "";
 
+  /**
+   * target_is_file is true when a file share's target is a single
+   * file (false: a directory). The CLI needs it to give --download
+   * a meaning for single-file shares: for a directory the value is
+   * the path inside the share, for a single file it is the local
+   * destination (the file itself is rel_path ""), since no
+   * in-share path is valid there (M3).
+   *
+   * @generated from field: bool target_is_file = 6;
+   */
+  targetIsFile = false;
+
   constructor(data?: PartialMessage<ResolveShareResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -526,6 +538,7 @@ export class ResolveShareResponse extends Message<ResolveShareResponse> {
     { no: 3, name: "browser_path", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 4, name: "connect_command", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 5, name: "native_hint", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 6, name: "target_is_file", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ResolveShareResponse {

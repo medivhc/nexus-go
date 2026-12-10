@@ -574,7 +574,14 @@ type ResolveShareResponse struct {
 	// native_hint is the tier-3 native-client guidance, e.g. for VNC
 	// "point a VNC viewer at 127.0.0.1:15900 after running:
 	// nexus connect --share <token> --listen 127.0.0.1:15900".
-	NativeHint    string `protobuf:"bytes,5,opt,name=native_hint,json=nativeHint,proto3" json:"native_hint,omitempty"`
+	NativeHint string `protobuf:"bytes,5,opt,name=native_hint,json=nativeHint,proto3" json:"native_hint,omitempty"`
+	// target_is_file is true when a file share's target is a single
+	// file (false: a directory). The CLI needs it to give --download
+	// a meaning for single-file shares: for a directory the value is
+	// the path inside the share, for a single file it is the local
+	// destination (the file itself is rel_path ""), since no
+	// in-share path is valid there (M3).
+	TargetIsFile  bool `protobuf:"varint,6,opt,name=target_is_file,json=targetIsFile,proto3" json:"target_is_file,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -642,6 +649,13 @@ func (x *ResolveShareResponse) GetNativeHint() string {
 		return x.NativeHint
 	}
 	return ""
+}
+
+func (x *ResolveShareResponse) GetTargetIsFile() bool {
+	if x != nil {
+		return x.TargetIsFile
+	}
+	return false
 }
 
 type DiscoverDesktopRequest struct {
@@ -1227,14 +1241,15 @@ const file_nexus_v1_share_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"\x15\n" +
 	"\x13RevokeShareResponse\"+\n" +
 	"\x13ResolveShareRequest\x12\x14\n" +
-	"\x05token\x18\x01 \x01(\tR\x05token\"\xcf\x01\n" +
+	"\x05token\x18\x01 \x01(\tR\x05token\"\xf5\x01\n" +
 	"\x14ResolveShareResponse\x12%\n" +
 	"\x05share\x18\x01 \x01(\v2\x0f.nexus.v1.ShareR\x05share\x12#\n" +
 	"\rorigin_device\x18\x02 \x01(\tR\foriginDevice\x12!\n" +
 	"\fbrowser_path\x18\x03 \x01(\tR\vbrowserPath\x12'\n" +
 	"\x0fconnect_command\x18\x04 \x01(\tR\x0econnectCommand\x12\x1f\n" +
 	"\vnative_hint\x18\x05 \x01(\tR\n" +
-	"nativeHint\"\x18\n" +
+	"nativeHint\x12$\n" +
+	"\x0etarget_is_file\x18\x06 \x01(\bR\ftargetIsFile\"\x18\n" +
 	"\x16DiscoverDesktopRequest\"L\n" +
 	"\x17DiscoverDesktopResponse\x121\n" +
 	"\aservers\x18\x01 \x03(\v2\x17.nexus.v1.DesktopServerR\aservers\"H\n" +

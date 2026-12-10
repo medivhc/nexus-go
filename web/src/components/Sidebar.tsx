@@ -3,9 +3,12 @@ const NAV: { hash: string; label: string; icon: string; disabled?: string }[] = 
   { hash: "#/devices", label: "设备", icon: "▣" },
   { hash: "#/services", label: "服务", icon: "▤" },
   { hash: "#/paths", label: "路径", icon: "↝" },
+  // Terminal is 5th, not last (M8): the design draft puts it after
+  // Paths and before Rules — it is a primary workspace, not an
+  // afterthought.
+  { hash: "#/terminal", label: "终端", icon: "▸" },
   { hash: "#/rules", label: "规则", icon: "⚖" },
   { hash: "#/vault", label: "Vault", icon: "⚿" },
-  { hash: "#/terminal", label: "终端", icon: "▸" },
 ];
 
 export function Sidebar({ route }: { route: string }) {

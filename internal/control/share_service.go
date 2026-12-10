@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -278,10 +279,20 @@ func (s *ShareService) ResolveShare(ctx context.Context, req *connect.Request[ne
 		return connect.NewResponse(res.remoteResolve), nil
 	}
 	g := share.Guide(res.share, token)
+	// M3: tell the guest whether the file target is a single file
+	// (the CLI's --download semantics depend on it). A stat
+	// failure leaves it false — the download then fails the same
+	// way a directory share with a bad path does.
+	targetIsFile := false
+	if res.share.Kind == share.KindFile {
+		if fi, err := os.Stat(res.share.Target); err == nil {
+			targetIsFile = !fi.IsDir()
+		}
+	}
 	return connect.NewResponse(&nexusv1.ResolveShareResponse{
 		Share: shareToProto(res.share), OriginDevice: res.device,
 		BrowserPath: g.BrowserPath, ConnectCommand: g.ConnectCommand,
-		NativeHint: g.NativeHint,
+		NativeHint: g.NativeHint, TargetIsFile: targetIsFile,
 	}), nil
 }
 
@@ -416,14 +427,25 @@ func (s *ShareService) FetchShareFileChunk(ctx context.Context, req *connect.Req
 	if res.share.Kind != share.KindFile {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("share: FetchShareFileChunk needs a file share, got %q", res.share.Kind))
 	}
+	// Validate the path BEFORE spending a use (M4): a path that
+	// fails validation (escape, absolute, a directory, a missing
+	// file) must not consume one of the share's uses. Only a
+	// request that reaches the read can spend one; a file that
+	// vanishes between this stat and the read below is a genuine
+	// read failure, not a validation failure.
+	path, err := share.ResolveRel(res.share.Target, req.Msg.RelPath)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	if fi, err := os.Stat(path); err != nil {
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("share: path %q: %w", req.Msg.RelPath, err))
+	} else if fi.IsDir() {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("share: path %q is a directory", req.Msg.RelPath))
+	}
 	// Downloading consumes one use; the check and the increment
 	// are atomic in the store.
 	if _, err := s.store.Use(res.share.ID); err != nil {
 		return nil, mapShareError(err)
-	}
-	path, err := share.ResolveRel(res.share.Target, req.Msg.RelPath)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	data, total, err := share.ReadChunk(path, req.Msg.Offset, req.Msg.Length)
 	if err != nil {
