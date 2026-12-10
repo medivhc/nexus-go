@@ -60,8 +60,9 @@ type RFBFilter struct {
 	// secLeft is the bytes still needed for the server's security
 	// list (3.8: 1 + count, read in two steps via secCount).
 	secCount int
-	// initLeft is the bytes still needed for the server's ServerInit
-	// (24 + 4 + name, read in three steps).
+	// initName is the ServerInit name length once the 24-byte
+	// fixed part (20 fixed + 4 length) has been read, -1 before
+	// that. Read in two steps: fixed part, then the name.
 	initName int
 	// msgType/msgNeed track one typed client message in flight.
 	msgType byte
@@ -323,14 +324,26 @@ func (f *RFBFilter) process() (RFBOut, error) {
 			f.initName = -1
 			progress = true
 		case stServerInit:
-			// 24 fixed bytes, then a 4-byte name length, then the name.
+			// 20 fixed bytes (width, height, pixel format), then
+			// a 4-byte name length, then the name — 24 bytes
+			// before the name (RFC 6143 §7.3.2; noVNC's
+			// _negotiateServerInit waits for 24 bytes, then
+			// reads the length). The old code read the length
+			// at [24:28] — the first 4 bytes of the name — and
+			// waited for ~2GB: a real server's name
+			// ("xc-pc-linux:1") starts with "xc-p" =
+			// 2019765616, so the filter stuck in stServerInit
+			// forever and noVNC (which parses the length at
+			// [20:24]) waited for the rest of the name forever.
+			// Found by the round-4 live probe: the 28-byte
+			// header it read parsed to name_len=2019765616.
 			if f.initName < 0 {
-				if len(f.spend) < 28 {
+				if len(f.spend) < 24 {
 					return out, nil
 				}
-				f.initName = int(binary.BigEndian.Uint32(f.spend[24:28]))
-				out.ToClient = append(out.ToClient, f.spend[:28]...)
-				f.spend = f.spend[28:]
+				f.initName = int(binary.BigEndian.Uint32(f.spend[20:24]))
+				out.ToClient = append(out.ToClient, f.spend[:24]...)
+				f.spend = f.spend[24:]
 				progress = true
 			} else {
 				if len(f.spend) < f.initName {

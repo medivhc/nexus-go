@@ -261,9 +261,10 @@ func TestRFBFilterHandshakeAndDrop(t *testing.T) {
 	if err != nil || !bytes.Equal(out.ToServer, []byte{0x01}) {
 		t.Fatalf("clientinit: out=%x err=%v", out.ToServer, err)
 	}
-	// ServerInit: 24 fixed + 4-byte name len + name.
-	init := make([]byte, 28)
-	binary.BigEndian.PutUint32(init[24:28], 4)
+	// ServerInit: 20 fixed + 4-byte name len + name (24 bytes
+	// before the name, RFC 6143 §7.3.2).
+	init := make([]byte, 24)
+	binary.BigEndian.PutUint32(init[20:24], 4)
 	init = append(init, []byte("test")...)
 	out, err = f.Server(init)
 	if err != nil || !bytes.Equal(out.ToClient, init) {
@@ -351,8 +352,8 @@ func TestRFBFilterSplitChunks(t *testing.T) {
 	// the result must match the unfragmented run.
 	serverStream := []byte{0x01, 0x01}
 	serverStream = append(serverStream, []byte{0x00, 0x00, 0x00, 0x00}...)
-	init := make([]byte, 28)
-	binary.BigEndian.PutUint32(init[24:28], 4)
+	init := make([]byte, 24)
+	binary.BigEndian.PutUint32(init[20:24], 4)
 	serverStream = append(serverStream, init...)
 	serverStream = append(serverStream, []byte("test")...)
 	// Interleave: client version first, then server list, etc. Feed
@@ -437,7 +438,7 @@ func TestRFBFilterVNCAuth(t *testing.T) {
 	if _, err := f.Client([]byte{0x00}); err != nil {
 		t.Fatal(err)
 	}
-	init := make([]byte, 28)
+	init := make([]byte, 24)
 	if _, err := f.Server(init); err != nil {
 		t.Fatal(err)
 	}
@@ -692,8 +693,8 @@ func TestRFBFilterDaemonAuth(t *testing.T) {
 	if _, err := f.Client([]byte{0x01}); err != nil { // ClientInit
 		t.Fatal(err)
 	}
-	init := make([]byte, 28)
-	binary.BigEndian.PutUint32(init[24:28], 4)
+	init := make([]byte, 24)
+	binary.BigEndian.PutUint32(init[20:24], 4)
 	init = append(init, []byte("test")...)
 	// The ServerInit return must be asserted, not ignored: the
 	// old test dropped it, which hid the batched-order loss
@@ -823,18 +824,23 @@ func TestRFBFilterDaemonAuthServerInitBatched(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.feedClient(t, make([]byte, 16)) // dummy response, discarded
-		init := make([]byte, 28)
-		binary.BigEndian.PutUint32(init[24:28], 4)
-		init = append(init, []byte("test")...)
+		// The name is the real server's ("xc-pc-linux:1"): its
+		// first 4 bytes ("xc-p") read as a length would be
+		// 2019765616, so a filter that takes the length at
+		// [24:28] instead of [20:24] stalls here — this name
+		// makes the offset bug fail the test, not just the drop.
+		init := make([]byte, 24)
+		binary.BigEndian.PutUint32(init[20:24], 13)
+		init = append(init, []byte("xc-pc-linux:1")...)
 		// Batched: SecurityResult + ServerInit in one server feed,
 		// exactly as a localhost server sends them.
 		secResult := []byte{0x00, 0x00, 0x00, 0x00}
 		d.feedServer(t, append(append([]byte{}, secResult...), init...))
 		d.feedClient(t, []byte{0x01}) // ClientInit flushes ServerInit
 		// Client stream: banner(12) + rewritten list(2) + fake
-		// challenge(16) + secresult(4) + serverinit(32) = 66.
-		if len(d.toClient) != 66 {
-			t.Fatalf("client stream = %d bytes, want 66 (banner 12 + list 2 + fake challenge 16 + secresult 4 + serverinit 32)", len(d.toClient))
+		// challenge(16) + secresult(4) + serverinit(37) = 71.
+		if len(d.toClient) != 71 {
+			t.Fatalf("client stream = %d bytes, want 71 (banner 12 + list 2 + fake challenge 16 + secresult 4 + serverinit 37)", len(d.toClient))
 		}
 		if !bytes.Equal(d.toClient[:12], []byte("RFB 003.008\n")) {
 			t.Fatalf("client stream banner = %q", d.toClient[:12])
@@ -848,7 +854,7 @@ func TestRFBFilterDaemonAuthServerInitBatched(t *testing.T) {
 		if !bytes.Equal(d.toClient[30:34], secResult) {
 			t.Fatalf("client stream secresult = %x", d.toClient[30:34])
 		}
-		if !bytes.Equal(d.toClient[34:66], init) {
+		if !bytes.Equal(d.toClient[34:71], init) {
 			t.Fatal("client stream is missing ServerInit (M-RB3-1)")
 		}
 		// Server stream: version(12) + select(1) + real DES
@@ -880,17 +886,17 @@ func TestRFBFilterDaemonAuthServerInitBatched(t *testing.T) {
 		d.feedClient(t, []byte("RFB 003.008\n"))
 		d.feedServer(t, []byte{0x01, 0x01})
 		d.feedClient(t, []byte{0x01})
-		init := make([]byte, 28)
-		binary.BigEndian.PutUint32(init[24:28], 4)
+		init := make([]byte, 24)
+		binary.BigEndian.PutUint32(init[20:24], 4)
 		init = append(init, []byte("test")...)
 		secResult := []byte{0x00, 0x00, 0x00, 0x00}
 		d.feedServer(t, append(append([]byte{}, secResult...), init...))
 		d.feedClient(t, []byte{0x01})
 		// Client stream: banner(12) + seclist(2) + secresult(4) +
-		// serverinit(32) = 50. Server stream: version(12) +
+		// serverinit(28) = 46. Server stream: version(12) +
 		// select(1) + clientinit(1) = 14.
-		if len(d.toClient) != 50 || !bytes.Equal(d.toClient[18:50], init) {
-			t.Fatalf("client stream = %d bytes, want 50 ending in ServerInit", len(d.toClient))
+		if len(d.toClient) != 46 || !bytes.Equal(d.toClient[18:46], init) {
+			t.Fatalf("client stream = %d bytes, want 46 ending in ServerInit", len(d.toClient))
 		}
 		if len(d.toServer) != 14 {
 			t.Fatalf("server stream = %d bytes, want 14", len(d.toServer))
