@@ -36,6 +36,21 @@ import type { TerminalAttach } from "../api/types.js";
 
 const MAX_BUFFER = 200 * 1024;
 
+// stripAnsi removes ANSI escape sequences from pty output before
+// rendering: the <pre> shows them raw otherwise (prompt colours,
+// window-title sequences), and the console has no ANSI parser
+// (I5-E route B round 3). Covers CSI (ESC [ ... letter), OSC
+// (ESC ] ... BEL or ESC \) and bare BEL. A sequence split across
+// two stream chunks can leave a fragment visible; the scrollback
+// replay and ordinary output arrive whole, so this is the
+// cosmetic case, not a parser.
+function stripAnsi(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+    .replace(/\x07/g, "");
+}
+
 function stateLabel(state: string): string {
   switch (state) {
     case "attached":
@@ -108,7 +123,7 @@ export function Terminal() {
 
   const appendOutput = useCallback((text: string) => {
     setOutput((prev) => {
-      const next = prev + text;
+      const next = prev + stripAnsi(text);
       return next.length > MAX_BUFFER
         ? next.slice(next.length - MAX_BUFFER)
         : next;
@@ -156,7 +171,7 @@ export function Terminal() {
             const text = new TextDecoder().decode(data);
             if (firstChunk) {
               firstChunk = false;
-              setOutput(text);
+              setOutput(stripAnsi(text));
             } else {
               appendOutput(text);
             }
@@ -451,7 +466,17 @@ export function Terminal() {
                       sendInput("\x04");
                     } else if (e.key === "Tab") {
                       e.preventDefault();
-                      sendInput("\t");
+                      // The input box is a React controlled input:
+                      // typing only changes local state, nothing
+                      // reaches the pty until Enter. A bare Tab
+                      // therefore arrives at an empty readline line
+                      // and only rings the bell (I5-E route B
+                      // round 3). Send the box content first, then
+                      // the Tab; the completion echoes into the
+                      // output area. The box is cleared because its
+                      // content now lives in the pty's line buffer.
+                      sendInput(input + "\t");
+                      setInput("");
                     }
                   }}
                   placeholder="输入命令，回车发送（Ctrl+C 中断、Ctrl+D 退出、Tab 补全）"

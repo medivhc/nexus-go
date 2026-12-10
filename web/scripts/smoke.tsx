@@ -176,6 +176,67 @@ async function main(): Promise<void> {
     "列出服务端全部会话",
   ]);
 
+  // Terminal Tab (I5-E route B round 3): the input box is a React
+  // controlled input — typing only changes local state. Tab must
+  // send the box content plus the Tab, and clear the box; the
+  // completion echoes into the <pre> (the mock echoes sent text
+  // after ~120ms). Old code fails both assertions (sends only
+  // "\t", leaves "ec" in the box).
+  {
+    const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+      (b.textContent ?? "").includes("新建会话"),
+    );
+    if (!btn) throw new Error("[terminal-tab] 新建会话 button missing");
+    (btn as HTMLButtonElement).click();
+    const input = await (async () => {
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        const el = document.querySelector(
+          'input[placeholder*="输入命令"]',
+        ) as HTMLInputElement | null;
+        if (el && !el.disabled) return el;
+        if (Date.now() > deadline) {
+          throw new Error("[terminal-tab] terminal input never enabled");
+        }
+        await sleep(200);
+      }
+    })();
+    // Set the value the way a user types: native setter + input
+    // event, so React's onChange fires.
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    setter.call(input, "ec");
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await sleep(200);
+    if (input.value !== "ec") {
+      throw new Error(
+        `[terminal-tab] input value = ${JSON.stringify(input.value)}, want "ec"`,
+      );
+    }
+    input.dispatchEvent(
+      new window.KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    await sleep(800);
+    const pre = document.querySelector("pre");
+    if (!pre?.textContent?.includes("ec\t")) {
+      throw new Error(
+        `[terminal-tab] <pre> missing "ec\\t" after Tab; pre tail = ${JSON.stringify(pre?.textContent?.slice(-200))}`,
+      );
+    }
+    if (input.value !== "") {
+      throw new Error(
+        `[terminal-tab] input not cleared after Tab: ${JSON.stringify(input.value)}`,
+      );
+    }
+    console.log("[terminal-tab] ok: ec + Tab sends ec\\t, box cleared");
+  }
+
   window.location.hash = "#/rules";
   window.dispatchEvent(new window.Event("hashchange"));
   await sleep(2500);

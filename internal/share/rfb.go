@@ -1,6 +1,7 @@
 package share
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,6 +23,18 @@ import (
 // type fails closed (the connection is refused) rather than letting
 // input through unparsed. Owner (read-write) viewing never uses a
 // filter.
+//
+// Daemon-side auth (I5-E route B round 3): a filter built with
+// NewRFBFilterWithDaemonAuth answers VNC-Auth challenges on the
+// guest's behalf. The server's security list is rewritten to only
+// the types the filter can enforce (1, 2), so the client cannot
+// pick VeNCrypt (19); the server's real 16-byte challenge is never
+// shown to the client (a fresh random challenge is sent instead),
+// and the client's response is discarded and replaced with the
+// real DES response computed from the daemon-held password. The
+// guest's only credential stays the share token; the password
+// never leaves the daemon. An empty filtered list, or a 3.7 server
+// offering only an unenforceable type, fails closed.
 //
 // A filter is used by one connection only and is not safe for
 // concurrent use: the pump calls Client and Server from its two
@@ -45,6 +58,13 @@ type RFBFilter struct {
 	msgType byte
 	msgNeed int // total bytes of the message once known, 0 = unknown yet
 	msgBuf  []byte
+
+	// authPassword, when non-nil, arms daemon-side VNC-Auth (see
+	// above). authResp buffers the real DES response to the
+	// server's challenge, emitted when the client's (discarded)
+	// response arrives.
+	authPassword []byte
+	authResp     []byte
 
 	cpend []byte // unprocessed client bytes
 	spend []byte // unprocessed server bytes
@@ -73,6 +93,19 @@ var ErrUnsupportedSecurity = errors.New("share: unsupported RFB security handsha
 
 // NewRFBFilter returns a filter in its initial state.
 func NewRFBFilter() *RFBFilter { return &RFBFilter{state: stClientVersion} }
+
+// NewRFBFilterWithDaemonAuth returns a filter that answers
+// VNC-Auth challenges on the guest's behalf (see the RFBFilter
+// comment). password is the daemon-held VNC password; it is only
+// used to compute DES responses and never forwarded. An empty
+// password behaves like NewRFBFilter (daemon auth off).
+func NewRFBFilterWithDaemonAuth(password []byte) *RFBFilter {
+	f := NewRFBFilter()
+	if len(password) > 0 {
+		f.authPassword = password
+	}
+	return f
+}
 
 // Client feeds client->server bytes and returns the bytes safe to
 // forward (possibly empty while a message is buffered, possibly
@@ -152,6 +185,15 @@ func (f *RFBFilter) process() (rfbOut, error) {
 				if len(f.spend) < 4 {
 					return out, nil
 				}
+				if f.authPassword != nil {
+					// 3.7 offers a single type: it must be one
+					// the filter can enforce, else fail closed
+					// here rather than at the client's selection.
+					t := binary.BigEndian.Uint32(f.spend[:4])
+					if t != 1 && t != 2 {
+						return out, fmt.Errorf("%w: server offers security type %d", ErrUnsupportedSecurity, t)
+					}
+				}
 				out.server = append(out.server, f.spend[:4]...)
 				f.spend = f.spend[4:]
 				f.state = stClientSecSel
@@ -167,7 +209,25 @@ func (f *RFBFilter) process() (rfbOut, error) {
 				if len(f.spend) < 1+f.secCount {
 					return out, nil
 				}
-				out.server = append(out.server, f.spend[:1+f.secCount]...)
+				if f.authPassword != nil {
+					// Daemon-side auth: keep only the types the
+					// filter can enforce (1, 2), so the client
+					// cannot pick VeNCrypt (19) or anything
+					// else. An empty filtered list fails closed.
+					var kept []byte
+					for _, t := range f.spend[1 : 1+f.secCount] {
+						if t == 1 || t == 2 {
+							kept = append(kept, t)
+						}
+					}
+					if len(kept) == 0 {
+						return out, fmt.Errorf("%w: server offers no enforceable security type", ErrUnsupportedSecurity)
+					}
+					out.server = append(out.server, byte(len(kept)))
+					out.server = append(out.server, kept...)
+				} else {
+					out.server = append(out.server, f.spend[:1+f.secCount]...)
+				}
 				f.spend = f.spend[1+f.secCount:]
 				f.state = stClientSecSel
 				progress = true
@@ -192,7 +252,26 @@ func (f *RFBFilter) process() (rfbOut, error) {
 			if len(f.spend) < 16 {
 				return out, nil
 			}
-			out.server = append(out.server, f.spend[:16]...)
+			if f.authPassword != nil {
+				// Daemon-side auth: answer the challenge
+				// ourselves and show the client a fresh random
+				// one instead, so the real challenge never
+				// reaches the guest. The real response is
+				// buffered and emitted when the client's
+				// (discarded) response arrives.
+				resp, err := VNCAuthResponse(f.authPassword, f.spend[:16])
+				if err != nil {
+					return out, err
+				}
+				fake := make([]byte, 16)
+				if _, err := rand.Read(fake); err != nil {
+					return out, fmt.Errorf("share: cannot mint VNC challenge: %w", err)
+				}
+				f.authResp = resp
+				out.server = append(out.server, fake...)
+			} else {
+				out.server = append(out.server, f.spend[:16]...)
+			}
 			f.spend = f.spend[16:]
 			f.state = stClientResponse
 			progress = true
@@ -200,7 +279,14 @@ func (f *RFBFilter) process() (rfbOut, error) {
 			if len(f.cpend) < 16 {
 				return out, nil
 			}
-			out.client = append(out.client, f.cpend[:16]...)
+			if f.authPassword != nil {
+				// Discard the guest's response (computed from
+				// the dummy password) and emit the real one.
+				out.client = append(out.client, f.authResp...)
+				f.authResp = nil
+			} else {
+				out.client = append(out.client, f.cpend[:16]...)
+			}
 			f.cpend = f.cpend[16:]
 			f.state = stServerSecResult
 			progress = true

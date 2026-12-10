@@ -552,3 +552,210 @@ func TestReadChunk(t *testing.T) {
 		t.Fatal("out-of-range offset must fail")
 	}
 }
+
+// --- daemon-side VNC auth (I5-E route B round 3) ---
+
+// TestDecryptVNCPasswdFileVectors: the `vncpasswd -f` outputs
+// recorded on xc 2026-12-10 decrypt to their passwords with the
+// TigerVNC fixed key (see vnc_auth.go); the RealVNC key
+// {23,82,107,6,35,78,8,9} does NOT decrypt them (the last two
+// bytes differ: 88,7 vs 8,9).
+func TestDecryptVNCPasswdFileVectors(t *testing.T) {
+	vectors := []struct {
+		password string
+		cipher   []byte
+	}{
+		{"testpw12", []byte{0xf9, 0x77, 0xef, 0xe6, 0xa9, 0xb3, 0x6c, 0x4e}},
+		{"aaaaaaaa", []byte{0x50, 0x2c, 0xc0, 0x38, 0x5f, 0xce, 0xd9, 0x1b}},
+		{"password", []byte{0xdb, 0xd8, 0x3c, 0xfd, 0x72, 0x7a, 0x14, 0x58}},
+		{"x", []byte{0x62, 0xd0, 0xbc, 0x9c, 0x59, 0x3d, 0xf2, 0xd5}},
+	}
+	for _, v := range vectors {
+		path := filepath.Join(t.TempDir(), "passwd")
+		if err := os.WriteFile(path, v.cipher, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pw, err := DecryptVNCPasswdFile(path)
+		if err != nil {
+			t.Fatalf("decrypt %q: %v", v.password, err)
+		}
+		if string(pw) != v.password {
+			t.Fatalf("decrypt = %q, want %q", pw, v.password)
+		}
+		// And the inverse: obfuscating reproduces the file bytes.
+		obf, err := obfuscateVNCPassword([]byte(v.password))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(obf, v.cipher) {
+			t.Fatalf("obfuscate %q = %x, want %x", v.password, obf, v.cipher)
+		}
+	}
+}
+
+func TestVNCAuthResponse(t *testing.T) {
+	pw := []byte("testpw12")
+	challenge := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}
+	resp, err := VNCAuthResponse(pw, challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp) != 16 {
+		t.Fatalf("response is %d bytes, want 16", len(resp))
+	}
+	// Deterministic.
+	resp2, err := VNCAuthResponse(pw, challenge)
+	if err != nil || !bytes.Equal(resp, resp2) {
+		t.Fatalf("response not deterministic: %x vs %x (err %v)", resp, resp2, err)
+	}
+	// Round-trip: decrypting the response with the password-derived
+	// key yields the challenge.
+	key := make([]byte, 8)
+	copy(key, pw)
+	back, err := desECB(key, resp, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(back, challenge) {
+		t.Fatalf("decrypt(response) = %x, want challenge %x", back, challenge)
+	}
+	// A different password gives a different response.
+	other, err := VNCAuthResponse([]byte("otherpw1"), challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(other, resp) {
+		t.Fatal("different password gave the same response")
+	}
+	// A short challenge is refused.
+	if _, err := VNCAuthResponse(pw, challenge[:8]); err == nil {
+		t.Fatal("short challenge must be refused")
+	}
+}
+
+// TestRFBFilterDaemonAuth: the full guest handshake against a
+// server offering [19 (VeNCrypt), 2 (VNC-Auth)]. The filter
+// rewrites the list to [2], swaps the real challenge for a fresh
+// random one, discards the client's response and emits the real
+// DES response — then input messages are still dropped.
+func TestRFBFilterDaemonAuth(t *testing.T) {
+	pw := []byte("testpw12")
+	f := NewRFBFilterWithDaemonAuth(pw)
+	// Server banner first (server speaks first).
+	out, err := f.Server([]byte("RFB 003.008\n"))
+	if err != nil || string(out) != "RFB 003.008\n" {
+		t.Fatalf("banner: out=%q err=%v", out, err)
+	}
+	if _, err := f.Client([]byte("RFB 003.008\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Server offers [19, 2]: the client must only see [2].
+	out, err = f.Server([]byte{0x02, 0x13, 0x02})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, []byte{0x01, 0x02}) {
+		t.Fatalf("rewritten seclist = %x, want 01 02", out)
+	}
+	// Client selects VNC-Auth.
+	out, err = f.Client([]byte{0x02})
+	if err != nil || !bytes.Equal(out, []byte{0x02}) {
+		t.Fatalf("select: out=%x err=%v", out, err)
+	}
+	// Server challenge: the client must get a fresh random one,
+	// never the real challenge.
+	challenge := []byte{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f}
+	out, err = f.Server(challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 16 || bytes.Equal(out, challenge) {
+		t.Fatalf("challenge forwarded unchanged (or wrong length): %x", out)
+	}
+	// The client's response (from the dummy password) is discarded;
+	// the real DES response goes to the server instead.
+	want, err := VNCAuthResponse(pw, challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dummy := make([]byte, 16) // response computed from the dummy password
+	out, err = f.Client(dummy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, want) {
+		t.Fatalf("emitted response = %x, want real response %x", out, want)
+	}
+	// Server accepts.
+	if _, err := f.Server([]byte{0x00, 0x00, 0x00, 0x00}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Client([]byte{0x01}); err != nil { // ClientInit
+		t.Fatal(err)
+	}
+	init := make([]byte, 28)
+	binary.BigEndian.PutUint32(init[24:28], 4)
+	init = append(init, []byte("test")...)
+	if _, err := f.Server(init); err != nil {
+		t.Fatal(err)
+	}
+	// Read-only still holds: KeyEvent dropped, FramebufferUpdateRequest passes.
+	out, err = f.Client([]byte{0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 0 {
+		t.Fatalf("key event forwarded %d bytes, want 0", len(out))
+	}
+	fbur := []byte{0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	out, err = f.Client(fbur)
+	if err != nil || !bytes.Equal(out, fbur) {
+		t.Fatalf("fbur: out=%x err=%v", out, err)
+	}
+}
+
+// TestRFBFilterDaemonAuthVeNCryptOnly: a server offering only
+// VeNCrypt fails closed in daemon-auth mode (nothing enforceable
+// to rewrite to), and a 3.7 server offering only VeNCrypt likewise.
+// A server offering [1, 2] passes through unchanged, and a 3.7
+// server offering VNC-Auth alone still works.
+func TestRFBFilterDaemonAuthVeNCryptOnly(t *testing.T) {
+	f := NewRFBFilterWithDaemonAuth([]byte("testpw12"))
+	if _, err := f.Client([]byte("RFB 003.008\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Server([]byte{0x01, 0x13}); err == nil {
+		t.Fatal("VeNCrypt-only list must fail closed")
+	}
+
+	f = NewRFBFilterWithDaemonAuth([]byte("testpw12"))
+	if _, err := f.Client([]byte("RFB 003.007\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Server([]byte{0x00, 0x00, 0x00, 0x13}); err == nil {
+		t.Fatal("3.7 VeNCrypt-only must fail closed")
+	}
+
+	f = NewRFBFilterWithDaemonAuth([]byte("testpw12"))
+	if _, err := f.Client([]byte("RFB 003.008\n")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := f.Server([]byte{0x02, 0x01, 0x02})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, []byte{0x02, 0x01, 0x02}) {
+		t.Fatalf("enforceable list rewritten: %x, want 02 01 02", out)
+	}
+
+	f = NewRFBFilterWithDaemonAuth([]byte("testpw12"))
+	if _, err := f.Client([]byte("RFB 003.007\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Server([]byte{0x00, 0x00, 0x00, 0x02}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Client([]byte{0x02}); err != nil {
+		t.Fatal(err)
+	}
+}
