@@ -6,7 +6,11 @@
 //
 // Auto-reconnect (R34): when the attach stream breaks, the page
 // re-attaches with backoff and the server replays the scrollback,
-// so a network drop looks like a pause, not a lost session.
+// so a network drop looks like a pause, not a lost session. A
+// browser offline event also shows the reconnecting state at once
+// and drops the stalled stream: a fetch stream does not error while
+// the network is down, it stalls, so without this the indicator
+// never appears during an offline window (I5-E route B round 2).
 //
 // Listing (I5-C2b, R156): the sidebar lists every session the
 // daemon knows via TerminalService.ListSessions — local and remote,
@@ -139,6 +143,10 @@ export function Terminal() {
       let cancelled = false;
       const tryAttach = () => {
         if (cancelled || genRef.current !== gen) return;
+        if (timerRef.current) {
+          clearTimeout(timerRef.current);
+          timerRef.current = null;
+        }
         // First chunk of a (re-)attach is the scrollback replay: it
         // replaces the buffer; later chunks append.
         let firstChunk = true;
@@ -170,6 +178,40 @@ export function Terminal() {
         // Resize once, so the pty matches the page's terminal size.
         handle.resize(120, 30);
       };
+      // Browser offline/online (R34): a fetch stream does not error
+      // while the network is down — it stalls — so the stream-error
+      // path above cannot show the reconnecting state during an
+      // offline window; the retry only starts once the stream errors,
+      // which may be after the network is back. The offline event
+      // shows the indicator at once and drops the stalled stream so
+      // the scheduled retry actually re-attaches; the online event
+      // retries early instead of waiting out the backoff. (If the
+      // browser — or the Playwright offline emulation — does not
+      // dispatch these events, behaviour is unchanged from before:
+      // the stream error path still reconnects.)
+      const onOffline = () => {
+        if (cancelled || genRef.current !== gen) return;
+        attempt += 1;
+        const delay = Math.min(30000, 1000 * 2 ** (attempt - 1));
+        setConn({ kind: "reconnecting", attempt, nextInMs: delay });
+        if (timerRef.current) return; // a retry is already pending
+        // Close only the handle, not the generation: detach() bumps
+        // gen, which would make the scheduled tryAttach below refuse
+        // to run. The handle's own closed flag suppresses its onError,
+        // so no second retry is scheduled from the stalled stream.
+        attachRef.current?.close();
+        attachRef.current = null;
+        timerRef.current = setTimeout(tryAttach, delay);
+      };
+      const onOnline = () => {
+        if (cancelled || genRef.current !== gen) return;
+        if (!timerRef.current) return; // live, or already retrying now
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+        tryAttach();
+      };
+      window.addEventListener("offline", onOffline);
+      window.addEventListener("online", onOnline);
       // The generation guard above resets the buffer on re-attach
       // only when output already holds a previous generation; clear
       // explicitly here so the first replay is clean.
@@ -177,6 +219,8 @@ export function Terminal() {
       tryAttach();
       return () => {
         cancelled = true;
+        window.removeEventListener("offline", onOffline);
+        window.removeEventListener("online", onOnline);
       };
     },
     [api, detach],

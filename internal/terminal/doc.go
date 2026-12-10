@@ -68,15 +68,19 @@
 //
 //   - OpenSession / Attach (interactive): the command runs in a pty
 //     (creack/pty), so it sees a real terminal: prompt, job control,
-//     window size (Resize forwards pty.Setsize). Since I4, stdout and
-//     stderr arrive as separate streams on Unix: stdout stays on the
-//     pty, stderr goes to a pipe, and chunks are tagged accordingly
-//     (see pty_unix.go). The split has one honest cost: a program
-//     that checks isatty(stderr) — an interactive shell's prompt is
-//     the classic case — now sees a pipe, not a tty; the prompt
-//     still arrives (tagged "stderr") and an interactive attach
-//     prints both lanes to the same terminal. On Windows the two
-//     stay merged on the pty (pty_windows.go), tagged "stdout".
+//     window size (Resize forwards pty.Setsize). Stdout and stderr
+//     are merged on the pty, tagged "stdout", on all platforms.
+//     The I4 split (Unix: stdout on the pty, stderr on a pipe,
+//     tagged "stderr") was reverted in I5-E route B round 2: bash
+//     decides interactivity from isatty(stdin) AND isatty(stderr),
+//     so with stderr on a pipe the shell ran non-interactive — no
+//     prompt, no job control, no readline, and Ctrl+C killed the
+//     session instead of interrupting the foreground job (`$-` =
+//     `hBs`, no `i`; reproduced live 2026-12-10). The split's payoff
+//     (separate lane tags in the scrollback) was consumed by no
+//     renderer — the CLI prints both lanes to stdout, the web page
+//     ignores the stream tag — and Windows never split. Exec keeps
+//     its real three-lane split over pipes (below).
 //   - Exec (structured, R09/R19): the command runs with pipes, no pty,
 //     so stdout, stderr, and the exit code stay three separate lanes.
 //     Exec never retries: if the connection dies mid-exec the outcome is

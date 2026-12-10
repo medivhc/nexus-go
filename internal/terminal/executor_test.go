@@ -2,6 +2,8 @@ package terminal
 
 import (
 	"context"
+	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -131,10 +133,13 @@ func TestExecStreamLive(t *testing.T) {
 	}
 }
 
-// TestPtySessionSplit (I4 M4 polish): a pty session's stdout and
-// stderr arrive as separate tagged streams — "echo out" on stdout,
-// "echo err >&2" on stderr — instead of both merged into stdout.
-func TestPtySessionSplit(t *testing.T) {
+// TestPtySessionMerged (I5-E route B round 2, reverting the I4
+// split): a pty session's stdout and stderr arrive merged on the
+// pty, both tagged "stdout" — "echo out" and "echo err >&2" land
+// on the same stream. The I4 split (stderr on a pipe, tagged
+// "stderr") made bash non-interactive: no prompt, no job control,
+// Ctrl+C killed the session (see TestPtySessionInteractive).
+func TestPtySessionMerged(t *testing.T) {
 	ex := NewLocalExecutor()
 	h, err := ex.StartSession(context.Background(), "echo split-out; echo split-err >&2", 80, 24)
 	if err != nil {
@@ -142,29 +147,29 @@ func TestPtySessionSplit(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	deadline := time.Now().Add(10 * time.Second)
-	for !(seen["stdout"] && seen["stderr"]) {
+	for !(seen["split-out"] && seen["split-err"]) {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for split streams, saw %v", seen)
+			t.Fatalf("timed out waiting for merged output, saw %v", seen)
 		}
 		select {
 		case c, ok := <-h.Out():
 			if !ok {
-				t.Fatalf("output closed before both streams arrived, saw %v", seen)
+				t.Fatalf("output closed before both markers arrived, saw %v", seen)
 			}
 			if strings.Contains(string(c.Data), "split-out") {
 				if c.Stream != "stdout" {
-					t.Fatalf("split-out arrived on %q, want stdout", c.Stream)
+					t.Fatalf("split-out arrived on %q, want stdout (merged)", c.Stream)
 				}
-				seen["stdout"] = true
+				seen["split-out"] = true
 			}
 			if strings.Contains(string(c.Data), "split-err") {
-				if c.Stream != "stderr" {
-					t.Fatalf("split-err arrived on %q, want stderr", c.Stream)
+				if c.Stream != "stdout" {
+					t.Fatalf("split-err arrived on %q, want stdout (merged)", c.Stream)
 				}
-				seen["stderr"] = true
+				seen["split-err"] = true
 			}
 		case <-time.After(10 * time.Second):
-			t.Fatalf("timed out waiting for split streams, saw %v", seen)
+			t.Fatalf("timed out waiting for merged output, saw %v", seen)
 		}
 	}
 	if err := h.Wait(); err != nil {
@@ -172,9 +177,124 @@ func TestPtySessionSplit(t *testing.T) {
 	}
 }
 
-// TestPtySession: a pty session shows a prompt-less shell's output and
-// accepts input. (On Unix stderr is split — see TestPtySessionSplit;
-// this test only asserts the stdout stream arrives.)
+// TestPtySessionInteractive (I5-E route B round 2): a pty session's
+// shell is interactive. With the I4 stderr split, bash ran
+// non-interactive (`$-` without `i`): no prompt, no readline, and
+// Ctrl+C killed the session instead of interrupting the foreground
+// job. With stderr back on the pty, bash is interactive: `$-`
+// contains `i`, Ctrl+C interrupts `sleep` without killing the
+// shell, and Tab completes.
+func TestPtySessionInteractive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("interactive bash is a Unix pty behaviour")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not installed")
+	}
+	ex := NewLocalExecutor()
+	h, err := ex.StartSession(context.Background(), "bash", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Kill() }()
+
+	var mu sync.Mutex
+	var sb strings.Builder
+	go func() {
+		for c := range h.Out() {
+			mu.Lock()
+			sb.Write(c.Data)
+			mu.Unlock()
+		}
+	}()
+	output := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return sb.String()
+	}
+	// waitFor waits for needle in the output produced after mark
+	// (the byte offset when the step started), so an earlier step's
+	// identical text cannot satisfy a later step.
+	waitFor := func(t *testing.T, mark int, needle string, timeout time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if out := output(); len(out) > mark && strings.Contains(out[mark:], needle) {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q in output after offset %d; full output:\n%s", needle, mark, output())
+	}
+
+	// 1. Interactive: `$-` contains `i`.
+	mark := len(output())
+	if _, err := h.WriteInput([]byte("echo FLAGS=$-\n")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	// The echoed input line ("echo FLAGS=$-") also contains the
+	// substring "FLAGS=", so wait until the parsed token is a real
+	// flag set, not the echoed "$-".
+	flags := ""
+	{
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			out := output()
+			if i := strings.LastIndex(out, "FLAGS="); i >= 0 {
+				rest := out[i+len("FLAGS="):]
+				if j := strings.IndexAny(rest, " \r\n"); j >= 0 {
+					flags = rest[:j]
+				} else {
+					flags = rest
+				}
+				if flags != "" && flags != "$-" {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for shell flags; full output:\n%s", out)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if !strings.Contains(flags, "i") {
+		t.Fatalf("shell flags = %q, want interactive (contains i); full output:\n%s", flags, output())
+	}
+
+	// 2. Ctrl+C interrupts the foreground job, not the shell.
+	mark = len(output())
+	if _, err := h.WriteInput([]byte("sleep 30\n")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	time.Sleep(time.Second) // let sleep start
+	if _, err := h.WriteInput([]byte("\x03")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	if _, err := h.WriteInput([]byte("echo AFTER-CTRL-C\n")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	waitFor(t, mark, "AFTER-CTRL-C", 10*time.Second)
+	select {
+	case <-h.Done():
+		t.Fatalf("session died after Ctrl+C; output:\n%s", output())
+	default:
+	}
+
+	// 3. Tab completes.
+	mark = len(output())
+	if _, err := h.WriteInput([]byte("ec\t")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+	waitFor(t, mark, "echo ", 10*time.Second)
+
+	if _, err := h.WriteInput([]byte("\n")); err != nil {
+		t.Fatalf("write input: %v", err)
+	}
+}
+
+// TestPtySession: a pty session shows a shell's output and accepts
+// input. (Stdout and stderr are merged on the pty — see
+// TestPtySessionMerged; this test only asserts the output arrives.)
 func TestPtySession(t *testing.T) {
 	ex := NewLocalExecutor()
 	h, err := ex.StartSession(context.Background(), "echo pty-hello", 80, 24)

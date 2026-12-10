@@ -19,8 +19,9 @@ import (
 // drift between the CLI guest and the browser guest):
 //
 //   - read-write shares pass everything through.
-//   - read-only VNC (tcp, service name "vnc*") gets the RFB-aware
-//     filter: handshake through, input messages dropped.
+//   - read-only VNC (tcp, service name "vnc*" or "desktop-*";
+//     see share.IsVNCService) gets the RFB-aware filter:
+//     handshake through, input messages dropped.
 //   - read-only other TCP drops all upstream bytes (the share is
 //     download/stream-only; use --read-write for interactive
 //     protocols).

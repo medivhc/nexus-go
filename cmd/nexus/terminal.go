@@ -66,13 +66,12 @@ session "[nexus: session restarted, process respawned — the original
 process did not survive the daemon restart]". The session is reborn,
 not resumed.
 
-Output lanes: since I4, a session's stdout and stderr arrive as
-separate streams (a program's stderr is no longer merged into its
-stdout). An interactive attach prints both to your terminal, so
-nothing looks different — but a log, a replay, or nexus run --live
-can tell them apart. On Windows the two stay merged (no ConPTY
-split yet); that limit is stated in the terminal package, not
-hidden.
+Output lanes: a session's stdout and stderr are merged on the pty
+(the I4 split was reverted in I5-E route B round 2: it put stderr
+on a pipe, which made bash non-interactive — no prompt, no job
+control, no readline, and Ctrl+C killed the session instead of
+interrupting the foreground job). Exec (nexus run) keeps stdout,
+stderr, and the exit code as three separate lanes.
 
 Keys: Ctrl-] detaches (the session keeps running, re-attach with
 nexus attach <id>). Ctrl-C / Ctrl-D go to the remote shell, as in
