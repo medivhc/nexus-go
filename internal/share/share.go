@@ -52,6 +52,18 @@ const (
 // shares alike: a guest cannot distinguish them.
 var ErrNotFound = errors.New("share: unknown or unusable share")
 
+// ErrKnownUnusable marks a token that matches a share this store owns
+// which is no longer usable (expired, exhausted, or revoked). It is
+// NOT a public answer: Resolve/UseToken/Use still return ErrNotFound
+// for these shares, so a guest cannot tell them from unknown tokens.
+// It exists only as the inter-daemon signal behind
+// control.resolveAnywhere (O1, I5-D6): the origin answers a
+// remote-marked resolve with it, so a guest's fan-out can tell "the
+// origin knows this share is dead" apart from "no peer here has it"
+// — and a dial failure on a stale member must not mask that answer.
+// Which of expired/exhausted/revoked it was is still not exposed.
+var ErrKnownUnusable = errors.New("share: share is known but unusable")
+
 // ErrNotImplemented is returned when a share kind needs a capability
 // the daemon was built without (none in V1; kept for the file-kind
 // remote path if it ever splits).
@@ -302,6 +314,19 @@ func (s *Store) Resolve(token string) (*Share, error) {
 		return nil, ErrNotFound
 	}
 	return sh, nil
+}
+
+// KnownUnusable reports whether token matches a share this store owns
+// that is no longer usable (expired, exhausted, or revoked). Unknown
+// tokens answer false, exactly like usable ones: the method only
+// separates "the owner knows this share is dead" from "no such share
+// here", which is what a resolving guest needs to prefer a definitive
+// answer over a dial failure (O1, I5-D6). It never names the reason.
+func (s *Store) KnownUnusable(token string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sh, ok := s.byHash[hashToken(token)]
+	return ok && !sh.Usable(time.Now())
 }
 
 // UseToken consumes one use of the share identified by token,

@@ -71,6 +71,7 @@ export function Network() {
               <div className="flex justify-between"><dt className="text-slate-400">SOCKS5 / HTTP 代理</dt><dd className="font-mono text-slate-100">127.0.0.1:{net.socks5Port} / :{net.httpPort}</dd></div>
               <div className="flex justify-between"><dt className="text-slate-400">内部交接端口</dt><dd className="font-mono text-slate-100">{net.internalPort}</dd></div>
               <div className="flex justify-between"><dt className="text-slate-400">入口状态</dt><dd>{net.entryOk ? <StatusDot tone="green" label="运行中" /> : <StatusDot tone="red" label={net.entryError || "未运行"} />}</dd></div>
+              <div className="flex justify-between"><dt className="text-slate-400">管理 API（external-controller）</dt><dd>{!net.controllerAddr ? <span className="text-slate-400">未配置</span> : net.controllerOk === null ? <span className="text-slate-400">未报告</span> : net.controllerOk ? <StatusDot tone="green" label={`运行中 ${net.controllerAddr}`} /> : <StatusDot tone="red" label={net.controllerError || "未运行"} />}</dd></div>
               <div className="flex justify-between"><dt className="text-slate-400">上游 SOCKS5</dt><dd className="font-mono text-slate-100">{net.upstreamSocks5 || "未配置"}</dd></div>
               <p className="pt-1 text-xs text-slate-500">来源：daemon 本机参数（/web/network）。规则变更后入口自动热加载。</p>
             </dl>

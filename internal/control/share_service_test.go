@@ -422,6 +422,161 @@ func TestShareResolveAnywhereAllNotFoundIsNotFound(t *testing.T) {
 	}
 }
 
+// TestShareResolveDefinitiveUnusableBeatsDialError (O1, I5-D6): a
+// max-uses=1 share, exhausted at its origin, resolved by a guest
+// while a stale roster member is down. The origin definitively
+// answers "known but unusable" and the stale member's dial fails —
+// the guest must report NotFound ("unknown or unusable share"),
+// the same answer it gave when every member was alive, not
+// Unavailable ("could not reach any peer").
+func TestShareResolveDefinitiveUnusableBeatsDialError(t *testing.T) {
+	svc, _, _ := testShareService(t)
+	origin := core.PeerID{0x01}
+	stale := core.PeerID{0x02}
+	svc.Roster = func() ([]core.Device, error) {
+		return []core.Device{{PeerID: origin}, {PeerID: stale}}, nil
+	}
+	svc.Remote = &fakeRemoteShareDialer{resolve: func(peer core.PeerID, token string) (*nexusv1.ResolveShareResponse, error) {
+		if peer == stale {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("dial stale peer: timeout"))
+		}
+		return nil, connect.NewError(connect.CodeFailedPrecondition, share.ErrKnownUnusable)
+	}}
+	_, err := svc.ResolveShare(context.Background(), connect.NewRequest(&nexusv1.ResolveShareRequest{Token: "sh_00000000000000000000000000000000"}))
+	if err == nil {
+		t.Fatal("expected an error for an exhausted share")
+	}
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("code = %v, want NotFound (a definitive unusable answer beats a dial failure)", connect.CodeOf(err))
+	}
+	if !strings.Contains(err.Error(), "unknown or unusable") {
+		t.Fatalf("error = %v, want the public 'unknown or unusable share' message", err)
+	}
+}
+
+// TestShareResolveOriginDownStaysUnavailable (95886f1 guard, I5-D6):
+// the mirror image of O1 — the share's origin is merely
+// unreachable, and another peer answers plain NotFound ("not here").
+// That NotFound is not evidence about the share: the origin may
+// hold a live share. The answer must stay Unavailable (retryable),
+// never a false NotFound. Only a definitive "known but unusable"
+// answer from the origin beats a dial error.
+func TestShareResolveOriginDownStaysUnavailable(t *testing.T) {
+	svc, _, _ := testShareService(t)
+	origin := core.PeerID{0x01}
+	other := core.PeerID{0x02}
+	svc.Roster = func() ([]core.Device, error) {
+		return []core.Device{{PeerID: origin}, {PeerID: other}}, nil
+	}
+	svc.Remote = &fakeRemoteShareDialer{resolve: func(peer core.PeerID, token string) (*nexusv1.ResolveShareResponse, error) {
+		if peer == origin {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("dial origin: timeout"))
+		}
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("no such share"))
+	}}
+	_, err := svc.ResolveShare(context.Background(), connect.NewRequest(&nexusv1.ResolveShareRequest{Token: "sh_00000000000000000000000000000000"}))
+	if err == nil {
+		t.Fatal("expected an error when the origin cannot be reached")
+	}
+	if connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("code = %v, want Unavailable (a plain NotFound from a non-owner is not evidence the share is dead)", connect.CodeOf(err))
+	}
+}
+
+// TestShareResolveExhaustedShareTwoDaemons (O1, I5-D6, end to end at
+// the handler level): two real ShareServices — an origin whose
+// max-uses=1 file share is exhausted, and a guest whose fan-out
+// reaches the origin through the remote-marked handler and a stale
+// peer through a dial failure. The guest's resolve and consume must
+// both report NotFound, and the origin must answer its own exhausted
+// share locally without fanning out at all (its dialer must never
+// be called, even with a down roster member).
+func TestShareResolveExhaustedShareTwoDaemons(t *testing.T) {
+	originSvc, originEngine, _ := testShareService(t)
+	guestSvc, _, _ := testShareService(t)
+	ctx := context.Background()
+
+	// A max-uses=1 file share on the origin, exhausted by one use.
+	_, token, err := originSvc.store.Create(share.KindFile, t.TempDir(), 3600, 1, false)
+	if err != nil {
+		t.Fatalf("origin create: %v", err)
+	}
+	if _, err := originSvc.store.UseToken(token); err != nil {
+		t.Fatalf("origin use: %v", err)
+	}
+
+	// The origin's remote-marked answer carries the definitive
+	// signal: FailedPrecondition + ErrKnownUnusable.
+	remoteReq := connect.NewRequest(&nexusv1.ResolveShareRequest{Token: token})
+	remoteReq.Header().Set(ShareRemoteHeader, "1")
+	_, err = originSvc.ResolveShare(ctx, remoteReq)
+	if err == nil {
+		t.Fatal("origin remote-marked resolve of an exhausted share must fail")
+	}
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("origin remote code = %v, want FailedPrecondition (the inter-daemon definitive signal)", connect.CodeOf(err))
+	}
+	if !strings.Contains(err.Error(), "known but unusable") {
+		t.Fatalf("origin remote error = %v, want the known-but-unusable signal", err)
+	}
+
+	// The guest fans out: the origin answers definitively, the
+	// stale member fails to dial. Resolve and consume must both
+	// report the public NotFound, not Unavailable.
+	stale := core.PeerID{0x99}
+	guestSvc.Roster = func() ([]core.Device, error) {
+		return []core.Device{{PeerID: originEngine.Self}, {PeerID: stale}}, nil
+	}
+	guestSvc.Remote = &fakeRemoteShareDialer{resolve: func(peer core.PeerID, token string) (*nexusv1.ResolveShareResponse, error) {
+		if peer == stale {
+			return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("dial stale peer: timeout"))
+		}
+		req := connect.NewRequest(&nexusv1.ResolveShareRequest{Token: token})
+		req.Header().Set(ShareRemoteHeader, "1")
+		resp, rerr := originSvc.ResolveShare(ctx, req)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return resp.Msg, nil
+	}}
+	_, err = guestSvc.ResolveShare(ctx, connect.NewRequest(&nexusv1.ResolveShareRequest{Token: token}))
+	if err == nil {
+		t.Fatal("guest resolve of an exhausted share must fail")
+	}
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("guest resolve code = %v, want NotFound", connect.CodeOf(err))
+	}
+	_, err = guestSvc.ConsumeShare(ctx, connect.NewRequest(&nexusv1.ConsumeShareRequest{Token: token}))
+	if err == nil {
+		t.Fatal("guest consume of an exhausted share must fail")
+	}
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("guest consume code = %v, want NotFound", connect.CodeOf(err))
+	}
+
+	// The origin itself resolves its own exhausted share locally
+	// with no fan-out: the dialer must never be called, even
+	// though a roster member is down.
+	called := atomic.Bool{}
+	originSvc.Roster = func() ([]core.Device, error) {
+		return []core.Device{{PeerID: core.PeerID{0x99}}}, nil
+	}
+	originSvc.Remote = &fakeRemoteShareDialer{resolve: func(peer core.PeerID, token string) (*nexusv1.ResolveShareResponse, error) {
+		called.Store(true)
+		return nil, connect.NewError(connect.CodeUnavailable, fmt.Errorf("must not be called"))
+	}}
+	_, err = originSvc.ResolveShare(ctx, connect.NewRequest(&nexusv1.ResolveShareRequest{Token: token}))
+	if err == nil {
+		t.Fatal("origin local resolve of an exhausted share must fail")
+	}
+	if connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("origin local resolve code = %v, want NotFound", connect.CodeOf(err))
+	}
+	if called.Load() {
+		t.Fatal("origin fanned out for a share it owns and knows is dead — the fan-out must be skipped")
+	}
+}
+
 // TestShareResolveRemoteHeaderNoFanout (I5 C1 live catch, 2026-12-10):
 // a fan-out that recurses — each peer re-fanning to every other
 // peer — explodes the in-flight RPC tree on a cold network and the

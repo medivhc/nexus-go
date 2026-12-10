@@ -85,6 +85,55 @@ func isNotFound(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "unknown or unusable")
 }
 
+// TestStoreKnownUnusable (O1, I5-D6): KnownUnusable separates "the
+// owner knows this share is dead" from "no such share here". It is
+// true for exhausted, expired, and revoked shares, and false for
+// unknown tokens and usable shares. Resolve still answers
+// ErrNotFound for all of them — the distinction never leaks to a
+// guest as a different error.
+func TestStoreKnownUnusable(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, "dev-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.KnownUnusable("sh_00000000000000000000000000000000") {
+		t.Fatal("KnownUnusable(unknown token) = true, want false")
+	}
+	root := t.TempDir()
+	sh, token, err := st.Create(KindFile, root, 3600, 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.KnownUnusable(token) {
+		t.Fatal("KnownUnusable(active share) = true, want false")
+	}
+	if _, err := st.Use(sh.ID); err != nil {
+		t.Fatalf("use 1: %v", err)
+	}
+	if !st.KnownUnusable(token) {
+		t.Fatal("KnownUnusable(exhausted share) = false, want true")
+	}
+	if _, err := st.Resolve(token); !isNotFound(err) {
+		t.Fatalf("resolve exhausted: err = %v, want ErrNotFound (public answer unchanged)", err)
+	}
+	if err := st.Revoke(sh.ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if !st.KnownUnusable(token) {
+		t.Fatal("KnownUnusable(revoked share) = false, want true")
+	}
+	// Expired: a fresh share whose deadline is moved into the past.
+	sh2, token2, err := st.Create(KindTCP, "vnc", 3600, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh2.ExpiresAt = time.Now().Add(-time.Second)
+	if !st.KnownUnusable(token2) {
+		t.Fatal("KnownUnusable(expired share) = false, want true")
+	}
+}
+
 func TestStoreExpiry(t *testing.T) {
 	dir := t.TempDir()
 	st, err := NewStore(dir, "dev-a")

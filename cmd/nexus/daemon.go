@@ -142,19 +142,28 @@ func (v joinCodeVerifier) ConsumeCode(code string) error {
 // one that is listening. Tun* records the TUN interface's start
 // outcome (R43/R149): TunOK nil means TUN was not reported (never
 // happens for this daemon — it always reports), false means TUN is
-// down with the reason in TunError.
+// down with the reason in TunError. Controller* records the mihomo
+// external-controller's start outcome (I5-D6, M7 note): ControllerOK
+// nil means no controller was configured, true means it answered
+// /version after Parse, false means it did not, with the reason in
+// ControllerError. It is deliberately separate from EntryOK: the
+// controller is the diagnosis API, not the unified entry
+// (SOCKS5+HTTP), so a dead controller never flips entry_ok.
 type daemonStatus struct {
-	PID           int    `json:"pid"`
-	Version       string `json:"version"`
-	StartedAtUnix int64  `json:"started_at_unix"`
-	ListenAddr    string `json:"listen_addr"`
-	ControlAddr   string `json:"control_addr"`
-	EntryOK       bool   `json:"entry_ok"`
-	EntryError    string `json:"entry_error,omitempty"`
-	TunName       string `json:"tun_name,omitempty"`
-	TunAddr       string `json:"tun_addr,omitempty"`
-	TunOK         *bool  `json:"tun_ok,omitempty"`
-	TunError      string `json:"tun_error,omitempty"`
+	PID             int    `json:"pid"`
+	Version         string `json:"version"`
+	StartedAtUnix   int64  `json:"started_at_unix"`
+	ListenAddr      string `json:"listen_addr"`
+	ControlAddr     string `json:"control_addr"`
+	EntryOK         bool   `json:"entry_ok"`
+	EntryError      string `json:"entry_error,omitempty"`
+	ControllerOK    *bool  `json:"controller_ok,omitempty"`
+	ControllerError string `json:"controller_error,omitempty"`
+	ControllerAddr  string `json:"controller_addr,omitempty"`
+	TunName         string `json:"tun_name,omitempty"`
+	TunAddr         string `json:"tun_addr,omitempty"`
+	TunOK           *bool  `json:"tun_ok,omitempty"`
+	TunError        string `json:"tun_error,omitempty"`
 	// ArgsSummary is the redacted start command (R154): the flags
 	// this daemon started with, with secrets and tokens scrubbed
 	// (observe.Redact plus URL-userinfo stripping — a SOCKS5 URL
@@ -176,6 +185,15 @@ type daemonTUNStatus struct {
 	Addr  string
 	OK    *bool
 	Error string
+}
+
+// daemonControllerStatus is the external-controller half of
+// daemonStatus (I5-D6, M7 note), built by cmdDaemon from
+// Entry.ControllerStatus after entry.Start.
+type daemonControllerStatus struct {
+	OK    *bool
+	Error string
+	Addr  string
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -249,21 +267,24 @@ func writeDaemonArgv(dir string) (string, error) {
 	return path, nil
 }
 
-func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryErr string, tun daemonTUNStatus) (string, error) {
+func writeDaemonStatus(dir, listenAddr, controlAddr string, entryOK bool, entryErr string, tun daemonTUNStatus, controller daemonControllerStatus) (string, error) {
 	st := daemonStatus{
-		PID:           os.Getpid(),
-		Version:       version,
-		StartedAtUnix: time.Now().Unix(),
-		ListenAddr:    listenAddr,
-		ControlAddr:   controlAddr,
-		EntryOK:       entryOK,
-		EntryError:    entryErr,
-		TunName:       tun.Name,
-		TunAddr:       tun.Addr,
-		TunOK:         tun.OK,
-		TunError:      tun.Error,
-		ArgsSummary:   redactStartupArgs(os.Args),
-		BinarySHA256:  binarySHA256Prefix(),
+		PID:             os.Getpid(),
+		Version:         version,
+		StartedAtUnix:   time.Now().Unix(),
+		ListenAddr:      listenAddr,
+		ControlAddr:     controlAddr,
+		EntryOK:         entryOK,
+		EntryError:      entryErr,
+		ControllerOK:    controller.OK,
+		ControllerError: controller.Error,
+		ControllerAddr:  controller.Addr,
+		TunName:         tun.Name,
+		TunAddr:         tun.Addr,
+		TunOK:           tun.OK,
+		TunError:        tun.Error,
+		ArgsSummary:     redactStartupArgs(os.Args),
+		BinarySHA256:    binarySHA256Prefix(),
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
@@ -743,6 +764,16 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		defer entry.Stop()
 		logger.Printf("unified entry listening on 127.0.0.1:%d (SOCKS5) and 127.0.0.1:%d (HTTP)", entryCfg.MixedPort, entryCfg.HTTPPort)
 	}
+	// External-controller (I5-D6, M7 note): recorded in daemon.json
+	// (controller_ok) whether or not the entry came up. A dead
+	// controller is logged loudly — it used to be visible only in
+	// mihomo's own log — but it never flips entry_ok: the entry
+	// (SOCKS5+HTTP) and the diagnosis API are different things.
+	controllerOK, controllerErr := entry.ControllerStatus()
+	controllerStatus := daemonControllerStatus{OK: controllerOK, Error: controllerErr, Addr: entryCfg.ExternalController}
+	if controllerOK != nil && !*controllerOK {
+		logger.Printf("mihomo external-controller (%s) is down: %s (diagnosis API unavailable; entry unaffected)", entryCfg.ExternalController, controllerErr)
+	}
 
 	// Control plane (I2 integration): one Connect handler serves the
 	// loopback listener (CLI/Web, via control.DialLocal) and, via
@@ -1048,20 +1079,23 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 				_ = json.Unmarshal(data, &st)
 			}
 			return webnode.NetworkInfo{
-				Version:       version,
-				StartedAtUnix: st.StartedAtUnix,
-				ListenAddr:    st.ListenAddr,
-				ControlAddr:   st.ControlAddr,
-				EntryOK:       st.EntryOK,
-				EntryError:    st.EntryError,
-				SOCKS5Port:    entryCfg.MixedPort,
-				HTTPPort:      entryCfg.HTTPPort,
-				InternalPort:  entryCfg.InternalSOCKS,
-				UpstreamSOCKS: entryCfg.UpstreamSOCKS5,
-				TUNName:       st.TunName,
-				TUNAddr:       st.TunAddr,
-				TUNOK:         st.TunOK,
-				TUNError:      st.TunError,
+				Version:         version,
+				StartedAtUnix:   st.StartedAtUnix,
+				ListenAddr:      st.ListenAddr,
+				ControlAddr:     st.ControlAddr,
+				EntryOK:         st.EntryOK,
+				EntryError:      st.EntryError,
+				ControllerOK:    st.ControllerOK,
+				ControllerError: st.ControllerError,
+				ControllerAddr:  st.ControllerAddr,
+				SOCKS5Port:      entryCfg.MixedPort,
+				HTTPPort:        entryCfg.HTTPPort,
+				InternalPort:    entryCfg.InternalSOCKS,
+				UpstreamSOCKS:   entryCfg.UpstreamSOCKS5,
+				TUNName:         st.TunName,
+				TUNAddr:         st.TunAddr,
+				TUNOK:           st.TunOK,
+				TUNError:        st.TunError,
 			}
 		},
 	})
@@ -1074,7 +1108,7 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 		return fmt.Errorf("control plane loopback: %w", err)
 	}
 	srv.ControlHTTP = ctrlSrv.ServeStream
-	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr, entryOK, entryErr, tunStatus)
+	statusPath, err := writeDaemonStatus(dir, addr.String(), controlAddr, entryOK, entryErr, tunStatus, controllerStatus)
 	if err != nil {
 		return fmt.Errorf("write daemon status: %w", err)
 	}
