@@ -1,12 +1,27 @@
 package relay
 
 import (
-	"net/netip"
+	"errors"
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 )
+
+// StaleAddrPruner is the optional Store extension that drops
+// un-re-announced addresses from a roster entry atomically
+// (compare-and-swap under the store lock): the stale decision is
+// re-made from the STORED stamps, so an announce that refreshed a
+// stamp between the sweep's read and the write cannot have its
+// address dropped. identity.FileStore implements it
+// (PruneAddrsIfStale); the memStore test double does too. A store
+// that predates the extension falls back to the read-then-AddDevice
+// path in PruneStaleAddrs — same shape as the RevocationLister /
+// RosterApplier extensions in roster_sync.go, and the same fix as
+// the stale-offline flip (review M-E1).
+type StaleAddrPruner interface {
+	PruneAddrsIfStale(peer core.PeerID, now time.Time, ttl time.Duration, sig []byte) (int, error)
+}
 
 // StaleAddrTTL bounds how long a roster address survives without
 // being re-announced (I5-E2, m4). A member re-announces on daemon
@@ -36,6 +51,17 @@ const StaleAddrTTL = 30 * 24 * time.Hour
 // re-pull: pruning is a membership change, not a silent edit. On a
 // non-managing device (no root private key) it is a no-op. It
 // returns the number of addresses pruned.
+//
+// The write is a compare-and-swap, not read-then-write (review
+// M-E1, same shape as the stale-offline flip): the sweep signs the
+// pruned entry and hands it to StaleAddrPruner.PruneAddrsIfStale,
+// which re-decides from the STORED stamps under the store lock. An
+// announce that refreshed a stamp in between is therefore seen, not
+// dropped. When the stored entry moved in a way the signature no
+// longer covers, the prune returns identity.ErrStaleEntry and the
+// sweep skips that entry this tick; the next tick re-reads and
+// re-decides. Stores without the extension keep the old AddDevice
+// path.
 func PruneStaleAddrs(store identity.Store, self core.PeerID, now time.Time) (int, error) {
 	root, err := store.Root()
 	if err != nil || len(root.Private) == 0 {
@@ -46,6 +72,7 @@ func PruneStaleAddrs(store identity.Store, self core.PeerID, now time.Time) (int
 		return 0, err
 	}
 	cutoff := now.Add(-StaleAddrTTL)
+	pruner, _ := store.(StaleAddrPruner)
 	pruned := 0
 	for _, d := range roster {
 		if d.PeerID == self || len(d.Addrs) == 0 {
@@ -56,23 +83,8 @@ func PruneStaleAddrs(store identity.Store, self core.PeerID, now time.Time) (int
 		if d.LastSeen.After(cutoff) {
 			continue
 		}
-		kept := make([]netip.AddrPort, 0, len(d.Addrs))
-		keptStamps := make(map[netip.AddrPort]core.AddrStamp, len(d.Addrs))
-		for _, a := range d.Addrs {
-			lastSeen := d.LastSeen
-			if stamp, ok := d.AddrStamps[a]; ok && !stamp.LastSeen.IsZero() {
-				lastSeen = stamp.LastSeen
-			}
-			if lastSeen.After(cutoff) {
-				kept = append(kept, a)
-				if stamp, ok := d.AddrStamps[a]; ok {
-					keptStamps[a] = stamp
-				}
-				continue
-			}
-			pruned++
-		}
-		if len(kept) == len(d.Addrs) {
+		kept, keptStamps, n := identity.SplitStaleAddrs(d, cutoff)
+		if n == 0 {
 			continue
 		}
 		updated := d
@@ -82,9 +94,21 @@ func PruneStaleAddrs(store identity.Store, self core.PeerID, now time.Time) (int
 		if err != nil {
 			return pruned, err
 		}
+		if pruner != nil {
+			dropped, err := pruner.PruneAddrsIfStale(d.PeerID, now, StaleAddrTTL, sig)
+			if err != nil {
+				if errors.Is(err, identity.ErrStaleEntry) {
+					continue // entry moved under us; re-decided next tick
+				}
+				return pruned, err
+			}
+			pruned += dropped
+			continue
+		}
 		if err := store.AddDevice(updated, sig); err != nil {
 			return pruned, err
 		}
+		pruned += n
 	}
 	return pruned, nil
 }
