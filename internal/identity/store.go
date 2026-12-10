@@ -255,15 +255,110 @@ func (s *FileStore) AddDevice(d core.Device, sig []byte) error {
 	found := false
 	for i := range rf.Devices {
 		if rf.Devices[i].PeerID == d.PeerID {
+			// Preserve per-address timestamps (I5-E2, m4):
+			// stamps live outside the signature, so a synced
+			// copy of an entry may carry none (or stale ones) —
+			// a re-add must never wipe the manager's own record
+			// of when an address was last seen. mergeAddrStamps
+			// keeps the older FirstSeen and the newer LastSeen
+			// per address, stamps first sight with now, and
+			// drops stamps for addresses no longer listed.
+			d.AddrStamps = mergeAddrStamps(rf.Devices[i].AddrStamps, d.AddrStamps, d.Addrs, time.Now())
 			rf.Devices[i] = d
 			found = true
 		}
 	}
 	if !found {
+		d.AddrStamps = mergeAddrStamps(nil, d.AddrStamps, d.Addrs, time.Now())
 		rf.Devices = append(rf.Devices, d)
 	}
 	rf.Version++
 	return s.saveRosterLocked(rf)
+}
+
+// mergeAddrStamps returns the stamps for addrs, merging an existing
+// record (old) with an incoming one: per address the older FirstSeen
+// and the newer LastSeen win; an address with no stamp at all is
+// stamped now (first sight). Addresses not in addrs are dropped.
+// A zero time on either side means "no record" and loses to a real
+// timestamp.
+func mergeAddrStamps(old, incoming map[netip.AddrPort]core.AddrStamp, addrs []netip.AddrPort, now time.Time) map[netip.AddrPort]core.AddrStamp {
+	out := make(map[netip.AddrPort]core.AddrStamp, len(addrs))
+	for _, a := range addrs {
+		var stamp core.AddrStamp
+		if s, ok := old[a]; ok {
+			stamp = s
+		}
+		if s, ok := incoming[a]; ok {
+			if stamp.FirstSeen.IsZero() || (!s.FirstSeen.IsZero() && s.FirstSeen.Before(stamp.FirstSeen)) {
+				stamp.FirstSeen = s.FirstSeen
+			}
+			if s.LastSeen.After(stamp.LastSeen) {
+				stamp.LastSeen = s.LastSeen
+			}
+		}
+		// Fill a half-missing pair from its other half; a wholly
+		// missing stamp is first sight, stamped now.
+		if stamp.FirstSeen.IsZero() {
+			stamp.FirstSeen = stamp.LastSeen
+		}
+		if stamp.LastSeen.IsZero() {
+			stamp.LastSeen = stamp.FirstSeen
+		}
+		if stamp.FirstSeen.IsZero() {
+			stamp = core.AddrStamp{FirstSeen: now, LastSeen: now}
+		}
+		out[a] = stamp
+	}
+	return out
+}
+
+// TouchAddrs refreshes the last-seen stamp of each listed address
+// for peer, stamping first sight with now. It does NOT bump the
+// roster version and does not re-sign: timestamps are outside the
+// signature and are manager-local knowledge, so a stamp-only
+// refresh (the announce no-change path, the manager's own
+// per-minute refresh) must not churn the roster version for the
+// whole network. Unknown peers and unlisted addresses are ignored.
+func (s *FileStore) TouchAddrs(peer core.PeerID, addrs []netip.AddrPort, now time.Time) error {
+	if len(addrs) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return err
+	}
+	for i := range rf.Devices {
+		if rf.Devices[i].PeerID != peer {
+			continue
+		}
+		stamps := rf.Devices[i].AddrStamps
+		if stamps == nil {
+			stamps = make(map[netip.AddrPort]core.AddrStamp, len(addrs))
+		}
+		changed := false
+		for _, a := range addrs {
+			stamp, ok := stamps[a]
+			if !ok {
+				stamps[a] = core.AddrStamp{FirstSeen: now, LastSeen: now}
+				changed = true
+				continue
+			}
+			if stamp.LastSeen.Before(now) {
+				stamp.LastSeen = now
+				stamps[a] = stamp
+				changed = true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		rf.Devices[i].AddrStamps = stamps
+		return s.saveRosterLocked(rf)
+	}
+	return ErrNotInRoster
 }
 
 // Revoke removes the peer from the roster (if present) and records the
@@ -550,6 +645,12 @@ func (s *FileStore) RotateRoot() (RotateResult, error) {
 // for a roster entry: a domain separator plus PeerID, name, version,
 // candidate addresses (in order) and capabilities (sorted by key), each
 // length-prefixed so no two distinct entries collide.
+//
+// Deliberately NOT covered: MachineID, LastSeen, Online and AddrStamps.
+// They are local/ephemeral annotations, not membership claims —
+// AddrStamps change on every re-announcement, so covering them would
+// invalidate the entry each time (I5-E2, m4). A caller that changes
+// only those fields needs no re-signing.
 //
 // v2 (I4, N8): addresses and capabilities are covered. v1 covered PeerID,
 // name and version only, so a signed entry could have its addresses or

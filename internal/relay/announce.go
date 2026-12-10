@@ -99,6 +99,34 @@ func addrsEqual(a, b []netip.AddrPort) bool {
 	return true
 }
 
+// addrToucher is the optional Store capability to refresh
+// per-address last-seen stamps without a roster-version bump.
+// *identity.FileStore implements it; the memStore test double does
+// not, and callers must not depend on it — a store without it
+// simply keeps the stamps from the last full entry write.
+type addrToucher interface {
+	TouchAddrs(peer core.PeerID, addrs []netip.AddrPort, now time.Time) error
+}
+
+// refreshAddrStamps stamps every announced address with now as
+// LastSeen, preserving FirstSeen (or now for a first sight). The
+// caller persists the entry (re-signed: stamps are outside the
+// signature, so the signature stays valid either way).
+func refreshAddrStamps(old map[netip.AddrPort]core.AddrStamp, addrs []netip.AddrPort, now time.Time) map[netip.AddrPort]core.AddrStamp {
+	out := make(map[netip.AddrPort]core.AddrStamp, len(addrs))
+	for _, a := range addrs {
+		stamp := core.AddrStamp{FirstSeen: now, LastSeen: now}
+		if s, ok := old[a]; ok {
+			stamp.FirstSeen = s.FirstSeen
+			if stamp.FirstSeen.IsZero() {
+				stamp.FirstSeen = now
+			}
+		}
+		out[a] = stamp
+	}
+	return out
+}
+
 // --- manager side ---
 
 // AddrAnnounceHandler serves op 0x09 address announcements on the
@@ -181,12 +209,19 @@ func (h *AddrAnnounceHandler) HandleAs(ctx context.Context, peer core.PeerID, st
 	if addrsEqual(entry.Addrs, addrs) {
 		// Nothing changed: answer the current version without a
 		// write, so a restart on the same port never churns the
-		// roster version.
+		// roster version. The re-announcement still proves the
+		// addresses live now, so refresh their last-seen stamps
+		// (no version bump: TouchAddrs is stamp-only).
+		if ts, ok := h.Store.(addrToucher); ok {
+			_ = ts.TouchAddrs(peer, addrs, time.Now())
+		}
 		return h.answer(stream, peer, version)
 	}
+	now := time.Now()
 	updated := *entry
 	updated.Addrs = append([]netip.AddrPort(nil), addrs...)
-	updated.LastSeen = time.Now()
+	updated.AddrStamps = refreshAddrStamps(entry.AddrStamps, addrs, now)
+	updated.LastSeen = now
 	updated.Online = true
 	sig2, err := identity.SignDevice(root, updated)
 	if err != nil {
@@ -314,16 +349,25 @@ func RefreshOwnEntry(store identity.Store, self core.PeerID, addrs []netip.AddrP
 	// empty values.
 	descStale := desc.Version != "" && !selfDescEqual(*entry, desc)
 	if addrsEqual(entry.Addrs, addrs) && !descStale {
+		// Nothing changed: no write, no version churn — but the
+		// per-minute refresh still proves these addresses live
+		// now, so refresh their last-seen stamps (stamp-only, no
+		// version bump).
+		if ts, ok := store.(addrToucher); ok {
+			_ = ts.TouchAddrs(self, addrs, time.Now())
+		}
 		return false, version, nil
 	}
+	now := time.Now()
 	updated := *entry
 	updated.Addrs = append([]netip.AddrPort(nil), addrs...)
+	updated.AddrStamps = refreshAddrStamps(entry.AddrStamps, addrs, now)
 	if desc.Version != "" {
 		updated.Version = desc.Version
 		updated.Caps = cloneCaps(desc.Caps)
 		updated.MachineID = desc.MachineID
 	}
-	updated.LastSeen = time.Now()
+	updated.LastSeen = now
 	updated.Online = true
 	sig, err := identity.SignDevice(root, updated)
 	if err != nil {

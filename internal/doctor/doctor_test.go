@@ -581,7 +581,7 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 			t.Fatalf("emitted[%d] != report.Checks[%d]", i, i)
 		}
 	}
-	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "recovery", "listener", "startup", "tun", "controller", "peer-dial/xc", "clock"}
+	wantOrder := []string{"state-dir", "identity", "roster", "root-key", "recovery", "listener", "startup", "tun", "controller", "relay-counters", "peer-dial/xc", "clock"}
 	if len(report.Checks) != len(wantOrder) {
 		t.Fatalf("got %d checks, want %d: %v", len(report.Checks), len(wantOrder), report.Checks)
 	}
@@ -594,14 +594,15 @@ func TestRunStreamsInOrderAndCounts(t *testing.T) {
 	// recovery passes (public-only root: not a managing device),
 	// listener warns (no daemon.json), startup warns (no daemon.json),
 	// tun warns (no daemon.json), controller warns (no daemon.json),
-	// peer-dial passes, clock passes.
-	if report.Passed != 7 || report.Warned != 4 || report.Failed != 0 {
-		t.Fatalf("counts = %d/%d/%d, want 7/4/0", report.Passed, report.Warned, report.Failed)
+	// relay-counters passes (no activity yet), peer-dial passes,
+	// clock passes.
+	if report.Passed != 8 || report.Warned != 4 || report.Failed != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 8/4/0", report.Passed, report.Warned, report.Failed)
 	}
 	if report.HasFailure() {
 		t.Fatal("HasFailure true, want false")
 	}
-	if report.Summary != "7 passed, 4 warning, 0 failed" {
+	if report.Summary != "8 passed, 4 warning, 0 failed" {
 		t.Fatalf("summary = %q", report.Summary)
 	}
 }

@@ -50,6 +50,23 @@ type Device struct {
 	MachineID string
 	LastSeen  time.Time
 	Online    bool
+	// AddrStamps records, per candidate address, when it was first
+	// and last seen (re-announced). It is NOT covered by the root
+	// roster signature (see DeviceSigningBytes): stamps change on
+	// every re-announcement, and signing them would invalidate the
+	// entry each time — the same reason MachineID, LastSeen and
+	// Online are unsigned. A missing stamp means "seen with the
+	// entry, no per-address record" (entries written by older
+	// binaries have none); readers treat that as LastSeen of the
+	// entry itself. The manager maintains these (I5-E2, m4) and
+	// prunes addresses un-re-announced past StaleAddrTTL.
+	AddrStamps map[netip.AddrPort]AddrStamp
+}
+
+// AddrStamp is the first/last-seen pair for one roster address.
+type AddrStamp struct {
+	FirstSeen time.Time
+	LastSeen  time.Time
 }
 
 // Service is a published service, addressed as

@@ -257,6 +257,20 @@ func (c *virtualConn) setReadDeadline(t time.Time) {
 
 func (c *virtualConn) SetWriteDeadline(_ time.Time) error { return nil }
 
+// SetReadBuffer / SetWriteBuffer are no-ops: the virtual link has no
+// kernel socket buffer to tune (the inbound queue is a fixed 4096
+// channel; see deliver). quic-go v0.54.0 calls these through
+// wrapConn when a transport starts, and a PacketConn without them
+// makes it log "connection doesn't allow setting of receive buffer
+// size" to stderr on every `nexus dev --real` run (I5-E2, m7). The
+// methods deliberately do NOT expose SyscallConn: there is no fd
+// behind the virtual link, and the review explicitly ruled that out
+// as a fix for one log line. With these in place setReceiveBuffer /
+// setSendBuffer succeed (no SyscallConn to inspect, so the requested
+// size is taken as set) and the warning never fires.
+func (c *virtualConn) SetReadBuffer(_ int) error  { return nil }
+func (c *virtualConn) SetWriteBuffer(_ int) error { return nil }
+
 // VirtualNet is a Network plus one virtual UDP endpoint per node
 // and the pump that drives the queue while the real stack runs.
 //

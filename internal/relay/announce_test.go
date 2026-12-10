@@ -50,6 +50,14 @@ func TestAnnounceUpdatesRosterEntry(t *testing.T) {
 	if got := managerEntry(t, n.mgrStore, n.memberATr.self); !addrsEqual(got.Addrs, want) {
 		t.Fatalf("manager entry for A = %v, want %v", got.Addrs, want)
 	}
+	// I5-E2, m4: the announce refreshes the per-address stamps —
+	// the new address is stamped with this announcement (LastSeen
+	// ~now), so the manager's prune can tell it is live.
+	if got := managerEntry(t, n.mgrStore, n.memberATr.self); got.AddrStamps == nil {
+		t.Fatal("manager entry for A has no AddrStamps after announce")
+	} else if stamp, ok := got.AddrStamps[want[0]]; !ok || time.Since(stamp.LastSeen) > time.Minute {
+		t.Fatalf("manager entry stamp for %v = %+v, want LastSeen ~now", want[0], stamp)
+	}
 	if got := n.managerVersion(t); got != before+1 {
 		t.Fatalf("manager version = %d, want %d", got, before+1)
 	}

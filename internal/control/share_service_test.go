@@ -516,7 +516,7 @@ func TestShareResolveExhaustedShareTwoDaemons(t *testing.T) {
 	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("origin remote code = %v, want FailedPrecondition (the inter-daemon definitive signal)", connect.CodeOf(err))
 	}
-	if !strings.Contains(err.Error(), "known but unusable") {
+	if !isDefinitiveUnusable(err) {
 		t.Fatalf("origin remote error = %v, want the known-but-unusable signal", err)
 	}
 
