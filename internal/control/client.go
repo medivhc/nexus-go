@@ -104,9 +104,9 @@ func (t tokenHTTPClient) Do(req *http.Request) (*http.Response, error) {
 // plane address the daemon wrote into daemon.json (control_addr) and
 // dials the loopback listener there. It never guesses an address.
 //
-// The client speaks h2c (cleartext HTTP/2): TerminalService.Attach is
-// a bidi stream and a plain HTTP/1.1 client gets 505 from the server
-// for it. Unary calls work over h2c too, so one transport serves all
+// The client speaks h2c (cleartext HTTP/2): TerminalService.AttachStream
+// is a server-streaming RPC and a plain HTTP/1.1 client gets 505 from the
+// server for it. Unary calls work over h2c too, so one transport serves all
 // five services (integration fix, 2026-12-09).
 //
 // R158: DialLocal reads the loopback token from ~/.nexus/control-token
@@ -161,8 +161,8 @@ func DialLocalWithToken(token string) (*Client, error) {
 // on conn: the kind byte is written first (the relay dispatcher
 // peeks the HTTP method byte after it), then the HTTP/2 exchange.
 // The server side is control.Server.ServeStream (h2c over the
-// stream, same mux as loopback). The transport is h2c — bidi RPCs
-// (TerminalService.Attach, ShareService.OpenShare) need HTTP/2:
+// stream, same mux as loopback). The transport is h2c — streaming RPCs
+// (TerminalService.AttachStream, ShareService.OpenShare) need HTTP/2:
 // a plain HTTP/1.1 client gets 505 for them (integration catch,
 // 2026-12-09 on the loopback side; the remote side had the same
 // gap until I5 C1, when a guest's `nexus connect --share` died

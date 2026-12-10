@@ -238,7 +238,8 @@ func isConnectAPIPath(p string) bool {
 }
 
 // Handler returns the mux serving every registered service, wrapped
-// in h2c so bidi streaming RPCs (TerminalService.Attach) work over
+// in h2c so streaming RPCs (TerminalService.AttachStream,
+// ShareService.OpenShare) work over
 // cleartext HTTP/2 while unary calls keep working over HTTP/1.1. The
 // daemon does not normally need it (ListenLoopback serves the mux
 // directly), but tests and future embedders do.
@@ -277,8 +278,8 @@ func (s *Server) ListenLoopback(addr string) (string, error) {
 	// One http.Server per Serve call: the QUIC bridge (ServeStream)
 	// runs its own servers against the same mux, and sharing one
 	// http.Server across concurrent Serve calls is not a contract
-	// to rely on. The handler is h2c: Attach is a bidi stream and
-	// a plain HTTP/1.1 server answers it 505 (integration catch,
+	// to rely on. The handler is h2c: AttachStream is a server-streaming
+	// RPC and a plain HTTP/1.1 server answers it 505 (integration catch,
 	// 2026-12-09 — M4's CLI already speaks h2c).
 	go func() {
 		_ = (&http.Server{Handler: s.loopbackHandler()}).Serve(ln)
@@ -300,7 +301,7 @@ func (s *Server) ListenLoopback(addr string) (string, error) {
 // error is expected (listener closed) and swallowed.
 //
 // Lifetime note: no read/write timeout is set here — a streaming RPC
-// (TerminalService.Attach) legitimately idles for minutes, and a
+// (TerminalService.AttachStream) legitimately idles for minutes, and a
 // silent peer holds one goroutine until the stream closes. The relay
 // dispatcher's 30s deadline covered only the peek, not the exchange.
 func (s *Server) ServeStream(stream relay.Stream) {
