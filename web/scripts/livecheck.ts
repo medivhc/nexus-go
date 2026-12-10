@@ -53,10 +53,23 @@ async function main(): Promise<void> {
   const rules = await api.listRules();
   console.log(`listRules ok: ${rules.length} rule(s)`);
 
-  const inv = await api.invite();
-  console.log(
-    `invite ok: code=${inv.code} managerAddrs=${inv.managerAddrs.join(",") || "(none)"}`,
-  );
+  // Invite is manager-only (I5-E, F3): a member daemon answers
+  // FailedPrecondition ("only the managing device can issue join
+  // codes"), which used to abort the whole livecheck before
+  // getReport/runChecks. Skip it on a non-manager and keep going;
+  // any other invite failure still aborts.
+  try {
+    const inv = await api.invite();
+    console.log(
+      `invite ok: code=${inv.code} managerAddrs=${inv.managerAddrs.join(",") || "(none)"}`,
+    );
+  } catch (e) {
+    if ((e as Error).message.includes("only the managing device")) {
+      console.log("invite skipped: this device is not the manager (no root key)");
+    } else {
+      throw e;
+    }
+  }
 
   const rep = await api.getReport();
   console.log(`getReport ok: ${rep.summary} (${rep.checks.length} checks)`);
