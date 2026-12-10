@@ -799,8 +799,8 @@ type pumpDriver struct {
 // EnableContinuousUpdates are forwarded; KeyEvent, PointerEvent,
 // ClientCutText (plain and extended-clipboard negative length), XVP,
 // SetDesktopSize and the QEMU extended key event are dropped, and
-// the session stays alive through the whole sequence (a FUR after
-// every dropped message still reaches the server). Browser round 6
+// the session stays alive through the whole sequence (FURs after
+// the cut-text and input blocks still reach the server). Browser round 6
 // added the ClientCutText cases: noVNC answers the server's
 // extended-clipboard caps with a 16-byte negative-length
 // ClientCutText, which used to parse as a ~4 GiB message and froze

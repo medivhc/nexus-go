@@ -448,7 +448,8 @@ func (f *RFBFilter) parseTyped() (int, []byte, error) {
 			f.msgNeed = 6
 		case 6: // ClientCutText: 8 + |length| (extended clipboard
 			// uses a negative length: the caps reply is
-			// 06 000000 fffffff8 + 8 flags bytes).
+			// 06 000000 fffffff8 + 4 flags bytes + 4 bytes format
+			// entry (this example).
 			if len(f.msgBuf) < 8 {
 				return 0, nil, nil
 			}
