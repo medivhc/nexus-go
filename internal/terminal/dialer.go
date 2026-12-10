@@ -113,9 +113,30 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 			// stalled loser would delay the winner.
 			return conn, nil
 		case <-doneCh:
+			// A winner may have sent to winCh just as the wave
+			// completed: prefer it over reporting the wave as
+			// failed. Without this drain, the select could pick
+			// doneCh while winCh held the winner, and
+			// errors.Join(errs...) is nil when no attempt errored
+			// — Dial returned (nil, nil) and the caller
+			// dereferenced the nil connection (I5 D1, found by
+			// the -race gate in TestCloseRemoteKillFalseStaysLive).
+			// Every goroutine either errors (appended), wins
+			// (sent), or loses (which implies someone won), so
+			// an empty errs with no winner is unreachable — the
+			// defensive error below is belt-and-braces only.
+			select {
+			case conn := <-winCh:
+				cancel()
+				return conn, nil
+			default:
+			}
 			mu.Lock()
 			defer mu.Unlock()
-			return nil, errors.Join(errs...)
+			if err := errors.Join(errs...); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("terminal: dial race ended with no connection and no error")
 		case <-dctx.Done():
 			// The caller cancelled: return at once with what has
 			// been collected so far. The loser goroutines clean
