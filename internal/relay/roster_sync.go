@@ -1006,7 +1006,8 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 // device never announces (its own entry is fixed by RefreshOwnEntry
 // at daemon start).
 func (s *Syncer) maybeAnnounce(ctx context.Context) {
-	if len(s.AdvertiseAddrs) == 0 || s.SelfKey == nil {
+	advertiseAddrs := s.advertiseAddrs()
+	if len(advertiseAddrs) == 0 || s.SelfKey == nil {
 		return
 	}
 	if _, err := s.Store.Root(); err == nil {
@@ -1022,7 +1023,7 @@ func (s *Syncer) maybeAnnounce(ctx context.Context) {
 		}
 		// A zero SelfDesc (version "") means "addresses only": an
 		// unset descriptor must not keep the entry looking stale.
-		stale := !addrsEqual(d.Addrs, s.AdvertiseAddrs)
+		stale := !addrsEqual(d.Addrs, advertiseAddrs)
 		if s.SelfDesc.Version != "" && !selfDescEqual(d, s.SelfDesc) {
 			stale = true
 		}
@@ -1037,7 +1038,7 @@ func (s *Syncer) maybeAnnounce(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		version, selfApplied, err := AnnounceSelfOrAddrs(ctx, s.Transport, s.Pool, rec.Peer, ResolveManagerAddrs(s.Store, rec), s.AdvertiseAddrs, s.SelfDesc, s.Self, s.SelfKey)
+		version, selfApplied, err := AnnounceSelfOrAddrs(ctx, s.Transport, s.Pool, rec.Peer, ResolveManagerAddrs(s.Store, rec), advertiseAddrs, s.SelfDesc, s.Self, s.SelfKey)
 		if err != nil {
 			s.logf("announce-self failed (keeping last known roster): %v", err)
 			return
@@ -1052,7 +1053,31 @@ func (s *Syncer) maybeAnnounce(ctx context.Context) {
 	}
 }
 
-// --- manager-side watcher: push notices + terminate revoked ---
+// SetAdvertiseAddrs replaces the addresses maybeAnnounce compares
+// the roster against (I5-D2, M-1): the daemon recomputes its listen
+// addresses periodically, and an interface address that vanished
+// (DHCP change, unplugged LAN) must leave the roster instead of
+// being dialed forever — the startup snapshot alone never learned
+// about it. It reports whether the set changed (order-insensitive).
+// It is safe to call from any goroutine; maybeAnnounce reads the
+// same field under the same mutex.
+func (s *Syncer) SetAdvertiseAddrs(addrs []netip.AddrPort) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if addrsEqual(s.AdvertiseAddrs, addrs) {
+		return false
+	}
+	s.AdvertiseAddrs = append([]netip.AddrPort(nil), addrs...)
+	return true
+}
+
+// advertiseAddrs snapshots the current announce addresses under the
+// mutex (see SetAdvertiseAddrs).
+func (s *Syncer) advertiseAddrs() []netip.AddrPort {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]netip.AddrPort(nil), s.AdvertiseAddrs...)
+}
 
 // RosterWatcher runs on the managing device only (Run returns
 // immediately elsewhere). It polls the local roster version; when the

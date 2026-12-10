@@ -801,20 +801,25 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// peer must never stall the PutSecret response; the peer's
 	// periodic pull is the backstop).
 	vaultSvc := control.NewVaultService(vaultStore)
-	vaultSvc.OnPut = func(name string) {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			// PushSecretWithRetry (M-1): bounded exponential
-			// backoff, never a hot retry — a failing peer backs
-			// off per attempt and the call gives up after 5
-			// rounds, leaving the peer's periodic pull as the
-			// backstop.
-			if err := vaultSyncer.PushSecretWithRetry(ctx, name); err != nil {
-				logger.Printf("vault: push secret to peers failed: %v", err)
-			}
-		}()
-	}
+	// OnPut push gate (I5-D2, M-1): at most one push round per secret
+	// name per second, with a trailing round for events that arrived
+	// mid-round — the bound that stops any OnPut-class trigger from
+	// fanning out without limit (the change-gate broke the one known
+	// echo; the gate bounds the whole class). Fire never blocks the
+	// PutSecret response: the gate owns the push goroutine.
+	pushGate := vault.NewPushGate(vault.DefaultPushGateWindow, func(name string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// PushSecretWithRetry (M-1): bounded exponential
+		// backoff, never a hot retry — a failing peer backs
+		// off per attempt and the call gives up after 5
+		// rounds, leaving the peer's periodic pull as the
+		// backstop.
+		if err := vaultSyncer.PushSecretWithRetry(ctx, name); err != nil {
+			logger.Printf("vault: push secret to peers failed: %v", err)
+		}
+	})
+	vaultSvc.OnPut = func(name string) { pushGate.Fire(name) }
 	ctrlSrv.RegisterVault(vaultSvc)
 	// M9 (I4): the agent runtime. The Runner executes tasks on this
 	// daemon (terminal_exec via the terminal Manager, service_query
@@ -1126,6 +1131,17 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// version, and subscribing to itself would be a loopback no-op.
 	go syncer.Run(ctx)
 	go watcher.Run(ctx)
+	// Address hygiene (I5-D2, M-1): the startup snapshot of this
+	// device's listen addresses is frozen, so an interface address
+	// that vanishes mid-run (DHCP change, unplugged LAN — the
+	// 172.168.12.x entries in the A4 roster) stayed in the roster
+	// and was dialed every round until the daemon restarted. The
+	// refresh re-reads the interfaces every minute; on change the
+	// manager rewrites its own entry and a member updates the
+	// syncer's announce set and triggers a pull, so maybeAnnounce
+	// re-announces. No change means no work: no roster churn, no
+	// dial.
+	go refreshAdvertisedAddrs(ctx, store, syncer, self, selfDesc, int(addr.Port()), logger)
 	// R126 live reload: the manager's CLI writes connconfig.json
 	// while the daemon runs — re-read it every 10s and apply newer
 	// versions, so an issued config reaches this daemon's own pool
@@ -1165,6 +1181,39 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	_ = termMgr.Close() // kills session processes, persists scrollback
 	_ = tr.Close()
 	return err
+}
+
+// refreshAdvertisedAddrs periodically recomputes this device's listen
+// addresses (I5-D2, M-1): the startup snapshot is frozen, so an
+// interface address that vanishes mid-run (DHCP change, unplugged
+// LAN — the 172.168.12.x entries in the A4 roster) stayed in the
+// roster and was dialed every round until the daemon restarted.
+// Every minute the daemon re-reads its interfaces; on change the
+// manager rewrites its own entry (RefreshOwnEntry) and a member
+// updates the syncer's announce set and triggers a pull, so
+// maybeAnnounce re-announces after the next pull. No change means no
+// work at all: no roster churn, no dial. A failed refresh is logged
+// and retried next minute; it never stops the daemon.
+func refreshAdvertisedAddrs(ctx context.Context, store *identity.FileStore, syncer *relay.Syncer, self core.PeerID, selfDesc relay.SelfDesc, port int, logger *log.Logger) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		now := parseAddrStrings(localAddrs(port))
+		if changed, version, err := relay.RefreshOwnEntry(store, self, now, selfDesc); err != nil {
+			logger.Printf("roster: refresh own addresses failed: %v", err)
+		} else if changed {
+			logger.Printf("roster: local addresses changed, re-advertised %v (roster version %d)", now, version)
+			syncer.Trigger()
+		} else if syncer.SetAdvertiseAddrs(now) {
+			logger.Printf("roster: local addresses changed, will re-announce %v", now)
+			syncer.Trigger()
+		}
+	}
 }
 
 // connConfigErrorLog deduplicates repeated connection-config failure

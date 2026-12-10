@@ -136,6 +136,17 @@ type Server struct {
 	// Reachability is the reachability-advert store (R133, op 0x08).
 	// Nil means a fresh store is created by init().
 	Reachability *ReachabilityStore
+	// AcceptWorkers is how many concurrent Accept loops Serve runs
+	// (I5-D2, M-1): one loop's drain rate is capped by a single
+	// application handshake (~1 RTT; ~330ms to the far node), so a
+	// burst of inbound handshakes pins quic-go's 32-deep accept
+	// queue full and dialers see CONNECTION_REFUSED. Concurrent
+	// Accept calls are safe (quic-go's Listener.Accept is, and
+	// each call runs its own handshake outside any lock), so N
+	// workers drain ~N handshakes at once. Zero means
+	// defaultAcceptWorkers. Tests set 1 to reproduce serial
+	// behaviour.
+	AcceptWorkers int
 
 	join         *JoinHandler
 	sync         *RosterSyncHandler
@@ -209,20 +220,83 @@ func (s *Server) init() {
 
 // acceptPressureWindow / acceptPressureMin bound the accept-pressure
 // detector (I5-A4, M-1): a burst of failed accepts means inbound
-// handshakes arrive faster than this single serial Accept loop can
-// drain them — quic-go's accept queue is 32 deep, so a sustained
-// burst pins it full and dialers start seeing CONNECTION_REFUSED.
-// Healthy background is ~1–2 failed accepts per minute (parallel-dial
-// losers closed with "dial: superseded"); 10 failures in 10s is ~300x
+// handshakes arrive faster than the Accept workers can drain them —
+// quic-go's accept queue is 32 deep, so a sustained burst pins it
+// full and dialers start seeing CONNECTION_REFUSED. Healthy
+// background is ~1–2 failed accepts per minute (parallel-dial losers
+// closed with "dial: superseded"); 10 failures in 10s is ~300x
 // background, so the line fires within seconds of a storm onset and
 // at most once per window while it lasts. It is a log line only: it
 // never changes accept behaviour.
+//
+// defaultAcceptWorkers is the Serve worker count when AcceptWorkers
+// is unset: 8 parallel handshakes drain a full 32-deep queue of
+// ~330ms far-node handshakes in ~1.3s, against ~10.6s for a single
+// loop — comfortably inside one dial timeout — while staying far
+// below any goroutine or socket pressure (workers block in Accept
+// when idle).
 const (
 	acceptPressureWindow = 10 * time.Second
 	acceptPressureMin    = 10
+	defaultAcceptWorkers = 8
 )
 
-// Serve runs the Accept loop until ctx ends or the transport can no
+// acceptPressureTracker is the shared failed-accept detector for
+// Serve's workers (I5-D2): the A4 version kept its window in Serve's
+// locals, which only works for a single loop. All workers record
+// here; noteFailure returns whether the pressure line should be
+// logged now, with the per-reason counts for the line.
+type acceptPressureTracker struct {
+	mu          sync.Mutex
+	failTimes   []time.Time
+	failReasons []string
+	lastLog     time.Time
+}
+
+// noteFailure records one failed accept and reports whether the
+// pressure line fires on this failure, with the window's counts.
+func (p *acceptPressureTracker) noteFailure(err error) (log bool, n, superseded, timeout, reset, refused, unreachable, other int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	p.failTimes = append(p.failTimes, now)
+	p.failReasons = append(p.failReasons, ClassifyDialError(err))
+	cutoff := now.Add(-acceptPressureWindow)
+	keep := 0
+	for i, t := range p.failTimes {
+		if !t.Before(cutoff) {
+			p.failTimes[keep] = p.failTimes[i]
+			p.failReasons[keep] = p.failReasons[i]
+			keep++
+		}
+	}
+	p.failTimes = p.failTimes[:keep]
+	p.failReasons = p.failReasons[:keep]
+	n = len(p.failTimes)
+	for _, r := range p.failReasons {
+		switch r {
+		case "superseded":
+			superseded++
+		case "timeout":
+			timeout++
+		case "reset":
+			reset++
+		case "refused":
+			refused++
+		case "unreachable":
+			unreachable++
+		default:
+			other++
+		}
+	}
+	if n >= acceptPressureMin && now.Sub(p.lastLog) >= acceptPressureWindow {
+		p.lastLog = now
+		log = true
+	}
+	return log, n, superseded, timeout, reset, refused, unreachable, other
+}
+
+// Serve runs the Accept loops until ctx ends or the transport can no
 // longer accept. A failed handshake (a client that connects and aborts
 // mid-handshake — e.g. a parallel-dial loser the dialer closed with
 // "dial: superseded") is NOT fatal: it is logged and the loop keeps
@@ -231,11 +305,38 @@ const (
 // keeps a client that hammers failing handshakes from spinning the
 // loop. (Live-test catch 2026-12-09: the first version returned the
 // first Accept error, so one aborted handshake killed the xc daemon.)
+//
+// The loops run concurrently (AcceptWorkers of them, default 8):
+// Transport.Accept does the QUIC accept plus the application
+// handshake inline (~1 RTT per connection), so a single loop drains
+// at most ~3 far-node handshakes a second and a burst pins quic-go's
+// 32-deep accept queue (I5-A4 §2.2). Workers share one pressure
+// tracker and the accept counters (RecordAccept); the first terminal
+// error ends Serve.
 func (s *Server) Serve(ctx context.Context) error {
 	s.init()
-	var failTimes []time.Time
-	var failReasons []string
-	var lastPressureLog time.Time
+	workers := s.AcceptWorkers
+	if workers <= 0 {
+		workers = defaultAcceptWorkers
+	}
+	pressure := &acceptPressureTracker{}
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			errCh <- s.acceptLoop(ctx, pressure)
+		}()
+	}
+	// The first terminal error ends Serve; a ctx cancellation makes
+	// every loop return nil. The remaining loops exit on their own
+	// when the transport closes or ctx ends (the daemon cancels ctx
+	// on shutdown), so Serve does not wait for them here.
+	return <-errCh
+}
+
+// acceptLoop is one Serve worker: Accept, hand the connection to
+// handleConn in its own goroutine, repeat. See Serve for the error
+// contract.
+func (s *Server) acceptLoop(ctx context.Context, pressure *acceptPressureTracker) error {
 	for {
 		conn, err := s.Transport.Accept(ctx)
 		if err != nil {
@@ -245,45 +346,14 @@ func (s *Server) Serve(ctx context.Context) error {
 			if errors.Is(err, transport.ErrClosed) || errors.Is(err, transport.ErrNotListening) {
 				return fmt.Errorf("relay: accept connection: %w", err)
 			}
+			RecordAccept(false, err)
 			s.logf("accept failed (continuing): %v", err)
 			// Accept-pressure detector (I5-A4): count failures in a
 			// sliding window and log once per window when the rate
-			// says the serial Accept drain is saturated.
-			now := time.Now()
-			failTimes = append(failTimes, now)
-			failReasons = append(failReasons, ClassifyDialError(err))
-			cutoff := now.Add(-acceptPressureWindow)
-			keep := 0
-			for i, t := range failTimes {
-				if !t.Before(cutoff) {
-					failTimes[keep] = failTimes[i]
-					failReasons[keep] = failReasons[i]
-					keep++
-				}
-			}
-			failTimes = failTimes[:keep]
-			failReasons = failReasons[:keep]
-			if len(failTimes) >= acceptPressureMin && now.Sub(lastPressureLog) >= acceptPressureWindow {
-				lastPressureLog = now
-				var superseded, timeout, reset, refused, unreachable, other int
-				for _, r := range failReasons {
-					switch r {
-					case "superseded":
-						superseded++
-					case "timeout":
-						timeout++
-					case "reset":
-						reset++
-					case "refused":
-						refused++
-					case "unreachable":
-						unreachable++
-					default:
-						other++
-					}
-				}
-				s.logf("accept pressure: %d failed accepts in %s (superseded=%d timeout=%d reset=%d refused=%d unreachable=%d other=%d) — inbound handshakes exceed the serial Accept drain; dialers may see CONNECTION_REFUSED",
-					len(failTimes), acceptPressureWindow, superseded, timeout, reset, refused, unreachable, other)
+			// says the Accept drain is saturated.
+			if log, n, superseded, timeout, reset, refused, unreachable, other := pressure.noteFailure(err); log {
+				s.logf("accept pressure: %d failed accepts in %s (superseded=%d timeout=%d reset=%d refused=%d unreachable=%d other=%d) — inbound handshakes exceed the Accept drain; dialers may see CONNECTION_REFUSED",
+					n, acceptPressureWindow, superseded, timeout, reset, refused, unreachable, other)
 			}
 			select {
 			case <-ctx.Done():
@@ -292,6 +362,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			continue
 		}
+		RecordAccept(true, nil)
 		go s.handleConn(ctx, conn)
 	}
 }

@@ -48,9 +48,17 @@ const VaultSyncInterval = 5 * time.Minute
 
 // pullPeerTimeout bounds one peer's pull (dial + ListSecrets + the
 // GetSecrets that follow) and pushPeerTimeout one peer's push.
+// pushPeerTimeout is 10s (I5-D2, M-1; was 30s): the dial fans out
+// across the peer's addresses in parallel and a healthy handshake
+// completes in ~1s even to the far node (~330ms RTT), so 10s is
+// generous for a live peer — and a dead peer used to stall the whole
+// serial round for the full 30s, dragging every other peer's push
+// behind it (A4: one slow peer held the echo at 10 rounds/minute).
+// The daemon's OnPut context (30s) is the outer bound on a retry
+// call; the per-peer breaker still opens on failure.
 const (
 	pullPeerTimeout = 30 * time.Second
-	pushPeerTimeout = 30 * time.Second
+	pushPeerTimeout = 10 * time.Second
 )
 
 // RemoteVault is one peer's VaultService as the syncer sees it: the
@@ -326,6 +334,13 @@ func (s *Syncer) pullFromPeer(ctx context.Context, dev core.Device) (int, error)
 // instead of reporting a success that pushed nothing. Use
 // PushSecretWithRetry for the bounded retry loop; a single PushSecret
 // is one round only.
+//
+// Concurrency (I5-D2, M-1): peers are pushed concurrently, not in a
+// serial loop — one slow or dead peer used to stall the whole round
+// behind its own dial timeout, delaying the push to healthy peers
+// (and, in the echo, throttling the storm instead of bounding it).
+// Each peer still gets its own timeout and its own breaker state;
+// the round's wall time is the slowest peer's, not the sum.
 func (s *Syncer) PushSecret(ctx context.Context, name string) error {
 	if s.DialPeer == nil {
 		return fmt.Errorf("vault sync: no DialPeer configured (daemon wiring)")
@@ -338,37 +353,54 @@ func (s *Syncer) PushSecret(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("vault sync: cannot read roster: %w", err)
 	}
-	var failed, pushed, skipped int
+	var targets []core.Device
 	for _, dev := range roster {
 		if dev.PeerID == s.Self || len(dev.Addrs) == 0 {
 			continue
 		}
+		targets = append(targets, dev)
+	}
+	var mu sync.Mutex
+	var failed, pushed, skipped int
+	var wg sync.WaitGroup
+	for _, dev := range targets {
+		dev := dev
 		if inCooldown, nextTry := s.inPushCooldown(dev.PeerID); inCooldown {
 			skipped++
 			s.logf("vault sync: push %q to %s skipped (backoff until %s)", name, dev.Name, nextTry.Format(time.RFC3339))
 			continue
 		}
-		pctx, cancel := context.WithTimeout(ctx, pushPeerTimeout)
-		remote, closeFn, err := s.DialPeer(pctx, dev.PeerID, dev.Addrs)
-		if err != nil {
-			cancel()
-			failed++
-			s.recordPushFailure(dev.PeerID)
-			s.logf("vault sync: push %q to %s failed (dial) [dial:%s]: %v", name, dev.Name, relay.ClassifyDialError(err), err)
-			continue
-		}
-		err = remote.PutSecret(pctx, name, secret)
-		closeFn()
-		cancel()
-		if err != nil {
-			failed++
-			s.recordPushFailure(dev.PeerID)
-			s.logf("vault sync: push %q to %s failed: %v", name, dev.Name, err)
-			continue
-		}
-		s.resetPushState(dev.PeerID)
-		pushed++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, pushPeerTimeout)
+			defer cancel()
+			remote, closeFn, err := s.DialPeer(pctx, dev.PeerID, dev.Addrs)
+			if err != nil {
+				mu.Lock()
+				failed++
+				mu.Unlock()
+				s.recordPushFailure(dev.PeerID)
+				s.logf("vault sync: push %q to %s failed (dial) [dial:%s]: %v", name, dev.Name, relay.ClassifyDialError(err), err)
+				return
+			}
+			err = remote.PutSecret(pctx, name, secret)
+			closeFn()
+			if err != nil {
+				mu.Lock()
+				failed++
+				mu.Unlock()
+				s.recordPushFailure(dev.PeerID)
+				s.logf("vault sync: push %q to %s failed: %v", name, dev.Name, err)
+				return
+			}
+			s.resetPushState(dev.PeerID)
+			mu.Lock()
+			pushed++
+			mu.Unlock()
+		}()
 	}
+	wg.Wait()
 	if failed > 0 {
 		return fmt.Errorf("vault sync: push %q reached %d peer(s), %d failed", name, pushed, failed)
 	}

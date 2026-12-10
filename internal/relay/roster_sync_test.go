@@ -1245,3 +1245,35 @@ func TestPullResponseKeepsMachineID(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncerSetAdvertiseAddrs (I5-D2, M-1): the daemon's periodic
+// address refresh replaces the announce set only when it changed
+// (order-insensitive), so a vanished interface address is picked up
+// without churning the roster on every tick.
+func TestSyncerSetAdvertiseAddrs(t *testing.T) {
+	s := &Syncer{}
+	a := []netip.AddrPort{
+		netip.MustParseAddrPort("10.144.144.4:15452"),
+		netip.MustParseAddrPort("192.168.1.5:15452"),
+	}
+	if changed := s.SetAdvertiseAddrs(a); !changed {
+		t.Fatal("SetAdvertiseAddrs(first set) = false, want true")
+	}
+	// Same set, different order: no change.
+	b := []netip.AddrPort{
+		netip.MustParseAddrPort("192.168.1.5:15452"),
+		netip.MustParseAddrPort("10.144.144.4:15452"),
+	}
+	if changed := s.SetAdvertiseAddrs(b); changed {
+		t.Fatal("SetAdvertiseAddrs(reordered set) = true, want false")
+	}
+	// One address vanished (DHCP change): changed, and the snapshot
+	// reflects it.
+	c := []netip.AddrPort{netip.MustParseAddrPort("10.144.144.4:15452")}
+	if changed := s.SetAdvertiseAddrs(c); !changed {
+		t.Fatal("SetAdvertiseAddrs(pruned set) = false, want true")
+	}
+	if got := s.advertiseAddrs(); !addrsEqual(got, c) {
+		t.Fatalf("advertiseAddrs() = %v, want %v", got, c)
+	}
+}
