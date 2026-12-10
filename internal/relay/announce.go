@@ -108,6 +108,17 @@ type addrToucher interface {
 	TouchAddrs(peer core.PeerID, addrs []netip.AddrPort, now time.Time) error
 }
 
+// deviceToucher is the optional Store capability to refresh a roster
+// entry's LastSeen stamp without a roster-version bump.
+// *identity.FileStore implements it, and the memStore test double
+// implements it too so handler tests exercise the touch — but callers
+// must still not depend on it: a store without it simply keeps the
+// LastSeen from the last full entry write, and the stale-offline
+// sweep then judges that entry by its last announce.
+type deviceToucher interface {
+	TouchDevice(peer core.PeerID, now time.Time) error
+}
+
 // refreshAddrStamps stamps every announced address with now as
 // LastSeen, preserving FirstSeen (or now for a first sight). The
 // caller persists the entry (re-signed: stamps are outside the
@@ -214,6 +225,13 @@ func (h *AddrAnnounceHandler) HandleAs(ctx context.Context, peer core.PeerID, st
 		// (no version bump: TouchAddrs is stamp-only).
 		if ts, ok := h.Store.(addrToucher); ok {
 			_ = ts.TouchAddrs(peer, addrs, time.Now())
+		}
+		// The re-announcement also proves the device itself is
+		// alive now (I5-E, F1): refresh the entry's LastSeen the
+		// same stamp-only way, so the stale-offline sweep does
+		// not mistake a live, unchanged member for a dead one.
+		if dt, ok := h.Store.(deviceToucher); ok {
+			_ = dt.TouchDevice(peer, time.Now())
 		}
 		return h.answer(stream, peer, version)
 	}
@@ -355,6 +373,13 @@ func RefreshOwnEntry(store identity.Store, self core.PeerID, addrs []netip.AddrP
 		// version bump).
 		if ts, ok := store.(addrToucher); ok {
 			_ = ts.TouchAddrs(self, addrs, time.Now())
+		}
+		// The refresh also proves this device itself is alive
+		// now (I5-E, F1): refresh the entry's LastSeen the same
+		// stamp-only way, so the stale-offline sweep never marks
+		// the manager offline for standing still.
+		if dt, ok := store.(deviceToucher); ok {
+			_ = dt.TouchDevice(self, time.Now())
 		}
 		return false, version, nil
 	}
@@ -594,6 +619,12 @@ func (h *SelfAnnounceHandler) HandleAs(ctx context.Context, peer core.PeerID, st
 	// blank the entry's version/caps/machine with empty values.
 	descStale := desc.Version != "" && !selfDescEqual(*entry, desc)
 	if addrsEqual(entry.Addrs, addrs) && !descStale {
+		// An unchanged self-announcement still proves the device
+		// is alive now (I5-E, F1): refresh the entry's LastSeen,
+		// stamp-only, like the addresses-only handler does.
+		if dt, ok := h.Store.(deviceToucher); ok {
+			_ = dt.TouchDevice(peer, time.Now())
+		}
 		return h.answer(stream, peer, version)
 	}
 	updated := *entry

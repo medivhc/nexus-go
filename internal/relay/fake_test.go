@@ -347,6 +347,26 @@ func (s *memStore) AddDevice(d core.Device, sig []byte) error {
 	return nil
 }
 
+// TouchDevice refreshes a roster entry's LastSeen stamp (I5-E, F1).
+// The memStore test double implements the deviceToucher capability
+// (unlike addrToucher, which it does not), so handler tests exercise
+// the liveness touch; like the FileStore it never bumps the version.
+func (s *memStore) TouchDevice(peer core.PeerID, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.roster {
+		if s.roster[i].PeerID != peer {
+			continue
+		}
+		if !s.roster[i].LastSeen.Before(now) {
+			return nil
+		}
+		s.roster[i].LastSeen = now
+		return nil
+	}
+	return errors.New("memStore: peer not in roster")
+}
+
 func (s *memStore) Revoke(peer core.PeerID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

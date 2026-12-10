@@ -294,6 +294,20 @@ func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stre
 		return h.fail(stream, peer, errors.New("roster-sync: requester is not a roster member"))
 	}
 
+	// Liveness evidence (I5-E, F1): a member that reaches the
+	// manager for a version query, a query-versions, or a pull is
+	// alive now. Every member queries at least every
+	// RosterSyncInterval (5 minutes), so this touch is the
+	// heartbeat the stale-offline sweep reads — without it, a
+	// member's LastSeen would freeze at its last announce (start /
+	// address change) and the sweep would mistake a live, stable
+	// member for a dead one. Best-effort: a touch failure must not
+	// fail the sync, and a store without the capability simply
+	// keeps the old stamp.
+	if dt, ok := h.Store.(deviceToucher); ok {
+		_ = dt.TouchDevice(peer, time.Now())
+	}
+
 	roster, err := h.Store.Roster()
 	if err != nil {
 		return h.fail(stream, peer, fmt.Errorf("roster-sync: read roster: %w", err))
@@ -1167,6 +1181,17 @@ func (w *RosterWatcher) Run(ctx context.Context) {
 			w.logf("roster watcher: prune stale addresses failed: %v", err)
 		} else if pruned > 0 {
 			w.logf("roster watcher: pruned %d stale address(es) (un-re-announced past %v)", pruned, StaleAddrTTL)
+		}
+		// Liveness sweep (I5-E, F1): mark entries silent past
+		// OfflineAfter offline (and revive entries heard from
+		// again) before the version snapshot, so a flip bumps the
+		// version and the notice below carries it to members in
+		// the same tick. Transition-only writes: a steady roster
+		// costs no churn.
+		if changed, err := MarkStaleOffline(w.Store, w.Self, time.Now()); err != nil {
+			w.logf("roster watcher: stale-offline sweep failed: %v", err)
+		} else if changed > 0 {
+			w.logf("roster watcher: marked %d device(s) offline/online by liveness (silent past %v)", changed, OfflineAfter)
 		}
 		version, revoked := w.snapshot()
 		if version == lastVersion {

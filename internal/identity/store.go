@@ -361,6 +361,36 @@ func (s *FileStore) TouchAddrs(peer core.PeerID, addrs []netip.AddrPort, now tim
 	return ErrNotInRoster
 }
 
+// TouchDevice refreshes a roster entry's LastSeen stamp (I5-E, F1).
+// Like TouchAddrs it does NOT bump the roster version and does not
+// re-sign: LastSeen lives outside the root signature (see
+// DeviceSigningBytes), so a liveness-only refresh must not churn
+// the roster version for the whole network. It is the write side of
+// the liveness signal the stale-offline sweep reads: a member that
+// reaches the manager (version query, pull, announce) proves it is
+// alive now, and the manager records that here. Unknown peers fail
+// with ErrNotInRoster; a stamp older than now is never moved
+// backwards.
+func (s *FileStore) TouchDevice(peer core.PeerID, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf, err := s.loadRosterLocked()
+	if err != nil {
+		return err
+	}
+	for i := range rf.Devices {
+		if rf.Devices[i].PeerID != peer {
+			continue
+		}
+		if !rf.Devices[i].LastSeen.Before(now) {
+			return nil
+		}
+		rf.Devices[i].LastSeen = now
+		return s.saveRosterLocked(rf)
+	}
+	return ErrNotInRoster
+}
+
 // Revoke removes the peer from the roster (if present) and records the
 // PeerID in the revocation list. Revoking an unknown peer still records
 // it, so a later signed entry for that peer is refused. After this call
