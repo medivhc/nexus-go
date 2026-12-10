@@ -232,22 +232,33 @@ func TestPtySessionInteractive(t *testing.T) {
 	if _, err := h.WriteInput([]byte("echo FLAGS=$-\n")); err != nil {
 		t.Fatalf("write input: %v", err)
 	}
-	waitFor(t, mark, "FLAGS=", 10*time.Second)
-	out := output()
-	flags := ""
 	// The echoed input line ("echo FLAGS=$-") also contains the
-	// substring "FLAGS=", so take the LAST occurrence — the result
-	// line the shell printed.
-	if i := strings.LastIndex(out, "FLAGS="); i >= 0 {
-		rest := out[i+len("FLAGS="):]
-		if j := strings.IndexAny(rest, " \r\n"); j >= 0 {
-			flags = rest[:j]
-		} else {
-			flags = rest
+	// substring "FLAGS=", so wait until the parsed token is a real
+	// flag set, not the echoed "$-".
+	flags := ""
+	{
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			out := output()
+			if i := strings.LastIndex(out, "FLAGS="); i >= 0 {
+				rest := out[i+len("FLAGS="):]
+				if j := strings.IndexAny(rest, " \r\n"); j >= 0 {
+					flags = rest[:j]
+				} else {
+					flags = rest
+				}
+				if flags != "" && flags != "$-" {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for shell flags; full output:\n%s", out)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	if !strings.Contains(flags, "i") {
-		t.Fatalf("shell flags = %q, want interactive (contains i); full output:\n%s", flags, out)
+		t.Fatalf("shell flags = %q, want interactive (contains i); full output:\n%s", flags, output())
 	}
 
 	// 2. Ctrl+C interrupts the foreground job, not the shell.
