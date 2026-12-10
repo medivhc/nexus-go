@@ -94,7 +94,12 @@ var traceEntries = []struct {
 		"internal/sim/sim.go",
 		"internal/sim/sim_test.go",
 		"internal/sim/scenario.go",
+		"internal/sim/vnet.go",
+		"internal/sim/realstack.go",
+		"internal/sim/real_scenarios.go",
+		"internal/sim/realstack_test.go",
 		"cmd/nexus/dev.go",
+		"cmd/nexus/dev_test.go",
 	}},
 	{"R27 (onboarding cost as automation benchmark)", []string{
 		"tools/onboarding/main.go",
