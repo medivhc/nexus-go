@@ -198,3 +198,32 @@ func TestDialNoPaths(t *testing.T) {
 		t.Fatal("expected an error with no dial path")
 	}
 }
+
+// TestDialNeverReturnsNilNil (I5 D1, found by the -race gate): Dial
+// must never return (nil, nil). The race() helper's doneCh branch
+// returned errors.Join(errs...) — which is nil when the wave ended
+// with no errors — while a winning connection sat unread in winCh:
+// when the attempt goroutine finished (send + Done + the waiter
+// closing doneCh) before the select goroutine ran, both winCh and
+// doneCh were ready and the select could pick doneCh. The caller
+// (openTerminalStream) then dereferenced the nil connection.
+// The loop below hammers the instant-Direct case, where the window
+// is widest; without the fix it fails within a few hundred
+// iterations under -race.
+func TestDialNeverReturnsNilNil(t *testing.T) {
+	d := &Dialer{
+		Direct: func(ctx context.Context, p core.PeerID, addrs []netip.AddrPort) (Conn, error) {
+			return &memConn{open: func(byte) (Stream, error) { return nil, nil }}, nil
+		},
+	}
+	for i := 0; i < 2000; i++ {
+		conn, err := d.Dial(context.Background(), testPeer(1), nil)
+		if err == nil && conn == nil {
+			t.Fatalf("iteration %d: Dial returned (nil, nil)", i)
+		}
+		if err != nil {
+			t.Fatalf("iteration %d: unexpected Dial error: %v", i, err)
+		}
+		_ = conn.Close()
+	}
+}

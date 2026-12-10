@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -132,6 +133,15 @@ type remoteAttachPump struct {
 	// sendInput's fast path, flushPending and sendResize must not
 	// interleave bytes.
 	writeMu sync.Mutex
+	// migRemote is the remote address of the current connection
+	// (captured once at attach, see remoteOf in migrate.go), and
+	// migEgress is the source address the OS currently uses to
+	// reach it (recorded at attach, updated on each successful
+	// Migrate). Both are guarded by mu; the migration loop reads
+	// them to decide whether an address change moved this
+	// connection's egress.
+	migRemote netip.AddrPort
+	migEgress netip.Addr
 }
 
 // maxPendingInputBytes caps input queued while the pump has no stream.
@@ -148,6 +158,10 @@ func (p *remoteAttachPump) closeCurrent() {
 		p.conn = nil
 	}
 	p.mu.Unlock()
+	// The pump holds no live connection any more (redial cycle,
+	// detach, or run exit): it is not a migration candidate until
+	// the next attachOnce registers it again.
+	p.mgr.migrationUnregister(p)
 }
 
 func (p *remoteAttachPump) sendInput(data []byte) error {
@@ -362,7 +376,22 @@ func (p *remoteAttachPump) attachOnce() error {
 	p.mu.Lock()
 	p.conn = conn
 	p.stream = stream
+	// Record the migration baseline for this connection (see
+	// migrate.go): the remote, read once here before any migration
+	// can run on this connection, and the egress the OS uses for it
+	// now. A failed egress lookup leaves migEgress invalid, which
+	// makes the next address change attempt a migration
+	// conservatively instead of skipping it.
+	p.migRemote = remoteOf(conn, p.dev)
+	if eg, err := p.mgr.egressFor(p.migRemote); err == nil {
+		p.migEgress = eg
+	} else {
+		p.migEgress = netip.Addr{}
+	}
 	p.mu.Unlock()
+	// Registered only now that the stream is up: the migration loop
+	// must never see a pump whose connection is not yet attached.
+	p.mgr.migrationRegister(p)
 	// The stream is established: flush input queued while dialing,
 	// before forward() starts reading. A flush error is an attach
 	// error — run() closes the stream and retries, and the unsent

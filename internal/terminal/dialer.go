@@ -137,7 +137,12 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 			// the old code returned (nil, nil) here and the
 			// caller panicked on conn.OpenStream; I5-D4, flaked
 			// in TestAttachHeartbeat /
-			// TestCloseRemoteKillFalseStaysLive).
+			// TestCloseRemoteKillFalseStaysLive; independently
+			// found by I5-D1 in the same -race gate).
+			// Every goroutine either errors (appended), wins
+			// (sent), or loses (which implies someone won), so
+			// an empty errs with no winner is unreachable — the
+			// defensive error below is belt-and-braces only.
 			select {
 			case conn := <-winCh:
 				cancel()
@@ -146,7 +151,10 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			return nil, errors.Join(errs...)
+			if err := errors.Join(errs...); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("terminal: dial race ended with no connection and no error")
 		case <-dctx.Done():
 			// The caller cancelled: return at once with what has
 			// been collected so far. The loser goroutines clean

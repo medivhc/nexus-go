@@ -419,6 +419,45 @@ type daemonOpts struct {
 // in service mode the Windows service handler closes it on
 // Stop/Shutdown instead (there are no console signals under SCM).
 func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
+	// ECN off, process-wide, before any QUIC socket exists (I5 D1).
+	//
+	// quic-go v0.54.0 reads QUIC_GO_DISABLE_ECN per socket, at wrap
+	// time (sys_conn_oob.go newConn -> isECNEnabled), and a
+	// connection fixes enableECN once, at creation, from its first
+	// socket's capabilities — but switchToNewPath never re-checks
+	// it for the new path's socket. If the sockets disagree, the
+	// first ECT-marked data packet after a migration panics the
+	// whole daemon (oobConn.WritePacket: "tried to send an
+	// ECN-marked packet although ECN is disabled", in
+	// switchToNewPath's send-queue goroutine — unrecoverable).
+	//
+	// The sockets DO disagree in this daemon, deterministically:
+	// mihomo's default config sets experimental
+	// quic-go-disable-ecn: true (metacubex/mihomo config.go
+	// RawExperimental, citing quic-go#4178), and its ApplyConfig
+	// calls os.Setenv("QUIC_GO_DISABLE_ECN", "true") at mihomo
+	// init — AFTER the daemon has already created its first QUIC
+	// sockets (transport init / Listen), which therefore get
+	// ECN on, while every socket created later (including every
+	// migration socket from transport.Migrator) gets ECN off.
+	// Live-caught 2026-12-10 (NU, two-netns test): migration
+	// itself succeeded ("migrated session ... to 10.201.0.3:47945")
+	// and the next data packet crashed the daemon; with the flag
+	// set from process start the same migration succeeds and the
+	// session survives. Upgrading quic-go does not help (v0.66.0
+	// has the same panic site and the same switchToNewPath).
+	//
+	// Setting the flag here, first, makes every socket in the
+	// daemon agree (ECN off) — and mihomo's later Setenv(true) is
+	// then a no-op, so mihomo's own behaviour is unchanged. The
+	// cost is no ECN marking on nexus QUIC paths; on mesh/VPN
+	// links that is negligible next to a daemon crash on the
+	// first egress change. Do not move this below any transport
+	// or listener creation: the flag is read per socket, so a
+	// socket wrapped before this line would silently reintroduce
+	// the split.
+	_ = os.Setenv("QUIC_GO_DISABLE_ECN", "true")
+
 	addr := opts.listen
 	entryCfg := opts.entryCfg
 	policyFilePath := opts.policyFile
@@ -593,6 +632,13 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// the file, and restarts; nothing is silently dropped.
 	termMgr := newTerminalManager(dir, store, tr, pool, self, deviceName)
 	termMgr.Observe = obs
+	// The migration loop (internal/terminal/migrate.go) reports its
+	// decisions — address change seen, migration attempted/succeeded/
+	// failed — through Manager.logf, which is a no-op unless Logger
+	// is set. Without this line a migration is invisible in
+	// production: the session either survives or it does not, and
+	// the daemon log says nothing about which path it took. (I5 D1)
+	termMgr.Logger = logger
 	if err := termMgr.Load(); err != nil {
 		logger.Printf("terminal: load sessions: %v (starting with no sessions)", err)
 	}
@@ -1195,6 +1241,21 @@ func runDaemonCore(opts daemonOpts, stop <-chan struct{}) error {
 	// was answered by another process (`nexus agent answer` writes
 	// the answer file; the RPC waiter lives here).
 	go agentQuestions.Watch(ctx)
+
+	// M3 migration wiring (I5 D1): the address watcher reports
+	// local-address changes to the terminal manager, which migrates
+	// live attach connections to their new egress (QUIC connection
+	// migration, transport.Migrator) instead of waiting for the
+	// liveness timeout to re-dial. The watcher is cheap (one
+	// InterfaceAddrs poll per second) and inert when nothing
+	// changes; the loop ends with ctx, and the watcher itself stops
+	// on the deferred cancel below via its own context. Started
+	// here — not at termMgr construction — because this is where
+	// the daemon lifetime context exists, and no attach pump can
+	// exist before Serve anyway.
+	addrWatcher := platform.NewAddrWatcher(platform.DefaultAddrPollInterval)
+	addrWatcher.Start(ctx)
+	termMgr.StartAddressMigration(ctx, addrWatcher)
 
 	fmt.Printf("nexus daemon listening on %s (device %s)\n", addr, shortHex(self))
 	err = srv.Serve(ctx)

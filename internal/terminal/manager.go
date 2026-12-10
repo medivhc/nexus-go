@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,18 @@ type Manager struct {
 	// running with no sessions; the operator fixes or moves the
 	// file and restarts. See Load/Save.
 	loadFailed bool
+
+	// Migration wiring (I5 D1, M3): the watcher loop (see
+	// migrate.go) and the pumps currently holding a live client
+	// connection. migMu guards migPumps/migCancel/migLoopCtx/
+	// migDone; egressForFn is the test seam for the egress
+	// derivation (nil means the real UDP-connect trick).
+	migMu       sync.Mutex
+	migPumps    map[*remoteAttachPump]struct{}
+	migCancel   context.CancelFunc
+	migLoopCtx  context.Context
+	migDone     chan struct{}
+	egressForFn func(remote netip.AddrPort) (netip.Addr, error)
 }
 
 // observe returns the M12 observer, or the Nop when none is wired.
@@ -834,6 +847,12 @@ func (m *Manager) Close() error {
 	for _, cancel := range cancels {
 		cancel()
 	}
+	// End the migration loop first: its context cancel aborts an
+	// in-flight probe, and the loop holds no pump locks, so it
+	// unwinds before the pumps below are killed. (Waiting for it
+	// after waitPumps would be just as safe; stopping it here keeps
+	// a migration from racing the shutdown kills.)
+	m.stopAddressMigration()
 	for _, s := range locals {
 		s.mu.Lock()
 		h := s.handle
