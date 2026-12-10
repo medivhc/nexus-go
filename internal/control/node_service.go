@@ -55,6 +55,9 @@ type NodeService struct {
 	self       core.PeerID
 	deviceName string
 	addrs      []string
+	// machineID (WithMachineID; R148) is recorded in the self roster
+	// entry InitNetwork creates. Empty means unknown.
+	machineID string
 }
 
 // NewNodeService returns a NodeService over store. The store is the
@@ -73,6 +76,16 @@ func (n *NodeService) WithJoiner(tr relay.Transport, pool *relay.PoolImpl, self 
 	n.self = self
 	n.deviceName = deviceName
 	n.addrs = addrs
+	return n
+}
+
+// WithMachineID wires this machine's stable id (R148) for the self
+// roster entry InitNetwork creates. The daemon passes the id it
+// already resolved for the transport handshake; without it the entry
+// carries an empty machine id until the daemon's RefreshOwnEntry
+// fills it in on the next start.
+func (n *NodeService) WithMachineID(id string) *NodeService {
+	n.machineID = id
 	return n
 }
 
@@ -135,12 +148,13 @@ func (n *NodeService) InitNetwork(ctx context.Context, req *connect.Request[nexu
 	}
 	self, _ := n.store.Self()
 	selfDev := core.Device{
-		PeerID:   self,
-		Name:     core.NodeID(name),
-		Caps:     core.CapabilitySet(relay.DefaultCaps()),
-		Version:  relay.Version,
-		LastSeen: time.Now(),
-		Online:   true,
+		PeerID:    self,
+		Name:      core.NodeID(name),
+		Caps:      core.CapabilitySet(relay.DefaultCaps()),
+		Version:   relay.Version,
+		MachineID: n.machineID,
+		LastSeen:  time.Now(),
+		Online:    true,
 	}
 	sig, err := identity.SignDevice(root, selfDev)
 	if err != nil {
@@ -390,6 +404,7 @@ func deviceToProto(d core.Device) *nexusv1.Device {
 		Version:      d.Version,
 		LastSeenUnix: d.LastSeen.Unix(),
 		Online:       d.Online,
+		MachineId:    d.MachineID,
 	}
 }
 

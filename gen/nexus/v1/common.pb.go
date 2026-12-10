@@ -81,14 +81,24 @@ func (Health) EnumDescriptor() ([]byte, []int) {
 // Device is one node in the network (a machine, a phone, a relay).
 // peer_id is the raw 32-byte ed25519 public key; identity == key.
 type Device struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PeerId        []byte                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`                                                                           // human-readable name in <name>.internal
-	Addrs         []string               `protobuf:"bytes,3,rep,name=addrs,proto3" json:"addrs,omitempty"`                                                                         // candidate addresses, e.g. "10.144.144.4:4433"
-	Caps          map[string]string      `protobuf:"bytes,4,rep,name=caps,proto3" json:"caps,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // G02 capability set, e.g. {"multipath": "1"}
-	Version       string                 `protobuf:"bytes,5,opt,name=version,proto3" json:"version,omitempty"`                                                                     // software version, e.g. "0.1.0"
-	LastSeenUnix  int64                  `protobuf:"varint,6,opt,name=last_seen_unix,json=lastSeenUnix,proto3" json:"last_seen_unix,omitempty"`
-	Online        bool                   `protobuf:"varint,7,opt,name=online,proto3" json:"online,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	PeerId       []byte                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	Name         string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`                                                                           // human-readable name in <name>.internal
+	Addrs        []string               `protobuf:"bytes,3,rep,name=addrs,proto3" json:"addrs,omitempty"`                                                                         // candidate addresses, e.g. "10.144.144.4:4433"
+	Caps         map[string]string      `protobuf:"bytes,4,rep,name=caps,proto3" json:"caps,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // G02 capability set, e.g. {"multipath": "1"}
+	Version      string                 `protobuf:"bytes,5,opt,name=version,proto3" json:"version,omitempty"`                                                                     // software version, e.g. "0.1.0"
+	LastSeenUnix int64                  `protobuf:"varint,6,opt,name=last_seen_unix,json=lastSeenUnix,proto3" json:"last_seen_unix,omitempty"`
+	Online       bool                   `protobuf:"varint,7,opt,name=online,proto3" json:"online,omitempty"`
+	// machine_id is the stable per-machine identifier (R148, I5 wave
+	// C3): /etc/machine-id on Linux, the MachineGuid on Windows, the
+	// platform UUID on macOS. Two roster entries with the same
+	// machine_id are nodes on the same physical/virtual machine.
+	// Empty on entries admitted by an older binary (unknown machine).
+	// It is a display grouping hint, not a security claim: like
+	// last_seen_unix it is NOT covered by the root roster signature
+	// (DeviceSigningBytes), but the manager only ever writes the value
+	// the device itself signed in its self-announce (op 0x0A).
+	MachineId     string `protobuf:"bytes,8,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -172,14 +182,27 @@ func (x *Device) GetOnline() bool {
 	return false
 }
 
+func (x *Device) GetMachineId() string {
+	if x != nil {
+		return x.MachineId
+	}
+	return ""
+}
+
 // Service is a published service, addressed as <service>.<device>.internal.
 type Service struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"` // <service>.<device>.internal
-	Device        string                 `protobuf:"bytes,2,opt,name=device,proto3" json:"device,omitempty"`
-	Proto         string                 `protobuf:"bytes,3,opt,name=proto,proto3" json:"proto,omitempty"` // tcp / udp / http
-	Port          int32                  `protobuf:"varint,4,opt,name=port,proto3" json:"port,omitempty"`
-	Health        Health                 `protobuf:"varint,5,opt,name=health,proto3,enum=nexus.v1.Health" json:"health,omitempty"`
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Name   string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"` // <service>.<device>.internal
+	Device string                 `protobuf:"bytes,2,opt,name=device,proto3" json:"device,omitempty"`
+	Proto  string                 `protobuf:"bytes,3,opt,name=proto,proto3" json:"proto,omitempty"` // tcp / udp / http
+	Port   int32                  `protobuf:"varint,4,opt,name=port,proto3" json:"port,omitempty"`
+	Health Health                 `protobuf:"varint,5,opt,name=health,proto3,enum=nexus.v1.Health" json:"health,omitempty"`
+	// group is the R159 port-group label (I5-C2b): services published
+	// with the same group belong to one multi-port group (e.g. a
+	// dev-stack's http + api + db ports), listed and revoked together.
+	// Empty means ungrouped. It is a publish attribute, not a
+	// permission: a group grants nothing by itself.
+	Group         string `protobuf:"bytes,6,opt,name=group,proto3" json:"group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -247,6 +270,13 @@ func (x *Service) GetHealth() Health {
 		return x.Health
 	}
 	return Health_HEALTH_UNSPECIFIED
+}
+
+func (x *Service) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
 }
 
 // Path is one usable route to a peer, with the measurements path
@@ -347,7 +377,7 @@ var File_nexus_v1_common_proto protoreflect.FileDescriptor
 
 const file_nexus_v1_common_proto_rawDesc = "" +
 	"\n" +
-	"\x15nexus/v1/common.proto\x12\bnexus.v1\"\x8c\x02\n" +
+	"\x15nexus/v1/common.proto\x12\bnexus.v1\"\xab\x02\n" +
 	"\x06Device\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\fR\x06peerId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
@@ -355,16 +385,19 @@ const file_nexus_v1_common_proto_rawDesc = "" +
 	"\x04caps\x18\x04 \x03(\v2\x1a.nexus.v1.Device.CapsEntryR\x04caps\x12\x18\n" +
 	"\aversion\x18\x05 \x01(\tR\aversion\x12$\n" +
 	"\x0elast_seen_unix\x18\x06 \x01(\x03R\flastSeenUnix\x12\x16\n" +
-	"\x06online\x18\a \x01(\bR\x06online\x1a7\n" +
+	"\x06online\x18\a \x01(\bR\x06online\x12\x1d\n" +
+	"\n" +
+	"machine_id\x18\b \x01(\tR\tmachineId\x1a7\n" +
 	"\tCapsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x89\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9f\x01\n" +
 	"\aService\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06device\x18\x02 \x01(\tR\x06device\x12\x14\n" +
 	"\x05proto\x18\x03 \x01(\tR\x05proto\x12\x12\n" +
 	"\x04port\x18\x04 \x01(\x05R\x04port\x12(\n" +
-	"\x06health\x18\x05 \x01(\x0e2\x10.nexus.v1.HealthR\x06health\"\x99\x01\n" +
+	"\x06health\x18\x05 \x01(\x0e2\x10.nexus.v1.HealthR\x06health\x12\x14\n" +
+	"\x05group\x18\x06 \x01(\tR\x05group\"\x99\x01\n" +
 	"\x04Path\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
 	"\x03via\x18\x02 \x01(\tR\x03via\x12\x14\n" +

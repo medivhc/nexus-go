@@ -1,0 +1,193 @@
+syntax = "proto3";
+
+package nexus.v1;
+
+option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
+
+// ShareService: temporary shares (R73/R160/R161, I5 C1). A share is a
+// capability, not an identity: whoever holds the token may use it
+// within its own limits (TTL, max uses, read-only), and nothing else.
+// Shares never grant an action permission (SCOPE §2: inside the
+// network there are no gates; the TTL/uses/read-only are properties
+// of the share itself, not of the guest).
+//
+// Kinds (R73): file (a file or directory, read-only listing +
+// download), http (a published web service, proxied), terminal (a
+// terminal session, read-only attach), tcp (a raw TCP service —
+// VNC read-only viewing is the R160 case, via the R78 viewer).
+// The token is returned only at creation; ListShares never echoes
+// it. A share that is expired, exhausted, or revoked resolves to
+// NotFound — a guest cannot tell which of the three it was.
+service ShareService {
+  // CreateShare creates a share on this device.
+  rpc CreateShare(CreateShareRequest) returns (CreateShareResponse);
+  // ListShares lists this device's shares (no tokens).
+  rpc ListShares(ListSharesRequest) returns (ListSharesResponse);
+  // RevokeShare revokes a share by id.
+  rpc RevokeShare(RevokeShareRequest) returns (RevokeShareResponse);
+  // ResolveShare resolves a token to its share plus the three-tier
+  // guest guidance (R161): a browser path, a `nexus connect --share`
+  // command, and a native-client hint. It fans out to roster
+  // members, so a guest daemon can resolve a share created on any
+  // device. Resolving does not consume a use; opening the data
+  // plane does (one use per guest session).
+  rpc ResolveShare(ResolveShareRequest) returns (ResolveShareResponse);
+  // DiscoverDesktop finds VNC/RDP servers listening on this device
+  // (R77): a TCP probe of 5900 (VNC, RFB banner read) and 3389
+  // (RDP, connect only). Publishing is the existing PublishService;
+  // this RPC only reports what is there and whether it is already
+  // published. A device with no server reports an empty list — the
+  // RPC never pretends a server exists.
+  rpc DiscoverDesktop(DiscoverDesktopRequest) returns (DiscoverDesktopResponse);
+  // ListShareFiles lists a file share's directory (R73). Browsing
+  // does not consume a use; downloading does.
+  rpc ListShareFiles(ListShareFilesRequest) returns (ListShareFilesResponse);
+  // FetchShareFileChunk downloads one chunk of a file share (R73).
+  // One call consumes one use. Chunks are capped at 1 MiB.
+  rpc FetchShareFileChunk(FetchShareFileChunkRequest) returns (FetchShareFileChunkResponse);
+  // ConsumeShare consumes one use of a share (R73/R160). The data
+  // plane calls it on the ORIGIN daemon before opening: a guest
+  // daemon that dials the target itself (the R78 viewer proxy) calls
+  // this first, so the use is counted where the share lives even
+  // when the bytes never pass through the origin's OpenShare.
+  // Resolving is free; consuming is the act that counts.
+  rpc ConsumeShare(ConsumeShareRequest) returns (ConsumeShareResponse);
+  // OpenShare opens a byte stream to a tcp/http share's target
+  // (R160/R161 CLI guest). The first message carries the token; later
+  // messages carry upstream bytes. Read-only shares drop upstream
+  // bytes (VNC shares pass the RFB-aware filter instead, so the
+  // viewer handshake still works). The stream opens only when the
+  // share is usable; opening consumes one use.
+  rpc OpenShare(stream OpenShareRequest) returns (stream OpenShareResponse);
+}
+
+// Share is one temporary share. expires_at_unix is 0 when the share
+// never expires by time; max_uses is 0 when uses are unlimited.
+// status is active | expired | exhausted | revoked.
+message Share {
+  string id = 1;
+  string kind = 2; // file | http | terminal | tcp
+  string target = 3; // file: absolute path; http/tcp: service name; terminal: <device>/<session-id>
+  string device = 4; // origin device name
+  int64 ttl_seconds = 5;
+  int64 max_uses = 6;
+  int64 uses = 7;
+  bool read_only = 8;
+  int64 created_at_unix = 9;
+  int64 expires_at_unix = 10;
+  string status = 11;
+}
+
+// DesktopServer is one discovered remote-desktop server (R77).
+message DesktopServer {
+  string kind = 1; // vnc | rdp
+  int32 port = 2;
+  string banner = 3; // VNC: the RFB version banner, e.g. "RFB 003.008"; RDP: "" (connect only)
+  bool published = 4; // already published as a service on this device
+  string service_name = 5; // published service name, when published
+}
+
+message CreateShareRequest {
+  string kind = 1; // file | http | terminal | tcp
+  string target = 2;
+  int64 ttl_seconds = 3; // 0 = never expires by time
+  int64 max_uses = 4; // 0 = unlimited uses
+  // read_write opts out of the default: shares are read-only unless
+  // the creator asks otherwise (proto3 bools default false, so the
+  // safe default is the field's absence).
+  bool read_write = 5;
+}
+
+message CreateShareResponse {
+  Share share = 1;
+  string token = 2; // shown once, never stored in clear next to the share
+}
+
+message ListSharesRequest {}
+
+message ListSharesResponse {
+  repeated Share shares = 1;
+}
+
+message RevokeShareRequest {
+  string id = 1;
+}
+
+message RevokeShareResponse {}
+
+message ResolveShareRequest {
+  string token = 1;
+}
+
+message ResolveShareResponse {
+  Share share = 1;
+  string origin_device = 2;
+  // browser_path is the guest-console path on the caller's own
+  // daemon (prefix it with the guest console's origin), e.g.
+  // "/#/share/<token>".
+  string browser_path = 3;
+  // connect_command is the tier-2 CLI guest command, e.g.
+  // "nexus connect --share <token>".
+  string connect_command = 4;
+  // native_hint is the tier-3 native-client guidance, e.g. for VNC
+  // "point a VNC viewer at 127.0.0.1:15900 after running:
+  // nexus connect --share <token> --listen 127.0.0.1:15900".
+  string native_hint = 5;
+  // target_is_file is true when a file share's target is a single
+  // file (false: a directory). The CLI needs it to give --download
+  // a meaning for single-file shares: for a directory the value is
+  // the path inside the share, for a single file it is the local
+  // destination (the file itself is rel_path ""), since no
+  // in-share path is valid there (M3).
+  bool target_is_file = 6;
+}
+
+message DiscoverDesktopRequest {}
+
+message DiscoverDesktopResponse {
+  repeated DesktopServer servers = 1;
+}
+
+message ListShareFilesRequest {
+  string token = 1;
+  string rel_path = 2; // "" = the share root; never escapes it
+}
+
+message ShareFileEntry {
+  string name = 1;
+  bool is_dir = 2;
+  int64 size = 3;
+}
+
+message ListShareFilesResponse {
+  repeated ShareFileEntry entries = 1;
+}
+
+message FetchShareFileChunkRequest {
+  string token = 1;
+  string rel_path = 2;
+  int64 offset = 3;
+  int64 length = 4; // capped at 1 MiB by the server
+}
+
+message FetchShareFileChunkResponse {
+  bytes data = 1;
+  int64 total_size = 2;
+}
+
+message ConsumeShareRequest {
+  string token = 1;
+}
+
+message ConsumeShareResponse {
+  Share share = 1; // after consuming (uses incremented)
+}
+
+message OpenShareRequest {
+  string token = 1; // first message only
+  bytes data = 2; // upstream bytes (empty on the first message)
+}
+
+message OpenShareResponse {
+  bytes data = 1; // downstream bytes
+}

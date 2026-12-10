@@ -10,9 +10,28 @@ option go_package = "github.com/medivhc/nexus-go/gen/nexus/v1;nexusv1";
 service TerminalService {
   // OpenSession starts a persistent session on a device.
   rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
-  // Attach streams a session both ways: client stdin / resize in,
-  // session output out. Each attached client is isolated (R08).
-  rpc Attach(stream AttachRequest) returns (stream AttachResponse);
+  // AttachStream opens a server-streaming attach: the client sends
+  // one request (session, device, read_only, attach_id, size) and
+  // the server replays scrollback first, then live output, until
+  // the session ends or the client disconnects. Input travels on
+  // SendInput, keyed by the same attach_id.
+  //
+  // The split exists because the browser's fetch transport cannot
+  // send a streaming request body (connect-web 1.7.0: "The fetch
+  // API does not support streaming request bodies"), so the old
+  // bidi Attach could never establish from the console (route B,
+  // I5-E: the request never left the browser). The CLI uses the
+  // same two RPCs (G03: one control-plane API for CLI/Web/agent/
+  // doctor) — the old bidi Attach is gone, not kept alongside.
+  rpc AttachStream(AttachStreamRequest) returns (stream AttachStreamResponse);
+  // SendInput delivers stdin bytes and/or a resize to a live
+  // attach, keyed by attach_id. Unknown attach -> NotFound
+  // (re-attach); a delivery failure -> Unavailable, and the server
+  // also ends the output stream, so the client re-attaches instead
+  // of typing into a void. Read-only attaches drop input at the
+  // door (same as the old bidi pump): the call succeeds, the bytes
+  // never reach the session.
+  rpc SendInput(SendInputRequest) returns (SendInputResponse);
   // Exec runs one command and returns structured output (R09, R19).
   rpc Exec(ExecRequest) returns (ExecResponse);
   // ExecStream is Exec with live output (I4 M4 polish): one message
@@ -31,6 +50,10 @@ service TerminalService {
   rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
   // Resize changes a session's terminal size.
   rpc Resize(ResizeRequest) returns (ResizeResponse);
+  // ListSessions lists every session the daemon knows (I5-C2b,
+  // R156): local and remote, attached or detached, live or dead.
+  // It carries no scrollback — Attach replays that on demand.
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
 }
 
 message OpenSessionRequest {
@@ -42,14 +65,45 @@ message OpenSessionResponse {
   string session_id = 1;
 }
 
-message AttachRequest {
+message AttachStreamRequest {
   string session_id = 1;
-  bytes stdin = 2;
-  int32 cols = 3;
-  int32 rows = 4;
+  // device names the owning device (I5 C1, terminal shares): empty
+  // means this device; a remote device attaches through this
+  // daemon's terminal Manager (remote ref, re-dial on drop, same as
+  // `nexus run <device>`). Unknown device -> NotFound.
+  string device = 2;
+  // read_only attaches without input (I5 C1, R73 terminal shares):
+  // SendInput frames and resizes are ignored server-side, so a guest
+  // can watch but never type. It does not change what the session
+  // shows.
+  bool read_only = 3;
+  // attach_id is client-generated, unique per attach: SendInput keys
+  // on it. The server never invents one — the client must know it
+  // before the first input, and the output stream carries no ID.
+  string attach_id = 4;
+  int32 cols = 5;
+  int32 rows = 6;
 }
 
-message AttachResponse {
+message SendInputRequest {
+  string attach_id = 1;
+  // session_id echoes the attach's session, for logging and for
+  // catching a client that mixed up two attaches: empty means "do
+  // not check", a mismatch is InvalidArgument.
+  string session_id = 2;
+  bytes stdin = 3;
+  int32 cols = 4;
+  int32 rows = 5;
+}
+
+message SendInputResponse {}
+
+// AttachStreamResponse mirrors AttachResponse field-for-field (same
+// numbers): a separate message so AttachStream does not reuse a
+// response type (buf lint RPC_REQUEST_RESPONSE_UNIQUE), and so the
+// name matches the RPC (RPC_RESPONSE_STANDARD_NAME). The old bidi
+// Attach and its AttachResponse are gone (route B, I5-E).
+message AttachStreamResponse {
   bytes data = 1;
   string stream = 2; // stdout | stderr
 }
@@ -111,6 +165,29 @@ message CloseSessionRequest {
 }
 
 message CloseSessionResponse {}
+
+message ListSessionsRequest {}
+
+// TerminalSession is one row of ListSessions: the daemon-side
+// record, without scrollback (Attach replays that). state is one
+// of attached | detached | dead; created_at_unix is seconds since
+// the Unix epoch; owner_peer is the hex PeerID of the device that
+// opened the session (empty when unknown).
+message TerminalSession {
+  string session_id = 1;
+  string device = 2;
+  string command = 3;
+  string state = 4;
+  int32 cols = 5;
+  int32 rows = 6;
+  int64 created_at_unix = 7;
+  bool remote = 8;
+  string owner_peer = 9;
+}
+
+message ListSessionsResponse {
+  repeated TerminalSession sessions = 1;
+}
 
 message ResizeRequest {
   string session_id = 1;

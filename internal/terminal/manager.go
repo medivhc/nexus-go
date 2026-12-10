@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,9 +62,15 @@ type Manager struct {
 	livenessTimeoutOverride time.Duration
 	frameTimeoutOverride    time.Duration
 	execGrace               time.Duration
-	dirty                   bool
-	lastSave                time.Time
-	closed                  bool
+	// closeMuTimeout bounds how long Close waits to acquire m.mu
+	// (I5-D4, M6): zero means closeMuTimeoutDefault. A wedged
+	// manager (a goroutine holding m.mu forever, as B1's
+	// AttachRemote self-deadlock did) used to hang Close — and
+	// therefore the daemon's whole SIGTERM shutdown — forever.
+	closeMuTimeout time.Duration
+	dirty          bool
+	lastSave       time.Time
+	closed         bool
 	// closing is set by Close before it kills the sessions: a pump
 	// whose process dies during shutdown must NOT mark its session
 	// dead (see pumpSession) — the next Load rebirths it, and a
@@ -87,6 +94,20 @@ type Manager struct {
 	// for.
 	pumpCount int
 	pumpsDone chan struct{}
+	// rebirthCount/rebirthsDone track the rebirth goroutines Load
+	// spawns (one per local session; see rebirth). Close waits for
+	// them, bounded (rebirthCloseWait) — the same hand-rolled
+	// pattern as the pumps, for the same reason (a rebirth can
+	// register while Close is already waiting). Without it Close
+	// collected no handle and returned while a rebirth was still
+	// spawning behind it, and the late pump then wrote to a gone
+	// temp dir / leaked its process (I5-D4 flake in
+	// TestJournalReplaysAfterCrash).
+	rebirthCount int
+	rebirthsDone chan struct{}
+	// rebirthWaitTimeout bounds how long Close waits for in-flight
+	// rebirths; zero means rebirthCloseWaitDefault. Tests only.
+	rebirthWaitTimeout time.Duration
 	// loadFailed is set when Load cannot read sessions.json (corrupt
 	// file). While it is set, Save refuses to write: persisting the
 	// (empty) in-memory state would overwrite the corrupt file and
@@ -94,6 +115,18 @@ type Manager struct {
 	// running with no sessions; the operator fixes or moves the
 	// file and restarts. See Load/Save.
 	loadFailed bool
+
+	// Migration wiring (I5 D1, M3): the watcher loop (see
+	// migrate.go) and the pumps currently holding a live client
+	// connection. migMu guards migPumps/migCancel/migLoopCtx/
+	// migDone; egressForFn is the test seam for the egress
+	// derivation (nil means the real UDP-connect trick).
+	migMu       sync.Mutex
+	migPumps    map[*remoteAttachPump]struct{}
+	migCancel   context.CancelFunc
+	migLoopCtx  context.Context
+	migDone     chan struct{}
+	egressForFn func(remote netip.AddrPort) (netip.Addr, error)
 }
 
 // observe returns the M12 observer, or the Nop when none is wired.
@@ -147,6 +180,43 @@ func (m *Manager) resumeGrace() time.Duration {
 		return m.execGrace
 	}
 	return execResumeGrace
+}
+
+// closeMuTimeoutDefault bounds how long Close waits to acquire m.mu
+// (I5-D4, M6). Basis: every legitimate m.mu hold in this package is
+// a map/flag update or a bounded snapshot — the longest is Save's
+// scrollback copy, at most MaxSessions (64) x MaxScrollbackBytes
+// (64 KiB), single-digit milliseconds on any machine in the fleet —
+// and no critical section does network I/O. 5s is >100x that worst
+// case, so it never fires spuriously, and it keeps a wedged daemon's
+// SIGTERM shutdown well inside systemd's 90s TimeoutStopSec and
+// Docker's 10s stop grace.
+const closeMuTimeoutDefault = 5 * time.Second
+
+// closeLockTimeout returns the bound Close waits to acquire m.mu.
+func (m *Manager) closeLockTimeout() time.Duration {
+	if m.closeMuTimeout != 0 {
+		return m.closeMuTimeout
+	}
+	return closeMuTimeoutDefault
+}
+
+// lockMuTimeout acquires m.mu, waiting at most d. It reports whether
+// the lock was acquired; on false the caller must NOT touch
+// m.mu-guarded state. Polling TryLock (instead of a goroutine
+// blocked on Lock) leaves no goroutine behind that could acquire
+// the lock after the caller gave up and hold it forever.
+func (m *Manager) lockMuTimeout(d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		if m.mu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // session is one live session: its persisted record plus runtime state.
@@ -408,6 +478,7 @@ func (m *Manager) Load() error {
 	// (Go vet note: the loop variable is captured per-iteration by
 	// the parameter, not by reference.)
 	for _, s := range locals {
+		m.rebirthAdd()
 		go m.rebirth(s)
 	}
 	return nil
@@ -478,6 +549,12 @@ func (m *Manager) removeOrphanJournals() error {
 // rebirth re-runs a local session's command after a daemon restart and
 // appends the restart marker to its scrollback.
 func (m *Manager) rebirth(s *session) {
+	defer m.rebirthDone()
+	if m.isClosing() {
+		// Close started while this rebirth was queued: do not
+		// spawn a process the shutdown will never kill.
+		return
+	}
 	ownerRevoked := false
 	if s.rec.Owner != "" {
 		if peer, err := hex.DecodeString(s.rec.Owner); err == nil && len(peer) == 32 {
@@ -511,6 +588,20 @@ func (m *Manager) rebirth(s *session) {
 	s.dead = false
 	s.rec.State = core.SessionDetached
 	s.mu.Unlock()
+	if m.isClosing() {
+		// Close started while StartSession was running: its kill
+		// loop already collected handles (this one was not there
+		// yet), so kill it here instead of registering a pump
+		// Close will never wait for. (isClosing takes m.mu, so
+		// it runs after s.mu is released — never hold both.)
+		_ = handle.Kill()
+		s.mu.Lock()
+		if s.handle == handle {
+			s.handle = nil
+		}
+		s.mu.Unlock()
+		return
+	}
 	s.append(chunk{Stream: "stderr", Data: []byte("[nexus: session restarted, process respawned — the original process did not survive the daemon restart]\n")})
 	m.logf("terminal: respawned session %s (%q)", s.rec.ID, s.rec.Command)
 	m.saveSoon()
@@ -624,6 +715,71 @@ func (m *Manager) waitPumps() {
 			return
 		}
 		<-done
+	}
+}
+
+// rebirthCloseWaitDefault bounds how long Close waits for in-flight
+// rebirths: long enough for a normal spawn (a slow executor, many
+// sessions), short enough that a wedged spawn cannot stall daemon
+// shutdown past it.
+const rebirthCloseWaitDefault = 5 * time.Second
+
+// rebirthCloseWait returns the per-Manager override when a test set
+// one, else the package default.
+func (m *Manager) rebirthCloseWait() time.Duration {
+	if m.rebirthWaitTimeout > 0 {
+		return m.rebirthWaitTimeout
+	}
+	return rebirthCloseWaitDefault
+}
+
+// rebirthAdd registers a new rebirth goroutine. Called before the
+// `go` statement that starts it.
+func (m *Manager) rebirthAdd() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rebirthCount++
+	if m.rebirthCount == 1 {
+		m.rebirthsDone = make(chan struct{})
+	}
+}
+
+// rebirthDone unregisters a rebirth goroutine at its end.
+func (m *Manager) rebirthDone() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.rebirthCount--
+	if m.rebirthCount == 0 {
+		close(m.rebirthsDone)
+	}
+}
+
+// waitRebirths blocks until every registered rebirth has ended, or
+// timeout passes; it reports whether all rebirths ended in time.
+// Like waitPumps it re-reads the count after each close, so a
+// rebirth that registers while the count is momentarily zero is
+// still waited for.
+func (m *Manager) waitRebirths(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		m.mu.Lock()
+		n := m.rebirthCount
+		done := m.rebirthsDone
+		m.mu.Unlock()
+		if n == 0 {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		}
 	}
 }
 
@@ -751,8 +907,19 @@ func (m *Manager) List() []SessionRecord {
 // Close kills every local session process and saves the records. It is
 // the daemon's graceful-shutdown path; a killed daemon loses at most
 // persistThrottle of scrollback.
+//
+// A wedged manager does not hang Close (I5-D4, M6): if m.mu cannot
+// be acquired within closeLockTimeout, Close logs and returns a
+// wedge error at once, and the daemon proceeds to exit. The
+// sessions are then neither killed nor saved — the same outcome as
+// a SIGKILL, reached via SIGTERM instead of needing one: the
+// process exit closes the pty masters, which hangs the session
+// processes up, and at most persistThrottle of scrollback is lost.
 func (m *Manager) Close() error {
-	m.mu.Lock()
+	if !m.lockMuTimeout(m.closeLockTimeout()) {
+		m.logf("terminal: close: manager lock wedged (could not acquire it within %v); sessions were not killed or saved", m.closeLockTimeout())
+		return fmt.Errorf("terminal: manager is wedged (could not acquire manager lock within %v); sessions were not killed or saved", m.closeLockTimeout())
+	}
 	if m.closed {
 		m.mu.Unlock()
 		return nil
@@ -779,6 +946,20 @@ func (m *Manager) Close() error {
 	m.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
+	}
+	// End the migration loop first: its context cancel aborts an
+	// in-flight probe, and the loop holds no pump locks, so it
+	// unwinds before the pumps below are killed. (Waiting for it
+	// after waitPumps would be just as safe; stopping it here keeps
+	// a migration from racing the shutdown kills.)
+	m.stopAddressMigration()
+	// Wait for in-flight rebirths, bounded: a Load that is still
+	// spawning must not leave Close collecting no handle and
+	// returning while a rebirth spawns behind it. A rebirth that
+	// does not finish in time is left to its post-start closing
+	// check, which kills its handle instead of registering a pump.
+	if wait := m.rebirthCloseWait(); !m.waitRebirths(wait) {
+		m.logf("terminal: close: rebirth(s) still in flight after %v; proceeding with shutdown (late rebirths kill their own handle)", wait)
 	}
 	for _, s := range locals {
 		s.mu.Lock()

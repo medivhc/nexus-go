@@ -1,8 +1,10 @@
 package routing
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -50,6 +52,10 @@ import (
 //	app only (L2) -> PROCESS-NAME,<app>,<target>
 //	app+domain    -> AND,((PROCESS-NAME,<app>),(DOMAIN-SUFFIX|DOMAIN,<domain>,no-resolve)),<target>
 //	app+CIDR      -> AND,((PROCESS-NAME,<app>),(IP-CIDR,<cidr>,no-resolve)),<target>
+//	app+domain+CIDR -> two AND lines, one per selector (N1): the
+//	  engine matches a hostname against Domain and an IP literal
+//	  against CIDR (rules.go), so the two halves are alternatives,
+//	  exactly as the two separate lines a plain rule renders.
 //	direct        -> DIRECT
 //	block         -> REJECT
 //	via (socks5 upstream) -> nexus-via (a SOCKS5 proxy group at
@@ -98,7 +104,17 @@ type EntryConfig struct {
 	// the authority and fills this in before rendering.
 	InternalDNS int
 	// ExternalController is the mihomo external-controller listen
-	// address ("" disables it). Default 127.0.0.1:9090.
+	// address. "" disables it: no external-controller line is
+	// rendered, no /version probe runs, and ControllerStatus()
+	// reports nil (not configured). This is the one field where
+	// empty means "off", not "use the default" — withDefaults
+	// preserves an explicit "" instead of restoring 127.0.0.1:9090
+	// (I5-E2, m11: the old withDefaults made "" mean the default,
+	// so the controller could not be disabled through NewEntry at
+	// all, and the nil branch of ControllerStatus() was dead code).
+	// Callers that want the default pass DefaultEntryConfig(),
+	// which sets 127.0.0.1:9090; a bare EntryConfig{} disables the
+	// controller.
 	ExternalController string
 	// UpstreamSOCKS5 is the optional upstream SOCKS5 proxy used for
 	// public UDP via SOCKS5 UDP ASSOCIATE (R111) and for via rules
@@ -167,9 +183,11 @@ func (c EntryConfig) withDefaults() EntryConfig {
 	if c.InternalSOCKS != 0 {
 		d.InternalSOCKS = c.InternalSOCKS
 	}
-	if c.ExternalController != "" {
-		d.ExternalController = c.ExternalController
-	}
+	// ExternalController is the exception to "zero means default":
+	// "" disables the controller (see the field comment), so it is
+	// copied verbatim instead of defaulted. A caller that wants the
+	// default passes DefaultEntryConfig() (or sets the address).
+	d.ExternalController = c.ExternalController
 	if c.UpstreamSOCKS5 != "" {
 		d.UpstreamSOCKS5 = c.UpstreamSOCKS5
 	}
@@ -266,7 +284,9 @@ func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 		if r.App == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "  - %s\n", mihomoAppRuleLine(r, viaProxies))
+		for _, line := range mihomoAppRuleLine(r, viaProxies) {
+			fmt.Fprintf(&b, "  - %s\n", line)
+		}
 	}
 	fmt.Fprintf(&b, "  - DOMAIN-SUFFIX,internal,nexus-internal,no-resolve\n")
 	for _, r := range rules {
@@ -289,28 +309,41 @@ func renderEntryYAML(cfg EntryConfig, rules []Rule) string {
 	return b.String()
 }
 
-// mihomoAppRuleLine renders one app-scoped rule (R150 L1/L2) as a
-// mihomo rule line (see the package comment for why PROCESS-NAME +
-// AND enforce here). ValidateRule already rejects app names that
-// would break the comma/paren-delimited line format.
-func mihomoAppRuleLine(r Rule, viaProxies map[string]string) string {
+// mihomoAppRuleLine renders one app-scoped rule (R150 L1/L2) as one
+// or two mihomo rule lines (see the package comment for why
+// PROCESS-NAME + AND enforce here). ValidateRule already rejects app
+// names that would break the comma/paren-delimited line format.
+//
+// A rule with both Domain and CIDR renders TWO AND lines, one per
+// selector — the same OR the engine applies (Rule.Matches tests a
+// hostname against Domain, an IP literal against CIDR) and the same
+// two-line shape a plain (non-app) rule already renders. Rendering a
+// single line would silently drop the other half (review N1: the
+// CIDR half of an app block rule failed open in the data plane while
+// Explain/Simulate claimed it applied). Rejecting the combination in
+// ValidateRule was the alternative; it was not chosen because the
+// combination is expressible and already storable, the engine
+// semantics for it are defined, and the plain-rule render already
+// proves the two-line shape is the consistent one.
+func mihomoAppRuleLine(r Rule, viaProxies map[string]string) []string {
 	target := mihomoTarget(r, viaProxies)
 	if r.Domain == "" && r.CIDR == "" {
 		// L2: app only.
-		return fmt.Sprintf("PROCESS-NAME,%s,%s", r.App, target)
+		return []string{fmt.Sprintf("PROCESS-NAME,%s,%s", r.App, target)}
 	}
-	// L1: app AND (domain or CIDR).
-	var sel string
+	// L1: app AND (domain and/or CIDR) — one AND line per selector.
+	var lines []string
 	if r.Domain != "" {
 		kind := "DOMAIN-SUFFIX"
 		if r.Exact {
 			kind = "DOMAIN"
 		}
-		sel = fmt.Sprintf("%s,%s,no-resolve", kind, r.Domain)
-	} else {
-		sel = fmt.Sprintf("IP-CIDR,%s,no-resolve", r.CIDR)
+		lines = append(lines, fmt.Sprintf("AND,((PROCESS-NAME,%s),(%s,%s,no-resolve)),%s", r.App, kind, r.Domain, target))
 	}
-	return fmt.Sprintf("AND,((PROCESS-NAME,%s),(%s)),%s", r.App, sel, target)
+	if r.CIDR != "" {
+		lines = append(lines, fmt.Sprintf("AND,((PROCESS-NAME,%s),(IP-CIDR,%s,no-resolve)),%s", r.App, r.CIDR, target))
+	}
+	return lines
 }
 
 // mihomoTarget maps a rule action to a mihomo rule target. A device
@@ -348,10 +381,24 @@ type Entry struct {
 	started bool
 	// rules is the last rendered user rule set (R150 order).
 	rules []Rule
+	// controllerOK/controllerErr record the external-controller
+	// outcome at Start (I5-D6, M7 note): nil means no controller
+	// was configured (ExternalController == ""), true means
+	// mihomo's controller answered /version after Parse, false
+	// means it did not, with the reason in controllerErr. Like
+	// entry_ok it is start-time status — a controller that dies
+	// later is caught by doctor's live probe, not by re-reading
+	// this. It is deliberately NOT folded into entry_ok: the
+	// controller is the diagnosis API, not the unified entry
+	// (SOCKS5 + HTTP), and its bind failure must not fail Start.
+	controllerOK  *bool
+	controllerErr string
 }
 
 // NewEntry builds an Entry over engine. cfg zero values become the
-// defaults.
+// defaults, except ExternalController: "" disables the controller
+// (see the field comment). Callers that want the default controller
+// start from DefaultEntryConfig().
 func NewEntry(engine *Engine, cfg EntryConfig) *Entry {
 	cfg = cfg.withDefaults()
 	return &Entry{engine: engine, cfg: cfg}
@@ -375,6 +422,25 @@ func (en *Entry) Config() EntryConfig { return en.cfg }
 func (en *Entry) Start() error {
 	if err := en.cfg.Validate(); err != nil {
 		return err
+	}
+	// The external-controller outcome is recorded here, on every
+	// Start, even when Start itself fails: a dead controller must
+	// be visible in daemon.json, not only in the log (M7, I5-D6).
+	// Disabled ("") stays nil. A held port is recorded at once
+	// and never probed — a squatter answering /version would
+	// otherwise masquerade as our controller (the B7 squatter
+	// rule, applied to the controller). A bindable port starts
+	// as "not started" and is overwritten by the probe below
+	// once hub.Parse has run.
+	en.controllerOK, en.controllerErr = nil, ""
+	controllerHeld := false
+	if en.cfg.ExternalController != "" {
+		if held, reason := en.controllerPreflight(); held {
+			controllerHeld = true
+			en.controllerOK, en.controllerErr = boolPtr(false), reason
+		} else {
+			en.controllerOK, en.controllerErr = boolPtr(false), "external-controller not started: entry failed to start"
+		}
 	}
 	if en.engine != nil {
 		if rules, err := en.engine.Rules(); err == nil {
@@ -422,6 +488,20 @@ func (en *Entry) Start() error {
 		dnsSrv.Close()
 		return fmt.Errorf("routing: mihomo hub.Parse: %w", err)
 	}
+	// The external-controller binds asynchronously after Parse,
+	// like the entry ports — probe /version, which only mihomo's
+	// own controller answers with a version, rather than a bare
+	// TCP dial a squatter would also pass. A held port was
+	// already recorded above and is not probed. The result never
+	// fails Start: entry_ok is the SOCKS5+HTTP entry only, and
+	// the daemon keeps serving QUIC with a dead controller.
+	if en.cfg.ExternalController != "" && !controllerHeld {
+		if ok, reason := probeControllerVersion(en.cfg.ExternalController); ok {
+			en.controllerOK, en.controllerErr = boolPtr(true), ""
+		} else {
+			en.controllerOK, en.controllerErr = boolPtr(false), reason
+		}
+	}
 	// Verify the listeners hub.Parse was asked for: a port taken by
 	// another process (or any other bind failure) must surface here
 	// as a Start error, not as a daemon that claims to listen.
@@ -443,6 +523,80 @@ func (en *Entry) Start() error {
 			en.cfg.InternalSOCKS, en.cfg.MixedPort, en.cfg.HTTPPort),
 	})
 	return nil
+}
+
+// ControllerStatus reports the external-controller outcome recorded
+// at Start: nil means no controller was configured
+// (ExternalController == ""), true means mihomo's controller
+// answered /version after Parse, false means it did not (reason in
+// the second return). It is start-time status, like entry_ok — see
+// the controllerOK field. Entry_ok is untouched by this: the
+// controller is the diagnosis API, not the unified entry.
+func (en *Entry) ControllerStatus() (*bool, string) {
+	return en.controllerOK, en.controllerErr
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// controllerPreflight reports whether the configured controller port
+// is already held by another process, with the reason. It binds and
+// closes immediately, like preflightPorts (B7): the check runs while
+// the port is still ours to claim, so a held port is known before
+// hub.Parse — whose own bind failure would only appear in mihomo's
+// log. A squatter that grabs the port in the tiny window between
+// this check and Parse is NOT caught (its /version answer would
+// pass the probe) — the same accepted residual risk as B7.
+func (en *Entry) controllerPreflight() (held bool, reason string) {
+	ln, err := net.Listen("tcp", en.cfg.ExternalController)
+	if err != nil {
+		return true, fmt.Sprintf("external-controller %s already in use: %v", en.cfg.ExternalController, err)
+	}
+	ln.Close()
+	return false, ""
+}
+
+// probeControllerVersion polls the external-controller's /version
+// endpoint until it answers with a mihomo version, or the budget
+// runs out. A bare TCP dial would pass for any squatter; /version
+// with a "version" field is mihomo's own controller answering (the
+// rendered config sets no secret, so the endpoint is open).
+func probeControllerVersion(addr string) (bool, string) {
+	deadline := time.Now().Add(5 * time.Second)
+	var last string
+	for time.Now().Before(deadline) {
+		if ok, why := controllerVersionOnce(addr); ok {
+			return true, ""
+		} else {
+			last = why
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if last == "" {
+		last = "external-controller did not answer"
+	}
+	return false, fmt.Sprintf("external-controller %s: %s", addr, last)
+}
+
+func controllerVersionOnce(addr string) (bool, string) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/version")
+	if err != nil {
+		return false, fmt.Sprintf("GET /version: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Sprintf("GET /version: HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return false, fmt.Sprintf("GET /version: bad JSON: %v", err)
+	}
+	if body.Version == "" {
+		return false, "GET /version: no version in response (not mihomo's controller?)"
+	}
+	return true, ""
 }
 
 // preflightPorts tries to bind each entry port once and returns the

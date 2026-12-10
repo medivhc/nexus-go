@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,21 @@ type Question struct {
 	Answer     string   `json:"answer,omitempty"`
 	CreatedAt  int64    `json:"created_at_unix"`
 	AnsweredAt int64    `json:"answered_at_unix,omitempty"`
+	// OriginDevice names the device that asked (I5 C1, m8 push).
+	// Remote is true when this daemon only holds a notice of a
+	// question owned by another daemon: answering dials
+	// AnswerQuestion there, it never writes a local file.
+	OriginDevice string `json:"origin_device,omitempty"`
+	Remote       bool   `json:"remote,omitempty"`
+}
+
+// QuestionEvent is one push event for WatchQuestions subscribers
+// (I5 C1, m8): asked (a question was just asked here), notice (a
+// question was asked on another device), answered (it got an
+// answer, wherever the answer was given).
+type QuestionEvent struct {
+	Question Question
+	Event    string // asked | answered | notice
 }
 
 // QuestionStore holds pending questions and their waiters. The files
@@ -43,21 +59,202 @@ type Question struct {
 // and the Watch loop (1s poll) wakes the waiter. No new transport:
 // the file is the mailbox, the same pattern sessions.json already
 // uses for daemon/CLI state sharing.
+//
+// Push (I5 C1, m8): Ask also fans out to live subscribers
+// (Subscribe) and to the OnAsk hook (the daemon pushes the question
+// to roster members over the QUIC control plane); NoteRemote records
+// a question asked elsewhere and fans it out the same way. A slow
+// subscriber never blocks the asker: event delivery is non-blocking
+// and a subscriber that falls behind re-lists.
 type QuestionStore struct {
 	Dir string
+	// Device names this daemon's device; Ask stamps it on the
+	// question as OriginDevice. Empty means "unknown device".
+	Device string
 	// Logger, when non-nil, gets the ASK_HUMAN wake line (the V1
 	// push: the daemon log plus `nexus agent questions`).
 	Logger interface {
 		Printf(format string, args ...any)
 	}
+	// OnAsk, when non-nil, is called for every question Ask records
+	// (in its own goroutine — it must not block). The daemon wires
+	// the roster push here.
+	OnAsk func(q Question)
+	// OnAnswered, when non-nil, is called for every answer (same
+	// contract as OnAsk).
+	OnAnswered func(q Question)
 
-	mu      sync.Mutex
-	waiters map[string]chan string
+	mu           sync.Mutex
+	waiters      map[string]chan string
+	subs         map[*questionSub]struct{}
+	remote       map[string]Question // notices of remote questions, by id
+	seenAnswered map[string]bool     // answered events already broadcast, by id
+}
+
+type questionSub struct {
+	ch chan QuestionEvent
 }
 
 // NewQuestionStore builds a store over dir, creating it.
 func NewQuestionStore(dir string) *QuestionStore {
-	return &QuestionStore{Dir: dir, waiters: map[string]chan string{}}
+	return &QuestionStore{
+		Dir:          dir,
+		waiters:      map[string]chan string{},
+		subs:         map[*questionSub]struct{}{},
+		remote:       map[string]Question{},
+		seenAnswered: map[string]bool{},
+	}
+}
+
+// emit fans one event out to live subscribers (non-blocking: a slow
+// subscriber misses live events and re-lists instead of stalling
+// the asker). Callers hold no lock.
+func (s *QuestionStore) emit(ev QuestionEvent) {
+	s.mu.Lock()
+	subs := make([]*questionSub, 0, len(s.subs))
+	for sub := range s.subs {
+		subs = append(subs, sub)
+	}
+	s.mu.Unlock()
+	for _, sub := range subs {
+		select {
+		case sub.ch <- ev:
+		default:
+		}
+	}
+}
+
+// emitAnswered broadcasts an answered event once per question id:
+// Ask's Answer path and the Watch poll can both observe the same
+// answer, and subscribers must not see it twice.
+func (s *QuestionStore) emitAnswered(q Question) {
+	s.mu.Lock()
+	if s.seenAnswered[q.ID] {
+		s.mu.Unlock()
+		return
+	}
+	s.seenAnswered[q.ID] = true
+	s.mu.Unlock()
+	s.emit(QuestionEvent{Question: q, Event: "answered"})
+	if s.OnAnswered != nil {
+		go s.OnAnswered(q)
+	}
+}
+
+// Subscribe returns a channel that first replays every currently
+// pending question (owned as "asked", remote notices as "notice"),
+// then streams live events. Cancel unsubscribes. The channel is
+// buffered; a subscriber that does not keep up misses live events
+// (it re-lists) rather than blocking the asker.
+func (s *QuestionStore) Subscribe() (<-chan QuestionEvent, func()) {
+	sub := &questionSub{ch: make(chan QuestionEvent, 64)}
+	s.mu.Lock()
+	s.subs[sub] = struct{}{}
+	s.mu.Unlock()
+	pending, _ := s.ListAll()
+	go func() {
+		for _, q := range pending {
+			if q.Status != "pending" {
+				continue
+			}
+			ev := "asked"
+			if q.Remote {
+				ev = "notice"
+			}
+			select {
+			case sub.ch <- QuestionEvent{Question: q, Event: ev}:
+			default:
+			}
+		}
+	}()
+	cancel := func() {
+		s.mu.Lock()
+		delete(s.subs, sub)
+		s.mu.Unlock()
+	}
+	return sub.ch, cancel
+}
+
+// NoteRemote records a question asked on another device (m8 push):
+// it is kept in memory only — the question lives on the asking
+// daemon, and a restart here loses the notice (the owner re-asks,
+// or the question is still listed on the origin). The notice is
+// fanned out to live subscribers and logged like a local ask.
+func (s *QuestionStore) NoteRemote(q Question, originDevice string) error {
+	if err := ValidateQuestion(q.Kind, q.Options); err != nil {
+		return err
+	}
+	if strings.TrimSpace(q.Question) == "" {
+		return fmt.Errorf("agent: question must not be empty")
+	}
+	if q.ID == "" {
+		return fmt.Errorf("agent: remote question needs an id")
+	}
+	q.Remote = true
+	q.OriginDevice = originDevice
+	if q.Status == "" {
+		q.Status = "pending"
+	}
+	s.mu.Lock()
+	s.remote[q.ID] = q
+	s.mu.Unlock()
+	s.logf("ASK_HUMAN %s [%s] (from %s) %s", q.ID, q.Kind, originDevice, q.Question)
+	s.emit(QuestionEvent{Question: q, Event: "notice"})
+	return nil
+}
+
+// NoteAnswered marks a remote notice answered (m8 push): the
+// answer was given on this daemon and forwarded to the origin,
+// which owns the question and wakes its waiter. The notice stays
+// listed as answered, and live WatchQuestions subscribers get the
+// [answered] event — without this the answering side never saw
+// its own answer land (M2: `agent watch` printed no [answered]
+// line after a remote answer, and `agent questions` kept the
+// notice pending forever). Unknown ids and already-answered
+// notices are no-ops.
+func (s *QuestionStore) NoteAnswered(id, answer string) {
+	s.mu.Lock()
+	q, ok := s.remote[id]
+	if !ok || q.Status == "answered" {
+		s.mu.Unlock()
+		return
+	}
+	q.Status = "answered"
+	q.Answer = answer
+	q.AnsweredAt = time.Now().Unix()
+	s.remote[id] = q
+	s.mu.Unlock()
+	s.emitAnswered(q)
+}
+
+// ListAll returns owned questions (from the files) plus remote
+// notices, pending first, newest first within each group.
+func (s *QuestionStore) ListAll() ([]Question, error) {
+	owned, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	remote := make([]Question, 0, len(s.remote))
+	for _, q := range s.remote {
+		remote = append(remote, q)
+	}
+	s.mu.Unlock()
+	out := append(owned, remote...)
+	sort.Slice(out, func(i, j int) bool {
+		pi, pj := 0, 0
+		if out[i].Status != "pending" {
+			pi = 1
+		}
+		if out[j].Status != "pending" {
+			pj = 1
+		}
+		if pi != pj {
+			return pi < pj
+		}
+		return out[i].CreatedAt > out[j].CreatedAt
+	})
+	return out, nil
 }
 
 func (s *QuestionStore) logf(format string, args ...any) {
@@ -195,6 +392,7 @@ func (s *QuestionStore) Ask(ctx context.Context, taskID, question, kind string, 
 	q := Question{
 		ID: id, TaskID: taskID, Question: question, Kind: kind,
 		Options: options, Status: "pending", CreatedAt: time.Now().Unix(),
+		OriginDevice: s.Device,
 	}
 	if err := s.writeFile(q); err != nil {
 		return "", err
@@ -203,6 +401,13 @@ func (s *QuestionStore) Ask(ctx context.Context, taskID, question, kind string, 
 	// the pending question in `nexus agent questions`. The question
 	// file itself is the durable record.
 	s.logf("ASK_HUMAN %s [%s] %s", id, kind, question)
+	// Push (I5 C1, m8): live subscribers hear it at once, and the
+	// OnAsk hook pushes it to the owner's other devices. Neither
+	// blocks the asker.
+	s.emit(QuestionEvent{Question: q, Event: "asked"})
+	if s.OnAsk != nil {
+		go s.OnAsk(q)
+	}
 	wait := make(chan string, 1)
 	s.mu.Lock()
 	s.waiters[id] = wait
@@ -229,10 +434,11 @@ func (s *QuestionStore) Ask(ctx context.Context, taskID, question, kind string, 
 
 // Answer validates and records an answer, waking a waiter if one is
 // registered. Answering twice is an error: the first answer stands.
-func (s *QuestionStore) Answer(id, answer string) error {
+// It returns the normalized answer (confirm "y" -> "yes", ...).
+func (s *QuestionStore) Answer(id, answer string) (string, error) {
 	norm, err := AnswerFile(s.Dir, id, answer)
 	if err != nil {
-		return err
+		return "", err
 	}
 	s.mu.Lock()
 	if wait, ok := s.waiters[id]; ok {
@@ -242,7 +448,12 @@ func (s *QuestionStore) Answer(id, answer string) error {
 		}
 	}
 	s.mu.Unlock()
-	return nil
+	// The answered event goes to live subscribers (once per id —
+	// the Watch poll may observe the same file later).
+	if q, rerr := s.readFile(id); rerr == nil {
+		s.emitAnswered(q)
+	}
+	return norm, nil
 }
 
 // AnswerFile is the file-level answer used by both the daemon store
@@ -361,6 +572,16 @@ func (s *QuestionStore) pollOnce() {
 			default:
 			}
 			delete(s.waiters, q.ID)
+		}
+		// An answer written by another process (the CLI file path)
+		// still reaches live subscribers — once per id.
+		if !s.seenAnswered[q.ID] {
+			s.seenAnswered[q.ID] = true
+			qq := q
+			go s.emit(QuestionEvent{Question: qq, Event: "answered"})
+			if s.OnAnswered != nil {
+				go s.OnAnswered(qq)
+			}
 		}
 	}
 }

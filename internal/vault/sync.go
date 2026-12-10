@@ -30,13 +30,14 @@ import (
 //     re-fires), and the syncer backs off per peer (exponential
 //     cooldown, capped — the circuit breaker) instead of hot
 //     retrying a failing dial.
-//   - Pull: SyncOnce lists each peer's secrets and fetches the names
-//     missing locally. A name already present locally is never
-//     overwritten by a pull (first-writer-wins per device): without
-//     versions in the frozen proto there is no safe way to decide
-//     which of two concurrent same-name writes is newer, so V1
-//     assumes one writer at a time for a given name and documents
-//     the limit here instead of guessing.
+//   - Pull: SyncOnce lists each peer's secrets and fetches the ones
+//     that are missing locally or newer than the local copy: the
+//     fetched version decides (remote wins only when strictly
+//     newer; a legacy version-0 value never overwrites a versioned
+//     local one). A name already present locally at an equal or
+//     newer version is never overwritten by a pull. Before versions
+//     (I5-E1) the pull was first-writer-wins per device, which left
+//     a node that missed a push holding a stale value forever.
 //   - Periodic: Run pulls on start, every Interval, and on Trigger
 //     (roster change, manager connection). The 5-minute cadence is
 //     the same basis as the roster syncer's: secrets change rarely,
@@ -48,19 +49,34 @@ const VaultSyncInterval = 5 * time.Minute
 
 // pullPeerTimeout bounds one peer's pull (dial + ListSecrets + the
 // GetSecrets that follow) and pushPeerTimeout one peer's push.
+// pushPeerTimeout is 10s (I5-D2, M-1; was 30s): the dial fans out
+// across the peer's addresses in parallel and a healthy handshake
+// completes in ~1s even to the far node (~330ms RTT), so 10s is
+// generous for a live peer — and a dead peer used to stall the whole
+// serial round for the full 30s, dragging every other peer's push
+// behind it (A4: one slow peer held the echo at 10 rounds/minute).
+// The daemon's OnPut context (30s) is the outer bound on a retry
+// call; the per-peer breaker still opens on failure.
 const (
 	pullPeerTimeout = 30 * time.Second
-	pushPeerTimeout = 30 * time.Second
+	pushPeerTimeout = 10 * time.Second
 )
 
 // RemoteVault is one peer's VaultService as the syncer sees it: the
 // same three methods, reached over that peer's control plane (QUIC
 // 0x01 control stream, control.DialPeer in production). The daemon
 // wires it; tests inject a fake.
+//
+// Versioned (I5-E1): GetSecret returns the stored version with the
+// value, and PutSecret carries the version the value was stored
+// under — the receiver adopts it only when newer. A version-0 value
+// is a legacy entry; the sender stamps its own PeerID as the origin
+// (see PushSecret) so the receiver can still order it against
+// other legacy writes.
 type RemoteVault interface {
 	ListSecrets(ctx context.Context) ([]string, error)
-	GetSecret(ctx context.Context, name string) ([]byte, error)
-	PutSecret(ctx context.Context, name string, secret []byte) error
+	GetSecret(ctx context.Context, name string) ([]byte, Version, error)
+	PutSecret(ctx context.Context, name string, secret []byte, ver Version) error
 }
 
 // Syncer pulls secrets from roster peers and pushes local puts to them.
@@ -271,7 +287,13 @@ func (s *Syncer) syncOnce(ctx context.Context) (int, error) {
 	return pulled, nil
 }
 
-// pullFromPeer fetches the names this device lacks from one peer.
+// pullFromPeer fetches the names this device lacks — or holds at an
+// older version — from one peer. The fetched version decides: a
+// remote value is adopted only when its version is strictly newer
+// than the local one (or the name is missing locally). A legacy
+// version-0 value never overwrites a versioned local copy, and a
+// local value at an equal version is never overwritten (same write
+// event, same value).
 func (s *Syncer) pullFromPeer(ctx context.Context, dev core.Device) (int, error) {
 	pctx, cancel := context.WithTimeout(ctx, pullPeerTimeout)
 	defer cancel()
@@ -294,19 +316,29 @@ func (s *Syncer) pullFromPeer(ctx context.Context, dev core.Device) (int, error)
 	}
 	var pulled int
 	for _, name := range names {
-		if have[name] {
-			continue
-		}
-		secret, err := remote.GetSecret(pctx, name)
+		secret, ver, err := remote.GetSecret(pctx, name)
 		if err != nil {
 			s.logf("vault sync: get %q from %s failed: %v", name, dev.Name, err)
 			continue
 		}
-		if err := s.Vault.Put(pctx, name, secret); err != nil {
+		if have[name] {
+			localVer, err := s.Vault.Version(pctx, name)
+			if err != nil {
+				s.logf("vault sync: version %q failed: %v", name, err)
+				continue
+			}
+			if ver.Compare(localVer) <= 0 {
+				continue
+			}
+		}
+		changed, err := s.Vault.PutVersioned(pctx, name, secret, ver)
+		if err != nil {
 			s.logf("vault sync: store %q from %s failed: %v", name, dev.Name, err)
 			continue
 		}
-		pulled++
+		if changed {
+			pulled++
+		}
 	}
 	return pulled, nil
 }
@@ -326,49 +358,83 @@ func (s *Syncer) pullFromPeer(ctx context.Context, dev core.Device) (int, error)
 // instead of reporting a success that pushed nothing. Use
 // PushSecretWithRetry for the bounded retry loop; a single PushSecret
 // is one round only.
+//
+// Concurrency (I5-D2, M-1): peers are pushed concurrently, not in a
+// serial loop — one slow or dead peer used to stall the whole round
+// behind its own dial timeout, delaying the push to healthy peers
+// (and, in the echo, throttling the storm instead of bounding it).
+// Each peer still gets its own timeout and its own breaker state;
+// the round's wall time is the slowest peer's, not the sum.
 func (s *Syncer) PushSecret(ctx context.Context, name string) error {
 	if s.DialPeer == nil {
 		return fmt.Errorf("vault sync: no DialPeer configured (daemon wiring)")
 	}
-	secret, err := s.Vault.Get(ctx, name)
+	// Versioned (I5-E1): the push carries the version the value was
+	// stored under, so the receiver can refuse a stale echo. A
+	// legacy entry has the zero version; the push stamps the
+	// sender's own PeerID as its origin (counter stays 0) so the
+	// receiver can still order it against other legacy writes —
+	// the version travels with the value, never re-assigned by a
+	// forwarder, except for this zero-origin stamp.
+	secret, ver, err := s.Vault.GetVersioned(ctx, name)
 	if err != nil {
 		return fmt.Errorf("vault sync: push %q: %w", name, err)
+	}
+	if ver.Origin == (core.PeerID{}) {
+		ver.Origin = s.Self
 	}
 	roster, err := s.Store.Roster()
 	if err != nil {
 		return fmt.Errorf("vault sync: cannot read roster: %w", err)
 	}
-	var failed, pushed, skipped int
+	var targets []core.Device
 	for _, dev := range roster {
 		if dev.PeerID == s.Self || len(dev.Addrs) == 0 {
 			continue
 		}
+		targets = append(targets, dev)
+	}
+	var mu sync.Mutex
+	var failed, pushed, skipped int
+	var wg sync.WaitGroup
+	for _, dev := range targets {
+		dev := dev
 		if inCooldown, nextTry := s.inPushCooldown(dev.PeerID); inCooldown {
 			skipped++
 			s.logf("vault sync: push %q to %s skipped (backoff until %s)", name, dev.Name, nextTry.Format(time.RFC3339))
 			continue
 		}
-		pctx, cancel := context.WithTimeout(ctx, pushPeerTimeout)
-		remote, closeFn, err := s.DialPeer(pctx, dev.PeerID, dev.Addrs)
-		if err != nil {
-			cancel()
-			failed++
-			s.recordPushFailure(dev.PeerID)
-			s.logf("vault sync: push %q to %s failed (dial) [dial:%s]: %v", name, dev.Name, relay.ClassifyDialError(err), err)
-			continue
-		}
-		err = remote.PutSecret(pctx, name, secret)
-		closeFn()
-		cancel()
-		if err != nil {
-			failed++
-			s.recordPushFailure(dev.PeerID)
-			s.logf("vault sync: push %q to %s failed: %v", name, dev.Name, err)
-			continue
-		}
-		s.resetPushState(dev.PeerID)
-		pushed++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, pushPeerTimeout)
+			defer cancel()
+			remote, closeFn, err := s.DialPeer(pctx, dev.PeerID, dev.Addrs)
+			if err != nil {
+				mu.Lock()
+				failed++
+				mu.Unlock()
+				s.recordPushFailure(dev.PeerID)
+				s.logf("vault sync: push %q to %s failed (dial) [dial:%s]: %v", name, dev.Name, relay.ClassifyDialError(err), err)
+				return
+			}
+			err = remote.PutSecret(pctx, name, secret, ver)
+			closeFn()
+			if err != nil {
+				mu.Lock()
+				failed++
+				mu.Unlock()
+				s.recordPushFailure(dev.PeerID)
+				s.logf("vault sync: push %q to %s failed: %v", name, dev.Name, err)
+				return
+			}
+			s.resetPushState(dev.PeerID)
+			mu.Lock()
+			pushed++
+			mu.Unlock()
+		}()
 	}
+	wg.Wait()
 	if failed > 0 {
 		return fmt.Errorf("vault sync: push %q reached %d peer(s), %d failed", name, pushed, failed)
 	}

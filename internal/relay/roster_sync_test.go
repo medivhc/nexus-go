@@ -1176,3 +1176,104 @@ func TestParsePullResponseAcceptsUnsigned(t *testing.T) {
 		t.Fatal("unsigned pull not reported as unsigned")
 	}
 }
+
+// TestDeviceProtoRoundTripKeepsMachineID (I5 fix waveC, B2): the
+// roster-sync/join wire encoding must carry machine_id —
+// deviceToProto dropped it, so every roster pull/join response
+// lost the member's machine id, the member's local store stayed
+// "", and maybeAnnounce never converged (re-announcing every
+// second). deviceFromProto already reads the field; the ListDevices
+// RPC path (node_service deviceToProto) already writes it.
+func TestDeviceProtoRoundTripKeepsMachineID(t *testing.T) {
+	dev := core.Device{
+		PeerID: testPeerID(t, 9), Name: "member", Version: Version,
+		Addrs:    []netip.AddrPort{mustAddr("127.0.0.1:14509")},
+		LastSeen: time.Now(), Online: true,
+		MachineID: "4901e501deadbeef",
+	}
+	back, err := deviceFromProto(deviceToProto(dev))
+	if err != nil {
+		t.Fatalf("deviceFromProto: %v", err)
+	}
+	if back.MachineID != "4901e501deadbeef" {
+		t.Fatalf("round-trip MachineID = %q, want 4901e501deadbeef (dropped by deviceToProto)", back.MachineID)
+	}
+}
+
+// TestPullResponseKeepsMachineID (I5 fix waveC, B2): a well-formed
+// pull response whose roster entries carry machine_id must parse
+// with the ids intact — the member applies the pulled roster to
+// its local store, and that is where `devices` reads MACHINE from.
+func TestPullResponseKeepsMachineID(t *testing.T) {
+	self := testPeerID(t, 1)
+	manager := testPeerID(t, 2)
+	selfDev := core.Device{PeerID: self, Name: "member", Version: Version, LastSeen: time.Now(), Online: true, MachineID: "4901e501deadbeef"}
+	otherDev := core.Device{PeerID: testPeerID(t, 3), Name: "other", Version: Version, LastSeen: time.Now(), Online: true, MachineID: "6f9b28a1cafe0001"}
+	resp := &nexusv1.JoinResponse{
+		Self:          deviceToProto(selfDev),
+		RootPublicKey: make([]byte, 32),
+		Roster:        []*nexusv1.Device{deviceToProto(selfDev), deviceToProto(otherDev)},
+		RosterVersion: 1,
+	}
+	respBytes, err := proto.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	var lenBuf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(lenBuf[:], uint64(len(respBytes)))
+	body.Write(lenBuf[:n])
+	body.Write(respBytes)
+	n = binary.PutUvarint(lenBuf[:], 0)
+	body.Write(lenBuf[:n])
+	fetch, err := parsePullResponse(body.Bytes(), self, manager)
+	if err != nil {
+		t.Fatalf("parsePullResponse: %v", err)
+	}
+	if len(fetch.Entry.Roster) != 2 {
+		t.Fatalf("roster size = %d, want 2", len(fetch.Entry.Roster))
+	}
+	for _, want := range []string{"4901e501deadbeef", "6f9b28a1cafe0001"} {
+		found := false
+		for _, d := range fetch.Entry.Roster {
+			if d.MachineID == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("pulled roster has no entry with MachineID %q (roster: %+v)", want, fetch.Entry.Roster)
+		}
+	}
+}
+
+// TestSyncerSetAdvertiseAddrs (I5-D2, M-1): the daemon's periodic
+// address refresh replaces the announce set only when it changed
+// (order-insensitive), so a vanished interface address is picked up
+// without churning the roster on every tick.
+func TestSyncerSetAdvertiseAddrs(t *testing.T) {
+	s := &Syncer{}
+	a := []netip.AddrPort{
+		netip.MustParseAddrPort("10.144.144.4:15452"),
+		netip.MustParseAddrPort("192.168.1.5:15452"),
+	}
+	if changed := s.SetAdvertiseAddrs(a); !changed {
+		t.Fatal("SetAdvertiseAddrs(first set) = false, want true")
+	}
+	// Same set, different order: no change.
+	b := []netip.AddrPort{
+		netip.MustParseAddrPort("192.168.1.5:15452"),
+		netip.MustParseAddrPort("10.144.144.4:15452"),
+	}
+	if changed := s.SetAdvertiseAddrs(b); changed {
+		t.Fatal("SetAdvertiseAddrs(reordered set) = true, want false")
+	}
+	// One address vanished (DHCP change): changed, and the snapshot
+	// reflects it.
+	c := []netip.AddrPort{netip.MustParseAddrPort("10.144.144.4:15452")}
+	if changed := s.SetAdvertiseAddrs(c); !changed {
+		t.Fatal("SetAdvertiseAddrs(pruned set) = false, want true")
+	}
+	if got := s.advertiseAddrs(); !addrsEqual(got, c) {
+		t.Fatalf("advertiseAddrs() = %v, want %v", got, c)
+	}
+}

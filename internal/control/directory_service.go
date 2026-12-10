@@ -40,6 +40,7 @@ func serviceToProto(s core.Service) *nexusv1.Service {
 		Proto:  s.Proto,
 		Port:   int32(s.Port),
 		Health: health,
+		Group:  s.Group,
 	}
 }
 
@@ -63,6 +64,7 @@ func serviceFromProto(s *nexusv1.Service) core.Service {
 		Proto:  s.GetProto(),
 		Port:   int(s.GetPort()),
 		Health: health,
+		Group:  s.GetGroup(),
 	}
 }
 

@@ -7,7 +7,12 @@ import (
 	"sort"
 )
 
-const version = "0.1.0"
+// version is the binary version, overridable at build time with
+// -ldflags "-X main.version=<ver>". The upgrade flow (R67) builds
+// the target binary with its version baked in this way and verifies
+// the staged binary by running `<staged> version` before swapping
+// it in, so this must stay a var, not a const.
+var version = "0.1.0"
 
 // Command is a CLI subcommand. Modules register their commands from their
 // own files (e.g. cmd/nexus/doctor.go) via init functions; main.go itself

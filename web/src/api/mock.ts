@@ -21,17 +21,30 @@ import {
   Service,
 } from "../gen/nexus/v1/common_pb.js";
 import { CheckEvent } from "../gen/nexus/v1/doctor_pb.js";
+import { QuestionInfo } from "../gen/nexus/v1/agent_pb.js";
+import {
+  DesktopServer,
+  ResolveShareResponse,
+  Share,
+  ShareFileEntry,
+} from "../gen/nexus/v1/share_pb.js";
 import {
   ListPathsResponse,
   RelayStatus,
   Rule,
   RuleAction,
 } from "../gen/nexus/v1/routing_pb.js";
+import { TerminalSession } from "../gen/nexus/v1/terminal_pb.js";
 import type {
   Api,
   DoctorReport,
   InviteResult,
+  NetworkInfo,
+  PasskeyInfo,
   RouteExplanation,
+  TerminalAttach,
+  TerminalCallbacks,
+  WebSessionInfo,
 } from "./types.js";
 
 function peerId(seed: string): Uint8Array<ArrayBuffer> {
@@ -74,6 +87,7 @@ function service(
   proto: string,
   port: number,
   health: Health,
+  group = "",
 ): Service {
   return new Service({
     name: `${name}.${deviceName.toLowerCase()}.internal`,
@@ -81,6 +95,7 @@ function service(
     proto,
     port,
     health,
+    group,
   });
 }
 
@@ -154,8 +169,8 @@ const DEFAULT_DEVICES: Device[] = [
 ];
 
 const DEFAULT_SERVICES: Service[] = [
-  service("code-server", "xc-pc-linux", "http", 8443, Health.OK),
-  service("PostgreSQL", "xc-pc-linux", "tcp", 5432, Health.OK),
+  service("code-server", "xc-pc-linux", "http", 8443, Health.OK, "dev-stack"),
+  service("PostgreSQL", "xc-pc-linux", "tcp", 5432, Health.OK, "dev-stack"),
   service("ollama", "xc-pc-linux", "tcp", 11434, Health.UNKNOWN),
   service("Immich 相册", "NU-SH-1217", "http", 2283, Health.OK),
   service("jellyfin", "NU-SH-1217", "http", 8096, Health.OK),
@@ -634,5 +649,333 @@ export class MockApi implements Api {
           ? "暂无诊断报告"
           : `${passed} 项通过、${warned} 项提示、${failed} 项失败`,
     };
+  }
+
+  // --- Web node (I5-C2, mock) ---
+  // The mock terminal is a canned shell: it prints a banner, echoes
+  // each line back as the command's "output", and never touches a
+  // real daemon. Sessions live only in this page's memory, like the
+  // real ones live in the daemon.
+
+  private mockSessions = new Map<
+    string,
+    { device: string; command: string; createdAtUnix: number }
+  >();
+  private mockSessionSeq = 0;
+  private mockPasskeys: PasskeyInfo[] = [
+    {
+      id: "mock-passkey-1",
+      name: "MacBook Pro 触控 ID",
+      alg: -7,
+      signCount: 12,
+      createdUnix: BigInt(Math.floor(Date.now() / 1000) - 86400 * 30),
+    },
+  ];
+
+  async openSession(device: string, command: string): Promise<string> {
+    await this.lag();
+    this.mockSessionSeq += 1;
+    const id = `mock-session-${this.mockSessionSeq}`;
+    this.mockSessions.set(id, {
+      device,
+      command,
+      createdAtUnix: Math.floor(Date.now() / 1000),
+    });
+    return id;
+  }
+
+  async closeSession(sessionId: string, _kill: boolean): Promise<void> {
+    await this.lag();
+    this.mockSessions.delete(sessionId);
+  }
+
+  async listSessions(): Promise<TerminalSession[]> {
+    await this.lag();
+    return [...this.mockSessions.entries()].map(
+      ([sessionId, s]) =>
+        new TerminalSession({
+          sessionId,
+          device: s.device,
+          command: s.command || "shell",
+          state: "detached",
+          cols: 120,
+          rows: 30,
+          createdAtUnix: BigInt(s.createdAtUnix),
+        }),
+    );
+  }
+
+  attachSession(
+    sessionId: string,
+    cb: TerminalCallbacks,
+  ): TerminalAttach {
+    const enc = new TextEncoder();
+    const info = this.mockSessions.get(sessionId);
+    let closed = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const emit = (text: string, delay: number) => {
+      timers.push(
+        setTimeout(() => {
+          if (!closed) cb.onData(enc.encode(text), "stdout");
+        }, delay),
+      );
+    };
+    emit(
+      `Nexus Go 网页终端（Mock 演示）\r\n会话 ${sessionId} · ${info?.device ?? "?"} · ${info?.command || "shell"}\r\n$ `,
+      150,
+    );
+    return {
+      send: (data: Uint8Array<ArrayBuffer>) => {
+        if (closed) return;
+        const text = new TextDecoder().decode(data).replace(/\r?\n$/, "");
+        if (!text) return;
+        emit(`${text}\r\n（mock：命令未真实执行，仅回显）\r\n$ `, 120);
+      },
+      resize: () => {},
+      close: () => {
+        closed = true;
+        for (const t of timers) clearTimeout(t);
+      },
+    };
+  }
+
+  async webSession(): Promise<WebSessionInfo | null> {
+    await this.lag();
+    // Mock mode is the design-screen demo: it pretends a browser
+    // session is live so the Browser page renders its logged-in
+    // state. There is no real daemon behind it.
+    return {
+      valid: true,
+      via: "mock",
+      createdUnix: BigInt(Math.floor(Date.now() / 1000) - 3600),
+      expiresUnix: BigInt(Math.floor(Date.now() / 1000) + 11 * 3600),
+    };
+  }
+
+  async revokeWebSession(): Promise<void> {
+    await this.lag();
+  }
+
+  async listPasskeys(): Promise<PasskeyInfo[]> {
+    await this.lag();
+    return [...this.mockPasskeys];
+  }
+
+  async registerPasskey(label: string): Promise<PasskeyInfo> {
+    await this.lag();
+    const info: PasskeyInfo = {
+      id: `mock-passkey-${Date.now()}`,
+      name: label || "通行密钥",
+      alg: -7,
+      signCount: 0,
+      createdUnix: BigInt(Math.floor(Date.now() / 1000)),
+    };
+    this.mockPasskeys.push(info);
+    return info;
+  }
+
+  async revokePasskey(id: string): Promise<void> {
+    await this.lag();
+    this.mockPasskeys = this.mockPasskeys.filter((p) => p.id !== id);
+  }
+
+  async loginWithPasskey(): Promise<WebSessionInfo> {
+    await this.lag();
+    const s = await this.webSession();
+    if (!s) throw new Error("mock 会话不可用");
+    return s;
+  }
+
+  async networkInfo(): Promise<NetworkInfo> {
+    await this.lag();
+    return {
+      version: "0.1.0",
+      startedAtUnix: BigInt(Math.floor(Date.now() / 1000) - 7200),
+      listenAddr: "127.0.0.1:4433",
+      controlAddr: "127.0.0.1:45061",
+      entryOk: true,
+      entryError: "",
+      controllerOk: true,
+      controllerError: "",
+      controllerAddr: "127.0.0.1:9090",
+      socks5Port: 1080,
+      httpPort: 8080,
+      internalPort: 18081,
+      upstreamSocks5: "",
+      tunName: "",
+      tunAddr: "",
+      tunOk: null,
+      tunError: "TUN 未启用（mock 演示）",
+    };
+  }
+
+  serviceProxyUrl(_name: string, _path = "/"): string | null {
+    // Mock mode has no daemon to proxy through: the Services page
+    // falls back to copying the .internal address.
+    return null;
+  }
+
+  loopbackToken(): string | undefined {
+    // Mock mode has no loopback token: owner desktop correctly
+    // reports "缺少凭证" instead of opening a viewer that cannot
+    // connect.
+    return undefined;
+  }
+  // ask_human push + shares (I5 C1): canned mock data in the same
+  // shape as the live API, so the new pages render in mock mode.
+  // watchQuestions replays the one pending question and then ends
+  // (the mock has no second daemon to push from).
+  async listQuestions() {
+    await this.lag();
+    if (this.empty) return [];
+    return [
+      new QuestionInfo({
+        id: "q-demo-1",
+        taskId: "task-demo-1",
+        question: "是否把这次构建部署到测试节点？",
+        kind: "single",
+        options: ["yes", "no"],
+        status: "pending",
+        createdAtUnix: BigInt(Math.floor(Date.now() / 1000) - 120),
+        originDevice: "",
+        remote: false,
+      }),
+    ];
+  }
+
+  async watchQuestions(
+    onEvent: (event: string, question: QuestionInfo) => void,
+  ): Promise<void> {
+    const qs = await this.listQuestions();
+    for (const q of qs) {
+      await sleep(300);
+      onEvent(q.remote ? "notice" : "asked", q);
+    }
+  }
+
+  async answerQuestion(id: string, answer: string, _device = "") {
+    await this.lag();
+    if (id !== "q-demo-1") {
+      throw new ConnectError(`未知问题 ${id}`, Code.NotFound);
+    }
+    if (!["yes", "no"].includes(answer)) {
+      throw new ConnectError(`答案必须是 yes 或 no`, Code.InvalidArgument);
+    }
+    return answer;
+  }
+
+  async createShare(
+    kind: string,
+    target: string,
+    ttlSeconds: bigint,
+    maxUses: bigint,
+    readWrite: boolean,
+  ) {
+    await this.lag();
+    const share = new Share({
+      id: "sh-demo-1",
+      kind,
+      target,
+      device: "xc-pc-linux",
+      ttlSeconds,
+      maxUses,
+      uses: 0n,
+      readOnly: !readWrite,
+      createdAtUnix: BigInt(Math.floor(Date.now() / 1000)),
+      expiresAtUnix:
+        ttlSeconds > 0n
+          ? BigInt(Math.floor(Date.now() / 1000)) + ttlSeconds
+          : 0n,
+      status: "active",
+    });
+    return { share, token: "sh_demo00000000000000000000000000" };
+  }
+
+  async listShares() {
+    await this.lag();
+    if (this.empty) return [];
+    return [
+      new Share({
+        id: "sh-demo-1",
+        kind: "tcp",
+        target: "vnc",
+        device: "xc-pc-linux",
+        ttlSeconds: 3600n,
+        maxUses: 5n,
+        uses: 2n,
+        readOnly: true,
+        createdAtUnix: BigInt(Math.floor(Date.now() / 1000) - 600),
+        expiresAtUnix: BigInt(Math.floor(Date.now() / 1000) + 3000),
+        status: "active",
+      }),
+    ];
+  }
+
+  async revokeShare(id: string) {
+    await this.lag();
+    if (id !== "sh-demo-1") {
+      throw new ConnectError(`未知分享 ${id}`, Code.NotFound);
+    }
+  }
+
+  async resolveShare(token: string) {
+    await this.lag();
+    if (!token.startsWith("sh_")) {
+      throw new ConnectError("分享不存在或已失效", Code.NotFound);
+    }
+    return new ResolveShareResponse({
+      share: new Share({
+        id: "sh-demo-1",
+        kind: "tcp",
+        target: "vnc",
+        device: "xc-pc-linux",
+        ttlSeconds: 3600n,
+        maxUses: 5n,
+        uses: 2n,
+        readOnly: true,
+        createdAtUnix: BigInt(Math.floor(Date.now() / 1000) - 600),
+        expiresAtUnix: BigInt(Math.floor(Date.now() / 1000) + 3000),
+        status: "active",
+      }),
+      originDevice: "xc-pc-linux",
+      browserPath: `/#/share/${token}`,
+      connectCommand: `nexus connect --share ${token}`,
+      nativeHint:
+        "VNC，只读：用浏览器打开，或先转发再用 VNC 客户端连接。",
+    });
+  }
+
+  async discoverDesktop() {
+    await this.lag();
+    if (this.empty) return [];
+    return [
+      new DesktopServer({
+        kind: "vnc",
+        port: 5900,
+        banner: "RFB 003.008",
+        published: true,
+        serviceName: "vnc.xc-pc-linux.internal",
+      }),
+    ];
+  }
+
+  async listShareFiles(token: string, relPath: string) {
+    await this.lag();
+    if (!token.startsWith("sh_")) {
+      throw new ConnectError("分享不存在或已失效", Code.NotFound);
+    }
+    if (relPath !== "") return [];
+    return [
+      new ShareFileEntry({
+        name: "README.md",
+        isDir: false,
+        size: 128n,
+      }),
+      new ShareFileEntry({
+        name: "docs",
+        isDir: true,
+        size: 0n,
+      }),
+    ];
   }
 }

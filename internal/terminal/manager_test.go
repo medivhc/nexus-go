@@ -403,7 +403,12 @@ func TestCloseSessionHangup(t *testing.T) {
 		t.Fatal(err)
 	}
 	has58 := func() bool {
-		out, _ := exec.Command("pgrep", "-f", "[s]leep 58").Output()
+		// Anchored: the wrapper `sh -c '...; sleep 58'` forks the
+		// sleep, and the wrapper's own cmdline also contains
+		// "sleep 58" — an unanchored match fires as soon as sh
+		// starts, before the real sleep exists. The readiness
+		// check must wait for the sleep itself.
+		out, _ := exec.Command("pgrep", "-f", "^sleep 58").Output()
 		return len(out) > 0
 	}
 	waitFor(t, 10*time.Second, has58)
@@ -426,7 +431,11 @@ func TestCloseSessionHangup(t *testing.T) {
 		t.Fatal(err)
 	}
 	has57 := func() bool {
-		out, _ := exec.Command("pgrep", "-f", "[s]leep 57").Output()
+		// Anchored, same reason as has58: an unanchored match fires
+		// on the wrapper sh before it runs `trap "" HUP`, so the
+		// hangup can kill sh before the trap is set and the sleep
+		// never spawns — the exact NU run-3 failure (0.58s).
+		out, _ := exec.Command("pgrep", "-f", "^sleep 57").Output()
 		return len(out) > 0
 	}
 	waitFor(t, 10*time.Second, has57)
@@ -507,6 +516,19 @@ func TestJournalReplaysAfterCrash(t *testing.T) {
 	if err := m2.Load(); err != nil {
 		t.Fatal(err)
 	}
+	// Load's rebirth is async: Close now waits for in-flight
+	// rebirths (bounded, I5-E2 m6), so closing m2 here no longer
+	// returns while the rebirth is still spawning. The wait below
+	// stays as a promptness aid — it lets the test assert on the
+	// rebirth's outcome without paying Close's whole wait budget
+	// when the spawn is slow.
+	waitFor(t, 10*time.Second, func() bool {
+		m2.mu.Lock()
+		n := m2.pumpCount
+		m2.mu.Unlock()
+		s := sessionByID(m2, id)
+		return n > 0 || (s != nil && s.isDead())
+	})
 	found := false
 	for _, rec := range m2.List() {
 		if rec.ID != id {

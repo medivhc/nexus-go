@@ -97,6 +97,21 @@ export class Device extends Message<Device> {
    */
   online = false;
 
+  /**
+   * machine_id is the stable per-machine identifier (R148, I5 wave
+   * C3): /etc/machine-id on Linux, the MachineGuid on Windows, the
+   * platform UUID on macOS. Two roster entries with the same
+   * machine_id are nodes on the same physical/virtual machine.
+   * Empty on entries admitted by an older binary (unknown machine).
+   * It is a display grouping hint, not a security claim: like
+   * last_seen_unix it is NOT covered by the root roster signature
+   * (DeviceSigningBytes), but the manager only ever writes the value
+   * the device itself signed in its self-announce (op 0x0A).
+   *
+   * @generated from field: string machine_id = 8;
+   */
+  machineId = "";
+
   constructor(data?: PartialMessage<Device>) {
     super();
     proto3.util.initPartial(data, this);
@@ -112,6 +127,7 @@ export class Device extends Message<Device> {
     { no: 5, name: "version", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 6, name: "last_seen_unix", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
     { no: 7, name: "online", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 8, name: "machine_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Device {
@@ -166,6 +182,17 @@ export class Service extends Message<Service> {
    */
   health = Health.UNSPECIFIED;
 
+  /**
+   * group is the R159 port-group label (I5-C2b): services published
+   * with the same group belong to one multi-port group (e.g. a
+   * dev-stack's http + api + db ports), listed and revoked together.
+   * Empty means ungrouped. It is a publish attribute, not a
+   * permission: a group grants nothing by itself.
+   *
+   * @generated from field: string group = 6;
+   */
+  group = "";
+
   constructor(data?: PartialMessage<Service>) {
     super();
     proto3.util.initPartial(data, this);
@@ -179,6 +206,7 @@ export class Service extends Message<Service> {
     { no: 3, name: "proto", kind: "scalar", T: 9 /* ScalarType.STRING */ },
     { no: 4, name: "port", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
     { no: 5, name: "health", kind: "enum", T: proto3.getEnumType(Health) },
+    { no: 6, name: "group", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Service {

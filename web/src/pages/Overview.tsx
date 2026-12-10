@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Device, Path, Service } from "../gen/nexus/v1/common_pb.js";
+import type { QuestionInfo } from "../gen/nexus/v1/agent_pb.js";
 import { useApi } from "../api/context.js";
 import {
   CardTitle,
@@ -8,8 +9,11 @@ import {
   ErrorBox,
   GlassCard,
   GhostButton,
+  PrimaryButton,
   Spinner,
   StatusDot,
+  errMsg,
+  inputClass,
   useLoad,
 } from "../components/ui.js";
 import {
@@ -104,6 +108,128 @@ function Topology({
         );
       })}
     </svg>
+  );
+}
+
+// QuestionsCard: pending ask_human questions (R139, I5 C1, m8
+// push). The list loads once, then the WatchQuestions stream
+// pushes each new question, notice, and answer live — the console
+// never polls. A remote notice (from another device) is answered
+// on its origin device; the answer still lands where the waiter
+// is listening. A question is data only, never an authorization.
+function QuestionsCard() {
+  const { api } = useApi();
+  const [questions, setQuestions] = useState<QuestionInfo[]>([]);
+  const [streamError, setStreamError] = useState("");
+  const [textAnswer, setTextAnswer] = useState<Record<string, string>>({});
+  const [answering, setAnswering] = useState<string | null>(null);
+  const [answerError, setAnswerError] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .listQuestions()
+      .then((qs) => {
+        if (alive) setQuestions(qs.filter((q) => q.status === "pending"));
+      })
+      .catch((e: unknown) => {
+        if (alive) setStreamError(errMsg(e));
+      });
+    api
+      .watchQuestions((event, q) => {
+        if (!alive) return;
+        setQuestions((prev) => {
+          if (event === "answered") return prev.filter((x) => x.id !== q.id);
+          if (prev.some((x) => x.id === q.id)) return prev;
+          return [...prev, q];
+        });
+      })
+      .catch((e: unknown) => {
+        if (alive) setStreamError(`问题推送断开：${errMsg(e)}（刷新页面重连）`);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api]);
+
+  const answer = async (q: QuestionInfo, value: string) => {
+    setAnswering(q.id);
+    setAnswerError("");
+    try {
+      await api.answerQuestion(q.id, value, q.remote ? q.originDevice : "");
+      setQuestions((prev) => prev.filter((x) => x.id !== q.id));
+    } catch (e) {
+      setAnswerError(errMsg(e));
+    } finally {
+      setAnswering(null);
+    }
+  };
+
+  return (
+    <GlassCard>
+      <CardTitle right={<Chip tone={questions.length > 0 ? "amber" : "green"}>
+        {questions.length > 0 ? `${questions.length} 个待回答` : "无待回答"}
+      </Chip>}>
+        待回答的问题
+        <span className="block text-xs font-normal text-slate-400">
+          代理向主人提问（ask_human）——实时推送，收到即显示
+        </span>
+      </CardTitle>
+      <div className="px-5 pb-4">
+        {streamError && <p className="mb-2 text-sm text-amber-300">{streamError}</p>}
+        {answerError && <p className="mb-2 text-sm text-red-300">回答失败：{answerError}</p>}
+        {questions.length === 0 ? (
+          <EmptyState text="暂无待回答的问题" />
+        ) : (
+          <ul className="divide-y divide-white/5">
+            {questions.map((q) => (
+              <li key={q.id} className="py-3">
+                <p className="text-[15px] text-slate-100">{q.question}</p>
+                <p className="mt-1 font-mono text-xs text-slate-500">
+                  {q.id} · {q.kind}
+                  {q.taskId ? ` · ${q.taskId}` : ""}
+                  {q.remote ? ` · 来自 ${q.originDevice}` : ""}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {q.options.length > 0 ? (
+                    q.options.map((opt) => (
+                      <button
+                        key={opt}
+                        className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm text-slate-200 hover:bg-white/10 disabled:opacity-50"
+                        disabled={answering === q.id}
+                        onClick={() => answer(q, opt)}
+                      >
+                        {opt}
+                      </button>
+                    ))
+                  ) : (
+                    <>
+                      <input
+                        className={`${inputClass} w-64`}
+                        value={textAnswer[q.id] ?? ""}
+                        onChange={(e) =>
+                          setTextAnswer((prev) => ({ ...prev, [q.id]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") answer(q, textAnswer[q.id] ?? "");
+                        }}
+                        placeholder="输入答案…"
+                      />
+                      <PrimaryButton
+                        onClick={() => answer(q, textAnswer[q.id] ?? "")}
+                        disabled={answering === q.id}
+                      >
+                        回答
+                      </PrimaryButton>
+                    </>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </GlassCard>
   );
 }
 
@@ -268,6 +394,28 @@ export function Overview() {
         <GhostButton onClick={() => setPublishOpen(true)}>⇪ 发布服务</GhostButton>
       </div>
 
+      {/* I5-C2 quick links: web terminal / network params / browser node. */}
+      <div className="flex gap-4">
+        <a href="#/terminal" className="flex-1">
+          <GlassCard className="px-5 py-4 transition hover:bg-white/[0.05]">
+            <span className="block text-[15px] font-semibold text-slate-100">▸ 网页终端</span>
+            <span className="mt-1 block text-sm text-slate-400">浏览器里连常驻会话，与 nexus ssh 同一个会话；断网自动重连。</span>
+          </GlassCard>
+        </a>
+        <a href="#/network" className="flex-1">
+          <GlassCard className="px-5 py-4 transition hover:bg-white/[0.05]">
+            <span className="block text-[15px] font-semibold text-slate-100">网络参数</span>
+            <span className="mt-1 block text-sm text-slate-400">统一入口、中继池、路由规则摘要、设备级地址与多端口服务组。</span>
+          </GlassCard>
+        </a>
+        <a href="#/browser" className="flex-1">
+          <GlassCard className="px-5 py-4 transition hover:bg-white/[0.05]">
+            <span className="block text-[15px] font-semibold text-slate-100">浏览器节点</span>
+            <span className="mt-1 block text-sm text-slate-400">当前会话与通行密钥：登录最长 12 小时，关页面即离开。</span>
+          </GlassCard>
+        </a>
+      </div>
+
       <div className="flex gap-4">
         <GlassCard className="flex-1">
           <CardTitle right={<Chip tone="green">{online} 台在线</Chip>}>设备列表</CardTitle>
@@ -334,6 +482,8 @@ export function Overview() {
           </div>
         </GlassCard>
       </div>
+
+      <QuestionsCard />
 
       {/* Bottom banner: only the first warn/fail check, only itself. */}
       {reportLoad.data && firstWarning && (

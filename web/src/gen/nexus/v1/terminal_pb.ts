@@ -87,64 +87,192 @@ export class OpenSessionResponse extends Message<OpenSessionResponse> {
 }
 
 /**
- * @generated from message nexus.v1.AttachRequest
+ * @generated from message nexus.v1.AttachStreamRequest
  */
-export class AttachRequest extends Message<AttachRequest> {
+export class AttachStreamRequest extends Message<AttachStreamRequest> {
   /**
    * @generated from field: string session_id = 1;
    */
   sessionId = "";
 
   /**
-   * @generated from field: bytes stdin = 2;
+   * device names the owning device (I5 C1, terminal shares): empty
+   * means this device; a remote device attaches through this
+   * daemon's terminal Manager (remote ref, re-dial on drop, same as
+   * `nexus run <device>`). Unknown device -> NotFound.
+   *
+   * @generated from field: string device = 2;
    */
-  stdin = new Uint8Array(0);
+  device = "";
 
   /**
-   * @generated from field: int32 cols = 3;
+   * read_only attaches without input (I5 C1, R73 terminal shares):
+   * SendInput frames and resizes are ignored server-side, so a guest
+   * can watch but never type. It does not change what the session
+   * shows.
+   *
+   * @generated from field: bool read_only = 3;
+   */
+  readOnly = false;
+
+  /**
+   * attach_id is client-generated, unique per attach: SendInput keys
+   * on it. The server never invents one — the client must know it
+   * before the first input, and the output stream carries no ID.
+   *
+   * @generated from field: string attach_id = 4;
+   */
+  attachId = "";
+
+  /**
+   * @generated from field: int32 cols = 5;
    */
   cols = 0;
 
   /**
-   * @generated from field: int32 rows = 4;
+   * @generated from field: int32 rows = 6;
    */
   rows = 0;
 
-  constructor(data?: PartialMessage<AttachRequest>) {
+  constructor(data?: PartialMessage<AttachStreamRequest>) {
     super();
     proto3.util.initPartial(data, this);
   }
 
   static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "nexus.v1.AttachRequest";
+  static readonly typeName = "nexus.v1.AttachStreamRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "session_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
-    { no: 2, name: "stdin", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 3, name: "cols", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
-    { no: 4, name: "rows", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 2, name: "device", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "read_only", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 4, name: "attach_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "cols", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 6, name: "rows", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
   ]);
 
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AttachRequest {
-    return new AttachRequest().fromBinary(bytes, options);
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AttachStreamRequest {
+    return new AttachStreamRequest().fromBinary(bytes, options);
   }
 
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AttachRequest {
-    return new AttachRequest().fromJson(jsonValue, options);
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AttachStreamRequest {
+    return new AttachStreamRequest().fromJson(jsonValue, options);
   }
 
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AttachRequest {
-    return new AttachRequest().fromJsonString(jsonString, options);
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AttachStreamRequest {
+    return new AttachStreamRequest().fromJsonString(jsonString, options);
   }
 
-  static equals(a: AttachRequest | PlainMessage<AttachRequest> | undefined, b: AttachRequest | PlainMessage<AttachRequest> | undefined): boolean {
-    return proto3.util.equals(AttachRequest, a, b);
+  static equals(a: AttachStreamRequest | PlainMessage<AttachStreamRequest> | undefined, b: AttachStreamRequest | PlainMessage<AttachStreamRequest> | undefined): boolean {
+    return proto3.util.equals(AttachStreamRequest, a, b);
   }
 }
 
 /**
- * @generated from message nexus.v1.AttachResponse
+ * @generated from message nexus.v1.SendInputRequest
  */
-export class AttachResponse extends Message<AttachResponse> {
+export class SendInputRequest extends Message<SendInputRequest> {
+  /**
+   * @generated from field: string attach_id = 1;
+   */
+  attachId = "";
+
+  /**
+   * session_id echoes the attach's session, for logging and for
+   * catching a client that mixed up two attaches: empty means "do
+   * not check", a mismatch is InvalidArgument.
+   *
+   * @generated from field: string session_id = 2;
+   */
+  sessionId = "";
+
+  /**
+   * @generated from field: bytes stdin = 3;
+   */
+  stdin = new Uint8Array(0);
+
+  /**
+   * @generated from field: int32 cols = 4;
+   */
+  cols = 0;
+
+  /**
+   * @generated from field: int32 rows = 5;
+   */
+  rows = 0;
+
+  constructor(data?: PartialMessage<SendInputRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.SendInputRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "attach_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "session_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "stdin", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 4, name: "cols", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 5, name: "rows", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SendInputRequest {
+    return new SendInputRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): SendInputRequest {
+    return new SendInputRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): SendInputRequest {
+    return new SendInputRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: SendInputRequest | PlainMessage<SendInputRequest> | undefined, b: SendInputRequest | PlainMessage<SendInputRequest> | undefined): boolean {
+    return proto3.util.equals(SendInputRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.SendInputResponse
+ */
+export class SendInputResponse extends Message<SendInputResponse> {
+  constructor(data?: PartialMessage<SendInputResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.SendInputResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SendInputResponse {
+    return new SendInputResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): SendInputResponse {
+    return new SendInputResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): SendInputResponse {
+    return new SendInputResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: SendInputResponse | PlainMessage<SendInputResponse> | undefined, b: SendInputResponse | PlainMessage<SendInputResponse> | undefined): boolean {
+    return proto3.util.equals(SendInputResponse, a, b);
+  }
+}
+
+/**
+ * AttachStreamResponse mirrors AttachResponse field-for-field (same
+ * numbers): a separate message so AttachStream does not reuse a
+ * response type (buf lint RPC_REQUEST_RESPONSE_UNIQUE), and so the
+ * name matches the RPC (RPC_RESPONSE_STANDARD_NAME). The old bidi
+ * Attach and its AttachResponse are gone (route B, I5-E).
+ *
+ * @generated from message nexus.v1.AttachStreamResponse
+ */
+export class AttachStreamResponse extends Message<AttachStreamResponse> {
   /**
    * @generated from field: bytes data = 1;
    */
@@ -157,32 +285,32 @@ export class AttachResponse extends Message<AttachResponse> {
    */
   stream = "";
 
-  constructor(data?: PartialMessage<AttachResponse>) {
+  constructor(data?: PartialMessage<AttachStreamResponse>) {
     super();
     proto3.util.initPartial(data, this);
   }
 
   static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "nexus.v1.AttachResponse";
+  static readonly typeName = "nexus.v1.AttachStreamResponse";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "data", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 2, name: "stream", kind: "scalar", T: 9 /* ScalarType.STRING */ },
   ]);
 
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AttachResponse {
-    return new AttachResponse().fromBinary(bytes, options);
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AttachStreamResponse {
+    return new AttachStreamResponse().fromBinary(bytes, options);
   }
 
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AttachResponse {
-    return new AttachResponse().fromJson(jsonValue, options);
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AttachStreamResponse {
+    return new AttachStreamResponse().fromJson(jsonValue, options);
   }
 
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AttachResponse {
-    return new AttachResponse().fromJsonString(jsonString, options);
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AttachStreamResponse {
+    return new AttachStreamResponse().fromJsonString(jsonString, options);
   }
 
-  static equals(a: AttachResponse | PlainMessage<AttachResponse> | undefined, b: AttachResponse | PlainMessage<AttachResponse> | undefined): boolean {
-    return proto3.util.equals(AttachResponse, a, b);
+  static equals(a: AttachStreamResponse | PlainMessage<AttachStreamResponse> | undefined, b: AttachStreamResponse | PlainMessage<AttachStreamResponse> | undefined): boolean {
+    return proto3.util.equals(AttachStreamResponse, a, b);
   }
 }
 
@@ -538,6 +666,165 @@ export class CloseSessionResponse extends Message<CloseSessionResponse> {
 
   static equals(a: CloseSessionResponse | PlainMessage<CloseSessionResponse> | undefined, b: CloseSessionResponse | PlainMessage<CloseSessionResponse> | undefined): boolean {
     return proto3.util.equals(CloseSessionResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.ListSessionsRequest
+ */
+export class ListSessionsRequest extends Message<ListSessionsRequest> {
+  constructor(data?: PartialMessage<ListSessionsRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListSessionsRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListSessionsRequest {
+    return new ListSessionsRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListSessionsRequest {
+    return new ListSessionsRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListSessionsRequest {
+    return new ListSessionsRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListSessionsRequest | PlainMessage<ListSessionsRequest> | undefined, b: ListSessionsRequest | PlainMessage<ListSessionsRequest> | undefined): boolean {
+    return proto3.util.equals(ListSessionsRequest, a, b);
+  }
+}
+
+/**
+ * TerminalSession is one row of ListSessions: the daemon-side
+ * record, without scrollback (Attach replays that). state is one
+ * of attached | detached | dead; created_at_unix is seconds since
+ * the Unix epoch; owner_peer is the hex PeerID of the device that
+ * opened the session (empty when unknown).
+ *
+ * @generated from message nexus.v1.TerminalSession
+ */
+export class TerminalSession extends Message<TerminalSession> {
+  /**
+   * @generated from field: string session_id = 1;
+   */
+  sessionId = "";
+
+  /**
+   * @generated from field: string device = 2;
+   */
+  device = "";
+
+  /**
+   * @generated from field: string command = 3;
+   */
+  command = "";
+
+  /**
+   * @generated from field: string state = 4;
+   */
+  state = "";
+
+  /**
+   * @generated from field: int32 cols = 5;
+   */
+  cols = 0;
+
+  /**
+   * @generated from field: int32 rows = 6;
+   */
+  rows = 0;
+
+  /**
+   * @generated from field: int64 created_at_unix = 7;
+   */
+  createdAtUnix = protoInt64.zero;
+
+  /**
+   * @generated from field: bool remote = 8;
+   */
+  remote = false;
+
+  /**
+   * @generated from field: string owner_peer = 9;
+   */
+  ownerPeer = "";
+
+  constructor(data?: PartialMessage<TerminalSession>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.TerminalSession";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "session_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "device", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "command", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "state", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "cols", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 6, name: "rows", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
+    { no: 7, name: "created_at_unix", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 8, name: "remote", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+    { no: 9, name: "owner_peer", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): TerminalSession {
+    return new TerminalSession().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): TerminalSession {
+    return new TerminalSession().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): TerminalSession {
+    return new TerminalSession().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: TerminalSession | PlainMessage<TerminalSession> | undefined, b: TerminalSession | PlainMessage<TerminalSession> | undefined): boolean {
+    return proto3.util.equals(TerminalSession, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.ListSessionsResponse
+ */
+export class ListSessionsResponse extends Message<ListSessionsResponse> {
+  /**
+   * @generated from field: repeated nexus.v1.TerminalSession sessions = 1;
+   */
+  sessions: TerminalSession[] = [];
+
+  constructor(data?: PartialMessage<ListSessionsResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListSessionsResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "sessions", kind: "message", T: TerminalSession, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListSessionsResponse {
+    return new ListSessionsResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListSessionsResponse {
+    return new ListSessionsResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListSessionsResponse {
+    return new ListSessionsResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListSessionsResponse | PlainMessage<ListSessionsResponse> | undefined, b: ListSessionsResponse | PlainMessage<ListSessionsResponse> | undefined): boolean {
+    return proto3.util.equals(ListSessionsResponse, a, b);
   }
 }
 

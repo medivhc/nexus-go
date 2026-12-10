@@ -59,7 +59,7 @@ func migrationPair(t *testing.T, frameTimeout time.Duration) (*Manager, *Manager
 // TestAttachHeartbeat: an idle attach stream carries "hb" frames, so
 // the client's rolling read deadline has something to observe. The
 // test reads raw frames (the pump swallows heartbeats), and fails if
-// no heartbeat arrives within 2s of the attach.
+// no heartbeat arrives within 2s of the last frame received.
 func TestAttachHeartbeat(t *testing.T) {
 	client, _, _, _ := migrationPair(t, 2*time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -79,9 +79,17 @@ func TestAttachHeartbeat(t *testing.T) {
 		t.Fatal(err)
 	}
 	clearFrameDeadline(stream)
-	_ = stream.SetReadDeadline(time.Now().Add(2 * time.Second))
 	sawResumed := false
 	for {
+		// Per-frame read deadline (I5-A2, review N3): a single
+		// absolute 2s deadline conflates "resumed arrived late"
+		// with "no heartbeat", so under -race load a late resumed
+		// could eat the heartbeat budget and fail a healthy
+		// stream. Each frame gets its own 2s budget; a silent
+		// stream still fails within 2s of the last frame received.
+		// (Widening the absolute budget to 5s would only mask the
+		// conflation and slow the failure case.)
+		_ = stream.SetReadDeadline(time.Now().Add(2 * time.Second))
 		f, err := readFrame(stream)
 		if err != nil {
 			t.Fatalf("reading attach frames: %v", err)

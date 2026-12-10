@@ -20,7 +20,7 @@ import (
 )
 
 // Client is the shared Connect client for the local daemon (M3): one
-// struct carrying all seven I2/I3/I4 services, built once and handed to the
+// struct carrying all nine services, built once and handed to the
 // CLI commands. M4/M5's CLI uses this helper — it reads daemon.json,
 // it does not reach into any module's internals — so the loopback
 // address lives in exactly one place.
@@ -37,6 +37,8 @@ type Client struct {
 	Doctor    nexusv1connect.DoctorServiceClient
 	Vault     nexusv1connect.VaultServiceClient
 	Agent     nexusv1connect.AgentServiceClient
+	Upgrade   nexusv1connect.UpgradeServiceClient
+	Share     nexusv1connect.ShareServiceClient
 
 	baseURL string
 }
@@ -46,7 +48,7 @@ type Client struct {
 func (c *Client) BaseURL() string { return c.baseURL }
 
 // NewClient builds a Client for baseURL (e.g. "http://127.0.0.1:4434").
-// A nil httpClient uses http.DefaultClient. All seven service clients
+// A nil httpClient uses http.DefaultClient. All nine service clients
 // share the one HTTP client, so one Client is one daemon connection.
 func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 	if httpClient == nil {
@@ -60,6 +62,8 @@ func NewClient(baseURL string, httpClient connect.HTTPClient) *Client {
 		Doctor:    nexusv1connect.NewDoctorServiceClient(httpClient, baseURL),
 		Vault:     nexusv1connect.NewVaultServiceClient(httpClient, baseURL),
 		Agent:     nexusv1connect.NewAgentServiceClient(httpClient, baseURL),
+		Upgrade:   nexusv1connect.NewUpgradeServiceClient(httpClient, baseURL),
+		Share:     nexusv1connect.NewShareServiceClient(httpClient, baseURL),
 		baseURL:   baseURL,
 	}
 }
@@ -100,9 +104,9 @@ func (t tokenHTTPClient) Do(req *http.Request) (*http.Response, error) {
 // plane address the daemon wrote into daemon.json (control_addr) and
 // dials the loopback listener there. It never guesses an address.
 //
-// The client speaks h2c (cleartext HTTP/2): TerminalService.Attach is
-// a bidi stream and a plain HTTP/1.1 client gets 505 from the server
-// for it. Unary calls work over h2c too, so one transport serves all
+// The client speaks h2c (cleartext HTTP/2): TerminalService.AttachStream
+// is a server-streaming RPC and a plain HTTP/1.1 client gets 505 from the
+// server for it. Unary calls work over h2c too, so one transport serves all
 // five services (integration fix, 2026-12-09).
 //
 // R158: DialLocal reads the loopback token from ~/.nexus/control-token
@@ -155,13 +159,19 @@ func DialLocalWithToken(token string) (*Client, error) {
 // control plane over one QUIC connection (I4, 遗留 13 / P3). Each
 // HTTP connection the client opens becomes one 0x01 control stream
 // on conn: the kind byte is written first (the relay dispatcher
-// peeks the HTTP method byte after it), then raw HTTP/1.1. The
-// server side is control.Server.ServeStream (plain http.Server over
-// the stream, same mux as loopback). Unary RPCs work over HTTP/1.1;
-// server-streaming RPCs (Attach, RunChecks) also work — one stream
-// per HTTP connection, opened lazily by the transport, so concurrent
-// calls get concurrent streams.
-//
+// peeks the HTTP method byte after it), then the HTTP/2 exchange.
+// The server side is control.Server.ServeStream (h2c over the
+// stream, same mux as loopback). The transport is h2c — streaming RPCs
+// (TerminalService.AttachStream, ShareService.OpenShare) need HTTP/2:
+// a plain HTTP/1.1 client gets 505 for them (integration catch,
+// 2026-12-09 on the loopback side; the remote side had the same
+// gap until I5 C1, when a guest's `nexus connect --share` died
+// at once with "write envelope: EOF" — unary RPCs over the same
+// client worked, which is exactly the HTTP/1.1 bidi signature).
+// The h2c preface starts with "PRI", whose first byte 'P' is an
+// uppercase letter, so the relay dispatcher still takes the HTTP
+// branch and pushes the byte back; unary and server-streaming
+// calls keep working over h2c unchanged.
 // No loopback token is sent: the QUIC face never checks R158 (the
 // peer is authenticated by its TLS certificate, D4). Admission on
 // the far side is roster membership + revocation, enforced by the
@@ -174,8 +184,9 @@ func DialRemoteConn(conn relay.Conn) (*Client, error) {
 	if conn == nil {
 		return nil, errors.New("control: DialRemoteConn needs a connection")
 	}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	tr := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
 			st, err := conn.OpenStream(transport.StreamControl)
 			if err != nil {
 				return nil, fmt.Errorf("control: open remote control stream: %w", err)

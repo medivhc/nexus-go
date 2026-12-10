@@ -1,0 +1,25 @@
+ok  	github.com/medivhc/nexus-go/cmd/nexus	0.464s
+?   	github.com/medivhc/nexus-go/gen/nexus/v1	[no test files]
+?   	github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect	[no test files]
+ok  	github.com/medivhc/nexus-go/internal/agent	5.481s
+ok  	github.com/medivhc/nexus-go/internal/console	0.018s
+--- FAIL: TestServiceCloseSession (5.02s)
+    terminal_service_test.go:351: graceful close did not mark the session dead within 5s
+FAIL
+FAIL	github.com/medivhc/nexus-go/internal/control	9.255s
+?   	github.com/medivhc/nexus-go/internal/core	[no test files]
+ok  	github.com/medivhc/nexus-go/internal/doctor	0.040s
+ok  	github.com/medivhc/nexus-go/internal/files	0.005s
+ok  	github.com/medivhc/nexus-go/internal/identity	0.167s
+ok  	github.com/medivhc/nexus-go/internal/mobilebind	0.005s
+ok  	github.com/medivhc/nexus-go/internal/observe	0.012s
+ok  	github.com/medivhc/nexus-go/internal/relay	4.190s
+ok  	github.com/medivhc/nexus-go/internal/routing	4.540s
+--- FAIL: TestCloseSessionHangup (10.03s)
+    manager_test.go:413: test timed out waiting for condition
+FAIL
+FAIL	github.com/medivhc/nexus-go/internal/terminal	23.948s
+ok  	github.com/medivhc/nexus-go/internal/transport	23.010s
+ok  	github.com/medivhc/nexus-go/internal/vault	0.263s
+?   	github.com/medivhc/nexus-go/tools	[no test files]
+FAIL

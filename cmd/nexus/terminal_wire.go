@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"time"
 
@@ -80,10 +82,42 @@ func (s terminalStreamAdapter) SetWriteDeadline(t time.Time) error {
 // transport.Stream already satisfies terminal.Stream (Read/Write/
 // Close/SetReadDeadline/SetWriteDeadline), so the stream needs no
 // wrapper of its own.
+//
+// Migration (I5 D1, M3): the wrapper also forwards Migrate and
+// RemoteAddr, so the terminal migration loop can type-assert a
+// direct connection to terminal's migratableConn. A relay
+// connection has no such forwarding — it stays non-migratable and
+// its re-dial fallback stands. RemoteAddr is forwarded, never
+// LocalAddr: the migration loop reads the remote ONCE at attach and
+// derives the egress from the routing table afterwards, because
+// quic-go's LocalAddr/RemoteAddr read c.conn with no lock while
+// switchToNewPath reassigns it (the (a) race).
 type directTerminalConn struct{ transport.Conn }
 
 func (c directTerminalConn) OpenStream(kind byte) (terminal.Stream, error) {
 	return c.Conn.OpenStream(transport.StreamKind(kind))
+}
+
+// Migrate forwards to transport.Migrator when the underlying
+// connection supports it. A connection that does not (a fake, or a
+// transport without migration) reports it as an error instead of
+// silently succeeding: the caller must fall back to re-dial.
+func (c directTerminalConn) Migrate(ctx context.Context, newLocal netip.AddrPort) (netip.AddrPort, error) {
+	mg, ok := c.Conn.(transport.Migrator)
+	if !ok {
+		return netip.AddrPort{}, errors.New("terminal: connection does not support migration")
+	}
+	return mg.Migrate(ctx, newLocal)
+}
+
+// RemoteAddr forwards the connection's remote address when it
+// reports one; nil otherwise. It is only ever read at attach (see
+// the note on directTerminalConn above).
+func (c directTerminalConn) RemoteAddr() net.Addr {
+	if ra, ok := c.Conn.(interface{ RemoteAddr() net.Addr }); ok {
+		return ra.RemoteAddr()
+	}
+	return nil
 }
 
 // relayTerminalConn wraps a relay.Conn (a DialVia result) as a

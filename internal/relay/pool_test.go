@@ -137,6 +137,51 @@ func TestProbeMeasuresRTT(t *testing.T) {
 	}
 }
 
+// TestStartProbingFillsCache (I5-E, route B): the background
+// prober sweeps the pool on start, so ListRelays shows a real RTT
+// for the up relay and "never probed" for the down one — without
+// any dial ever made by a caller. Before the prober, nothing in
+// production called Probe, so the cache stayed empty forever and
+// the network page showed "未探测" for every relay.
+func TestStartProbingFillsCache(t *testing.T) {
+	n := setupRelayNet(t)
+	pool := n.pool(t)
+	// Baseline: no probe has run yet — both candidates unprobed.
+	for _, c := range pool.Candidates(n.devs["target"].PeerID) {
+		if c.RTT != 0 {
+			t.Fatalf("candidate %x has RTT %v before any probe", c.Peer, c.RTT)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool.StartProbing(ctx)
+	// The first sweep runs at once; the fake dial is instant, so
+	// the cache fills within a second. Poll: the sweep is async.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		cands := pool.Candidates(n.devs["target"].PeerID)
+		var up, down RelayCandidate
+		for _, c := range cands {
+			if c.Peer == n.devs["relay2"].PeerID {
+				up = c
+			}
+			if c.Peer == n.devs["relay1"].PeerID {
+				down = c
+			}
+		}
+		if up.RTT > 0 && !up.LastProbe.IsZero() {
+			if down.RTT != 0 {
+				t.Fatalf("down relay1 shows RTT %v, want 0 (never probed)", down.RTT)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("prober did not fill the cache within 5s: up=%+v down=%+v", up, down)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestDialViaFailoverToSecondRelay(t *testing.T) {
 	n := setupRelayNet(t)
 	pool := n.pool(t)

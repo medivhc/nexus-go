@@ -30,9 +30,12 @@ Subcommands:
   list     list tasks (newest first)
   replay   print a finished task's record, events, and transcript
   ask      ask the owner a structured question and wait for the answer
-  answer   answer a pending question (by id)
+  answer   answer a pending question (by id; --device <name> answers
+           a question asked on another device, over the control plane)
   questions
-           list pending questions
+           list pending questions (own + notices from other devices)
+  watch    stream questions as they arrive — push, no polling
+           (replays pending first, then each ask/notice/answer live)
   mcp      run the MCP compatibility server on stdio (R76)
 
 A task is a goal: one step per line. A line is either a shell
@@ -74,12 +77,23 @@ Ask the owner something (blocks until answered, or --timeout):
   nexus agent questions                # what is still waiting
   nexus agent answer q-<id> yes        # from another terminal
 
+A waiting ask does not survive a daemon restart: it exits with
+"unavailable: unexpected EOF" and must be re-run (as a new
+question). The original question stays pending and can still be
+answered with nexus agent answer <qid>; the answer is stored, but
+the exited waiter never sees it.
+
 Flags for submit:
   --tools <a,b>     declared tools, comma-separated
                     (default: terminal_exec)
   --timeout <dur>   whole-task budget (Go duration, e.g. 5m; a bare
                     number means seconds; default 30m, max 24h)
   --max-steps <n>   step budget (default 10, max 1000)
+  --max-cost-cents <n>
+                    cost budget in cents (default 0 = no limit; no V1
+                    tool reports a cost, so it trips only when a
+                    metered tool lands — see nexus agent replay,
+                    which prints the cost actually incurred)
   --goal-file <f>   read the goal from a file instead of the arguments
   --follow          stream events after submitting (like events)
 
@@ -119,6 +133,8 @@ func cmdAgent(args []string) error {
 		return cmdAgentAnswer(args[1:])
 	case "questions":
 		return cmdAgentQuestions(args[1:])
+	case "watch":
+		return cmdAgentWatch(args[1:])
 	case "mcp":
 		return cmdAgentMCP(args[1:])
 	case "--help", "-h", "help":
@@ -149,6 +165,7 @@ func cmdAgentSubmit(args []string) error {
 	tools := "terminal_exec"
 	timeout := 30 * time.Minute
 	maxSteps := 0
+	maxCostCents := int64(0)
 	goalFile := ""
 	follow := false
 	var goalArgs []string
@@ -188,6 +205,16 @@ func cmdAgentSubmit(args []string) error {
 				return fmt.Errorf("--max-steps %q: needs a non-negative number", v)
 			}
 			maxSteps, i = n2, n
+		case a == "--max-cost-cents" || strings.HasPrefix(a, "--max-cost-cents="):
+			v, n, err := flagValue(args, i, "max-cost-cents")
+			if err != nil {
+				return err
+			}
+			var n2 int64
+			if _, err := fmt.Sscanf(v, "%d", &n2); err != nil || n2 < 0 {
+				return fmt.Errorf("--max-cost-cents %q: needs a non-negative number of cents", v)
+			}
+			maxCostCents, i = n2, n
 		case a == "--goal-file" || strings.HasPrefix(a, "--goal-file="):
 			v, n, err := flagValue(args, i, "goal-file")
 			if err != nil {
@@ -233,10 +260,11 @@ func cmdAgentSubmit(args []string) error {
 	}
 	resp, err := c.Agent.SubmitTask(context.Background(), connect.NewRequest(&nexusv1.SubmitTaskRequest{
 		Task: &nexusv1.Task{
-			Goal:      goal,
-			Tools:     toolList,
-			MaxSteps:  int32(maxSteps),
-			TimeoutMs: timeout.Milliseconds(),
+			Goal:         goal,
+			Tools:        toolList,
+			MaxSteps:     int32(maxSteps),
+			TimeoutMs:    timeout.Milliseconds(),
+			MaxCostCents: maxCostCents,
 		},
 	}))
 	if err != nil {
@@ -379,7 +407,7 @@ func cmdAgentReplay(args []string) error {
 	rec := sum.Record
 	fmt.Printf("task %s  status %s\n", rec.ID, rec.Status)
 	fmt.Printf("goal:\n%s\n", rec.Goal)
-	fmt.Printf("tools: %s  max_steps %d  timeout %dms\n", strings.Join(toolStrings(rec.Tools), ","), rec.MaxSteps, rec.TimeoutMs)
+	fmt.Printf("tools: %s  max_steps %d  timeout %dms  max_cost_cents %d  cost_cents %d\n", strings.Join(toolStrings(rec.Tools), ","), rec.MaxSteps, rec.TimeoutMs, rec.MaxCostCents, rec.CostCents)
 	fmt.Printf("created %s", rec.CreatedAt.Format(time.RFC3339))
 	if !rec.FinishedAt.IsZero() {
 		fmt.Printf("  finished %s", rec.FinishedAt.Format(time.RFC3339))
@@ -492,19 +520,113 @@ func cmdAgentAnswer(args []string) error {
 		fmt.Print(agentUsage)
 		return nil
 	}
-	if len(args) < 2 {
-		return fmt.Errorf("usage: nexus agent answer <question-id> <answer...>")
+	// --device <name> answers a question asked on another device
+	// (I5 C1, m8 push): the local daemon forwards the answer over
+	// the control plane to the origin, where the waiter listens.
+	device := ""
+	var pos []string
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch {
+		case a == "--device" || strings.HasPrefix(a, "--device="):
+			v, n, err := flagValue(args, i, "device")
+			if err != nil {
+				return err
+			}
+			device, i = v, n
+		case strings.HasPrefix(a, "--"):
+			return fmt.Errorf("unknown flag %q (see `nexus agent --help`)", a)
+		default:
+			pos = append(pos, a)
+			i++
+		}
+	}
+	if len(pos) < 2 {
+		return fmt.Errorf("usage: nexus agent answer [--device <name>] <question-id> <answer...>")
+	}
+	answer := strings.Join(pos[1:], " ")
+	// Answer over the RPC first (I5 A3, proto proposal P2): the
+	// daemon validates with the same rules as the file path and
+	// wakes the waiter at once, instead of waiting for the 1s
+	// Watch poll. An RPC error is the daemon's verdict (unknown
+	// question, invalid answer, already answered) — report it,
+	// do not fall back to the file and disagree with the store.
+	// Only a dial failure (no daemon to talk to) falls back to
+	// writing the answer file, which the daemon picks up on
+	// restart via QuestionStore.Watch. A remote answer has no
+	// file fallback: the origin daemon is the only place the
+	// question exists.
+	c, err := control.DialLocal()
+	if err == nil {
+		resp, err := c.Agent.AnswerQuestion(context.Background(), connect.NewRequest(&nexusv1.AnswerQuestionRequest{
+			QuestionId: pos[0],
+			Answer:     answer,
+			Device:     device,
+		}))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("answered %s: %s\n", pos[0], resp.Msg.NormalizedAnswer)
+		return nil
+	}
+	if device != "" {
+		return fmt.Errorf("cannot answer a question on %q: the local daemon is unreachable (%v) and a remote answer has no file fallback", device, err)
 	}
 	dir, err := agentDir()
 	if err != nil {
 		return err
 	}
-	norm, err := agent.AnswerFile(dir+"/questions", args[0], strings.Join(args[1:], " "))
+	norm, err := agent.AnswerFile(dir+"/questions", pos[0], answer)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("answered %s: %s\n", args[0], norm)
+	fmt.Printf("answered %s: %s (daemon unreachable; wrote the answer file, it will be picked up on restart)\n", pos[0], norm)
 	return nil
+}
+
+// cmdAgentWatch subscribes to the daemon's question stream (I5 C1,
+// m8 push) and prints each question as it arrives — the push the
+// console and the CLI share, not a poll. Pending questions replay
+// first; the command runs until interrupted.
+func cmdAgentWatch(args []string) error {
+	if hasHelp(args) {
+		fmt.Print(agentUsage)
+		return nil
+	}
+	if len(args) != 0 {
+		return fmt.Errorf("usage: nexus agent watch")
+	}
+	c, err := control.DialLocal()
+	if err != nil {
+		return err
+	}
+	stream, err := c.Agent.WatchQuestions(context.Background(), connect.NewRequest(&nexusv1.WatchQuestionsRequest{}))
+	if err != nil {
+		return err
+	}
+	for stream.Receive() {
+		msg := stream.Msg()
+		q := msg.GetQuestion()
+		if q == nil {
+			continue
+		}
+		opts := ""
+		if len(q.GetOptions()) > 0 {
+			opts = " [" + strings.Join(q.GetOptions(), ", ") + "]"
+		}
+		from := ""
+		if q.GetRemote() {
+			from = " (from " + q.GetOriginDevice() + ")"
+		}
+		switch msg.GetEvent() {
+		case "answered":
+			fmt.Printf("[answered] %s%s -> %s\n", q.GetId(), from, q.GetAnswer())
+		default:
+			fmt.Printf("[%s] %s [%s]%s %s%s\n", msg.GetEvent(), q.GetId(), q.GetKind(), opts, q.GetQuestion(), from)
+		}
+	}
+	return stream.Err()
 }
 
 func cmdAgentQuestions(args []string) error {
@@ -514,6 +636,39 @@ func cmdAgentQuestions(args []string) error {
 	}
 	if len(args) != 0 {
 		return fmt.Errorf("usage: nexus agent questions")
+	}
+	// List over the daemon RPC, not the files: the RPC returns
+	// ListAll (owned questions plus remote notices), while the
+	// files hold only owned ones — the old file read never showed
+	// a notice from another device, though the help promised
+	// "own + notices" (M2). If the daemon cannot be dialed at
+	// all, fall back to the files (own questions only): the
+	// command stays usable with the daemon down, when there are
+	// no live notices to show anyway.
+	if c, err := control.DialLocal(); err == nil {
+		list, err := c.Agent.ListQuestions(context.Background(), connect.NewRequest(&nexusv1.ListQuestionsRequest{}))
+		if err != nil {
+			return err
+		}
+		if len(list.Msg.Questions) == 0 {
+			fmt.Println("no questions")
+			return nil
+		}
+		for _, q := range list.Msg.Questions {
+			opts := ""
+			if len(q.GetOptions()) > 0 {
+				opts = " [" + strings.Join(q.GetOptions(), ", ") + "]"
+			}
+			fmt.Printf("%s  %s  [%s]%s  %s", q.GetId(), q.GetStatus(), q.GetKind(), opts, q.GetQuestion())
+			if q.GetRemote() {
+				fmt.Printf("  (from %s)", q.GetOriginDevice())
+			}
+			if q.GetStatus() == "answered" {
+				fmt.Printf("  -> %s", q.GetAnswer())
+			}
+			fmt.Println()
+		}
+		return nil
 	}
 	dir, err := agentDir()
 	if err != nil {

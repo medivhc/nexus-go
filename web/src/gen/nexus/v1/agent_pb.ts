@@ -32,6 +32,17 @@ export class Task extends Message<Task> {
    */
   timeoutMs = protoInt64.zero;
 
+  /**
+   * max_cost_cents bounds the task's metered cost (I5 A3, M2). Zero
+   * means no cost limit (same convention as max_steps/timeout_ms
+   * zero meaning "default"). V1 has no metered tool, so the meter
+   * stays at zero and this budget can never trip until one lands;
+   * the runner enforces it the moment a meter reports cost.
+   *
+   * @generated from field: int64 max_cost_cents = 5;
+   */
+  maxCostCents = protoInt64.zero;
+
   constructor(data?: PartialMessage<Task>) {
     super();
     proto3.util.initPartial(data, this);
@@ -44,6 +55,7 @@ export class Task extends Message<Task> {
     { no: 2, name: "tools", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
     { no: 3, name: "max_steps", kind: "scalar", T: 5 /* ScalarType.INT32 */ },
     { no: 4, name: "timeout_ms", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 5, name: "max_cost_cents", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): Task {
@@ -427,6 +439,411 @@ export class AskHumanResponse extends Message<AskHumanResponse> {
 
   static equals(a: AskHumanResponse | PlainMessage<AskHumanResponse> | undefined, b: AskHumanResponse | PlainMessage<AskHumanResponse> | undefined): boolean {
     return proto3.util.equals(AskHumanResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.AnswerQuestionRequest
+ */
+export class AnswerQuestionRequest extends Message<AnswerQuestionRequest> {
+  /**
+   * @generated from field: string question_id = 1;
+   */
+  questionId = "";
+
+  /**
+   * @generated from field: string answer = 2;
+   */
+  answer = "";
+
+  /**
+   * I5 C1: the device that asked, for answering a remote notice
+   * (ListQuestions shows it as origin_device). Empty means "this
+   * device"; a remote device is dialled over the control plane and
+   * the answer lands where the waiter is listening.
+   *
+   * @generated from field: string device = 3;
+   */
+  device = "";
+
+  constructor(data?: PartialMessage<AnswerQuestionRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.AnswerQuestionRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "question_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "answer", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "device", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AnswerQuestionRequest {
+    return new AnswerQuestionRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AnswerQuestionRequest {
+    return new AnswerQuestionRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AnswerQuestionRequest {
+    return new AnswerQuestionRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AnswerQuestionRequest | PlainMessage<AnswerQuestionRequest> | undefined, b: AnswerQuestionRequest | PlainMessage<AnswerQuestionRequest> | undefined): boolean {
+    return proto3.util.equals(AnswerQuestionRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.AnswerQuestionResponse
+ */
+export class AnswerQuestionResponse extends Message<AnswerQuestionResponse> {
+  /**
+   * e.g. confirm "y" -> "yes"
+   *
+   * @generated from field: string normalized_answer = 1;
+   */
+  normalizedAnswer = "";
+
+  constructor(data?: PartialMessage<AnswerQuestionResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.AnswerQuestionResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "normalized_answer", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AnswerQuestionResponse {
+    return new AnswerQuestionResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AnswerQuestionResponse {
+    return new AnswerQuestionResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AnswerQuestionResponse {
+    return new AnswerQuestionResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: AnswerQuestionResponse | PlainMessage<AnswerQuestionResponse> | undefined, b: AnswerQuestionResponse | PlainMessage<AnswerQuestionResponse> | undefined): boolean {
+    return proto3.util.equals(AnswerQuestionResponse, a, b);
+  }
+}
+
+/**
+ * QuestionInfo is one pending (or answered) question, as listed or
+ * streamed (R139, I5 C1). origin_device is the device that asked;
+ * remote is true when this daemon only holds a notice of a question
+ * owned by another daemon (answering dials AnswerQuestion there).
+ *
+ * @generated from message nexus.v1.QuestionInfo
+ */
+export class QuestionInfo extends Message<QuestionInfo> {
+  /**
+   * @generated from field: string id = 1;
+   */
+  id = "";
+
+  /**
+   * @generated from field: string task_id = 2;
+   */
+  taskId = "";
+
+  /**
+   * @generated from field: string question = 3;
+   */
+  question = "";
+
+  /**
+   * confirm | single | multi | text
+   *
+   * @generated from field: string kind = 4;
+   */
+  kind = "";
+
+  /**
+   * @generated from field: repeated string options = 5;
+   */
+  options: string[] = [];
+
+  /**
+   * pending | answered
+   *
+   * @generated from field: string status = 6;
+   */
+  status = "";
+
+  /**
+   * @generated from field: string answer = 7;
+   */
+  answer = "";
+
+  /**
+   * @generated from field: int64 created_at_unix = 8;
+   */
+  createdAtUnix = protoInt64.zero;
+
+  /**
+   * @generated from field: string origin_device = 9;
+   */
+  originDevice = "";
+
+  /**
+   * @generated from field: bool remote = 10;
+   */
+  remote = false;
+
+  constructor(data?: PartialMessage<QuestionInfo>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.QuestionInfo";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 2, name: "task_id", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 3, name: "question", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 4, name: "kind", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 5, name: "options", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 6, name: "status", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 7, name: "answer", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 8, name: "created_at_unix", kind: "scalar", T: 3 /* ScalarType.INT64 */ },
+    { no: 9, name: "origin_device", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+    { no: 10, name: "remote", kind: "scalar", T: 8 /* ScalarType.BOOL */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): QuestionInfo {
+    return new QuestionInfo().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): QuestionInfo {
+    return new QuestionInfo().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): QuestionInfo {
+    return new QuestionInfo().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: QuestionInfo | PlainMessage<QuestionInfo> | undefined, b: QuestionInfo | PlainMessage<QuestionInfo> | undefined): boolean {
+    return proto3.util.equals(QuestionInfo, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.ListQuestionsRequest
+ */
+export class ListQuestionsRequest extends Message<ListQuestionsRequest> {
+  constructor(data?: PartialMessage<ListQuestionsRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListQuestionsRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListQuestionsRequest {
+    return new ListQuestionsRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListQuestionsRequest {
+    return new ListQuestionsRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListQuestionsRequest {
+    return new ListQuestionsRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListQuestionsRequest | PlainMessage<ListQuestionsRequest> | undefined, b: ListQuestionsRequest | PlainMessage<ListQuestionsRequest> | undefined): boolean {
+    return proto3.util.equals(ListQuestionsRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.ListQuestionsResponse
+ */
+export class ListQuestionsResponse extends Message<ListQuestionsResponse> {
+  /**
+   * @generated from field: repeated nexus.v1.QuestionInfo questions = 1;
+   */
+  questions: QuestionInfo[] = [];
+
+  constructor(data?: PartialMessage<ListQuestionsResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.ListQuestionsResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "questions", kind: "message", T: QuestionInfo, repeated: true },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ListQuestionsResponse {
+    return new ListQuestionsResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ListQuestionsResponse {
+    return new ListQuestionsResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ListQuestionsResponse {
+    return new ListQuestionsResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: ListQuestionsResponse | PlainMessage<ListQuestionsResponse> | undefined, b: ListQuestionsResponse | PlainMessage<ListQuestionsResponse> | undefined): boolean {
+    return proto3.util.equals(ListQuestionsResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.WatchQuestionsRequest
+ */
+export class WatchQuestionsRequest extends Message<WatchQuestionsRequest> {
+  constructor(data?: PartialMessage<WatchQuestionsRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.WatchQuestionsRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): WatchQuestionsRequest {
+    return new WatchQuestionsRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): WatchQuestionsRequest {
+    return new WatchQuestionsRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): WatchQuestionsRequest {
+    return new WatchQuestionsRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: WatchQuestionsRequest | PlainMessage<WatchQuestionsRequest> | undefined, b: WatchQuestionsRequest | PlainMessage<WatchQuestionsRequest> | undefined): boolean {
+    return proto3.util.equals(WatchQuestionsRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.WatchQuestionsResponse
+ */
+export class WatchQuestionsResponse extends Message<WatchQuestionsResponse> {
+  /**
+   * @generated from field: nexus.v1.QuestionInfo question = 1;
+   */
+  question?: QuestionInfo;
+
+  /**
+   * asked | answered | notice
+   *
+   * @generated from field: string event = 2;
+   */
+  event = "";
+
+  constructor(data?: PartialMessage<WatchQuestionsResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.WatchQuestionsResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "question", kind: "message", T: QuestionInfo },
+    { no: 2, name: "event", kind: "scalar", T: 9 /* ScalarType.STRING */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): WatchQuestionsResponse {
+    return new WatchQuestionsResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): WatchQuestionsResponse {
+    return new WatchQuestionsResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): WatchQuestionsResponse {
+    return new WatchQuestionsResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: WatchQuestionsResponse | PlainMessage<WatchQuestionsResponse> | undefined, b: WatchQuestionsResponse | PlainMessage<WatchQuestionsResponse> | undefined): boolean {
+    return proto3.util.equals(WatchQuestionsResponse, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.NotifyQuestionRequest
+ */
+export class NotifyQuestionRequest extends Message<NotifyQuestionRequest> {
+  /**
+   * @generated from field: nexus.v1.QuestionInfo question = 1;
+   */
+  question?: QuestionInfo;
+
+  constructor(data?: PartialMessage<NotifyQuestionRequest>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.NotifyQuestionRequest";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "question", kind: "message", T: QuestionInfo },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): NotifyQuestionRequest {
+    return new NotifyQuestionRequest().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): NotifyQuestionRequest {
+    return new NotifyQuestionRequest().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): NotifyQuestionRequest {
+    return new NotifyQuestionRequest().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: NotifyQuestionRequest | PlainMessage<NotifyQuestionRequest> | undefined, b: NotifyQuestionRequest | PlainMessage<NotifyQuestionRequest> | undefined): boolean {
+    return proto3.util.equals(NotifyQuestionRequest, a, b);
+  }
+}
+
+/**
+ * @generated from message nexus.v1.NotifyQuestionResponse
+ */
+export class NotifyQuestionResponse extends Message<NotifyQuestionResponse> {
+  constructor(data?: PartialMessage<NotifyQuestionResponse>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "nexus.v1.NotifyQuestionResponse";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): NotifyQuestionResponse {
+    return new NotifyQuestionResponse().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): NotifyQuestionResponse {
+    return new NotifyQuestionResponse().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): NotifyQuestionResponse {
+    return new NotifyQuestionResponse().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: NotifyQuestionResponse | PlainMessage<NotifyQuestionResponse> | undefined, b: NotifyQuestionResponse | PlainMessage<NotifyQuestionResponse> | undefined): boolean {
+    return proto3.util.equals(NotifyQuestionResponse, a, b);
   }
 }
 

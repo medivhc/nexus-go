@@ -22,11 +22,21 @@ const (
 )
 
 type PutSecretRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Secret        []byte                 `protobuf:"bytes,2,opt,name=secret,proto3" json:"secret,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Name   string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Secret []byte                 `protobuf:"bytes,2,opt,name=secret,proto3" json:"secret,omitempty"`
+	// Versioned writes (I5-E1, M1): Lamport-style per-name version.
+	// version_counter is the per-name counter; version_origin is the
+	// 32-byte PeerID of the node that assigned it. Both absent means
+	// unversioned: a local write (CLI/console), which the receiver
+	// stamps with a fresh version, or a pre-version peer, which
+	// degrades to the old last-writer-wins behaviour (R65). A sync
+	// push always carries both fields, even when the counter is 0
+	// (a legacy entry stamped by its forwarder).
+	VersionCounter uint64 `protobuf:"varint,3,opt,name=version_counter,json=versionCounter,proto3" json:"version_counter,omitempty"`
+	VersionOrigin  []byte `protobuf:"bytes,4,opt,name=version_origin,json=versionOrigin,proto3" json:"version_origin,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PutSecretRequest) Reset() {
@@ -69,6 +79,20 @@ func (x *PutSecretRequest) GetName() string {
 func (x *PutSecretRequest) GetSecret() []byte {
 	if x != nil {
 		return x.Secret
+	}
+	return nil
+}
+
+func (x *PutSecretRequest) GetVersionCounter() uint64 {
+	if x != nil {
+		return x.VersionCounter
+	}
+	return 0
+}
+
+func (x *PutSecretRequest) GetVersionOrigin() []byte {
+	if x != nil {
+		return x.VersionOrigin
 	}
 	return nil
 }
@@ -154,10 +178,15 @@ func (x *GetSecretRequest) GetName() string {
 }
 
 type GetSecretResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Secret        []byte                 `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Secret []byte                 `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"`
+	// Version of the stored secret (I5-E1): absent (zero) for a legacy
+	// entry that predates versions. Lets the sync pull compare versions
+	// instead of skipping every name it already holds.
+	VersionCounter uint64 `protobuf:"varint,2,opt,name=version_counter,json=versionCounter,proto3" json:"version_counter,omitempty"`
+	VersionOrigin  []byte `protobuf:"bytes,3,opt,name=version_origin,json=versionOrigin,proto3" json:"version_origin,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetSecretResponse) Reset() {
@@ -193,6 +222,20 @@ func (*GetSecretResponse) Descriptor() ([]byte, []int) {
 func (x *GetSecretResponse) GetSecret() []byte {
 	if x != nil {
 		return x.Secret
+	}
+	return nil
+}
+
+func (x *GetSecretResponse) GetVersionCounter() uint64 {
+	if x != nil {
+		return x.VersionCounter
+	}
+	return 0
+}
+
+func (x *GetSecretResponse) GetVersionOrigin() []byte {
+	if x != nil {
+		return x.VersionOrigin
 	}
 	return nil
 }
@@ -281,15 +324,19 @@ var File_nexus_v1_vault_proto protoreflect.FileDescriptor
 
 const file_nexus_v1_vault_proto_rawDesc = "" +
 	"\n" +
-	"\x14nexus/v1/vault.proto\x12\bnexus.v1\">\n" +
+	"\x14nexus/v1/vault.proto\x12\bnexus.v1\"\x8e\x01\n" +
 	"\x10PutSecretRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
-	"\x06secret\x18\x02 \x01(\fR\x06secret\"\x13\n" +
+	"\x06secret\x18\x02 \x01(\fR\x06secret\x12'\n" +
+	"\x0fversion_counter\x18\x03 \x01(\x04R\x0eversionCounter\x12%\n" +
+	"\x0eversion_origin\x18\x04 \x01(\fR\rversionOrigin\"\x13\n" +
 	"\x11PutSecretResponse\"&\n" +
 	"\x10GetSecretRequest\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\"+\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"{\n" +
 	"\x11GetSecretResponse\x12\x16\n" +
-	"\x06secret\x18\x01 \x01(\fR\x06secret\"\x14\n" +
+	"\x06secret\x18\x01 \x01(\fR\x06secret\x12'\n" +
+	"\x0fversion_counter\x18\x02 \x01(\x04R\x0eversionCounter\x12%\n" +
+	"\x0eversion_origin\x18\x03 \x01(\fR\rversionOrigin\"\x14\n" +
 	"\x12ListSecretsRequest\"+\n" +
 	"\x13ListSecretsResponse\x12\x14\n" +
 	"\x05names\x18\x01 \x03(\tR\x05names2\xe6\x01\n" +

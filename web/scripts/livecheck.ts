@@ -6,6 +6,7 @@
 // loopback API requires the R158 header; without it every call 401s).
 // DoctorService is live since I3 integration (getReport/runChecks must
 // succeed, not 404).
+import { Code, ConnectError } from "@connectrpc/connect";
 import { ConnectApi } from "../src/api/connect.js";
 
 async function main(): Promise<void> {
@@ -53,10 +54,35 @@ async function main(): Promise<void> {
   const rules = await api.listRules();
   console.log(`listRules ok: ${rules.length} rule(s)`);
 
-  const inv = await api.invite();
-  console.log(
-    `invite ok: code=${inv.code} managerAddrs=${inv.managerAddrs.join(",") || "(none)"}`,
-  );
+  // Invite is manager-only (I5-E, F3): a member daemon answers
+  // FailedPrecondition ("only the managing device can issue join
+  // codes; this device does not hold the root key"), which used to
+  // abort the whole livecheck before getReport/runChecks. Skip it on
+  // a non-manager and keep going; any other invite failure still
+  // aborts. The match is Code + the exact full wire message (the
+  // m10 rule: never a substring — the server's wording is the
+  // contract, and Invite has a second FailedPrecondition, "this
+  // device is in no network", which must NOT be skipped). Compare
+  // against rawMessage, not message: ConnectError.message always
+  // carries the "[code] " prefix, so only rawMessage holds the
+  // bare server text (I5-E, R-E1).
+  try {
+    const inv = await api.invite();
+    console.log(
+      `invite ok: code=${inv.code} managerAddrs=${inv.managerAddrs.join(",") || "(none)"}`,
+    );
+  } catch (e) {
+    if (
+      e instanceof ConnectError &&
+      e.code === Code.FailedPrecondition &&
+      e.rawMessage ===
+        "only the managing device can issue join codes; this device does not hold the root key"
+    ) {
+      console.log("invite skipped: this device is not the manager (no root key)");
+    } else {
+      throw e;
+    }
+  }
 
   const rep = await api.getReport();
   console.log(`getReport ok: ${rep.summary} (${rep.checks.length} checks)`);

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,18 @@ type Server struct {
 	// ListenLoopback). The QUIC bridge never serves it: remote peers
 	// must not get the console. See loopbackHandler for the auth rule.
 	consoleHandler http.Handler
+	// webNode, when non-nil, serves the I5-C2 web-node plane
+	// (internal/webnode: /web/* sessions/passkeys/groups/network
+	// and /svc/* service proxy). Loopback-only, like the console:
+	// the QUIC bridge never serves it. webSession validates a web
+	// session token for the M3 API paths below.
+	webNode    http.Handler
+	webSession func(string) bool
+	// guestHandler, when non-nil, serves the share/VNC guest surface
+	// (/share/*, /vnc/*) on the loopback listener (I5 C1). It is
+	// consulted before the console handler: a guest path is never a
+	// static file. See SetGuestHandler.
+	guestHandler http.Handler
 }
 
 // New returns a Server with an empty mux. Register the services before
@@ -87,6 +100,18 @@ func (s *Server) RegisterAgent(h nexusv1connect.AgentServiceHandler) {
 	s.mux.Handle(pattern, handler)
 }
 
+// RegisterUpgrade mounts an UpgradeService handler (R67/R68).
+func (s *Server) RegisterUpgrade(h nexusv1connect.UpgradeServiceHandler) {
+	pattern, handler := nexusv1connect.NewUpgradeServiceHandler(h)
+	s.mux.Handle(pattern, handler)
+}
+
+// RegisterShare mounts a ShareService handler (I5 C1).
+func (s *Server) RegisterShare(h nexusv1connect.ShareServiceHandler) {
+	pattern, handler := nexusv1connect.NewShareServiceHandler(h)
+	s.mux.Handle(pattern, handler)
+}
+
 // SetLoopbackToken sets the R158 token the loopback listener requires.
 // Call it before ListenLoopback; the daemon generates a fresh token on
 // every start and writes it to ~/.nexus/control-token. An empty token
@@ -96,6 +121,43 @@ func (s *Server) SetLoopbackToken(token string) {
 	s.mu.Lock()
 	s.loopbackToken = token
 	s.mu.Unlock()
+}
+
+// SetWebNodeHandler mounts the I5-C2 web-node plane (internal/webnode)
+// on the loopback listener, at /web/* and /svc/*. Call it before
+// ListenLoopback. validateSession, when non-nil, lets a live web
+// session token authenticate the M3 Connect API paths exactly like
+// the R158 loopback token (the browser console exchanges the
+// loopback token for a session once, then uses the session). A nil
+// handler means no web plane (tests, headless daemons); a nil
+// validator means web sessions do not authenticate the API.
+func (s *Server) SetWebNodeHandler(h http.Handler, validateSession func(string) bool) {
+	s.mu.Lock()
+	s.webNode = h
+	s.webSession = validateSession
+	s.mu.Unlock()
+}
+
+// SetGuestHandler mounts the share/VNC guest HTTP surface (I5 C1)
+// on the loopback listener. Call it before ListenLoopback; a nil
+// handler means no guest surface (tests, headless daemons). Guest
+// paths (/share/*, /vnc/*) are served by it without the loopback
+// token check — the share token in the URL is the capability, and
+// the VNC owner path checks the token itself. The QUIC bridge never
+// serves it: remote peers reach shares through the ShareService
+// RPCs, not through this daemon's loopback HTTP.
+func (s *Server) SetGuestHandler(h http.Handler) {
+	s.mu.Lock()
+	s.guestHandler = h
+	s.mu.Unlock()
+}
+
+// isGuestPath reports whether p is a guest-surface path (/share/*
+// or /vnc/*). Anything else on the loopback listener is console
+// static content or a Connect API path.
+func isGuestPath(p string) bool {
+	return len(p) > len("/share/") && p[:len("/share/")] == "/share/" ||
+		len(p) > len("/vnc/") && p[:len("/vnc/")] == "/vnc/"
 }
 
 // SetConsoleHandler mounts the M10 web console's static files on the
@@ -134,12 +196,32 @@ func (s *Server) loopbackHandler() http.Handler {
 		s.mu.Lock()
 		want := s.loopbackToken
 		console := s.consoleHandler
+		webNode := s.webNode
+		webSession := s.webSession
+		guest := s.guestHandler
 		s.mu.Unlock()
+		// Guest surface first: a guest path is never a static file,
+		// and the guest handler does its own auth (share token, or
+		// the loopback token on the VNC owner path).
+		if guest != nil && isGuestPath(r.URL.Path) {
+			guest.ServeHTTP(w, r)
+			return
+		}
+		// Web-node plane (I5-C2): loopback-only, own auth (session
+		// or loopback token, checked inside the handler). It runs
+		// before the console so /web/* and /svc/* are never treated
+		// as static files.
+		if webNode != nil && (r.URL.Path == "/web" || strings.HasPrefix(r.URL.Path, "/web/") ||
+			r.URL.Path == "/svc" || strings.HasPrefix(r.URL.Path, "/svc/")) {
+			webNode.ServeHTTP(w, r)
+			return
+		}
 		if console != nil && !isConnectAPIPath(r.URL.Path) {
 			console.ServeHTTP(w, r)
 			return
 		}
-		if want != "" && !ValidLoopbackToken(want, r.Header.Get(LoopbackTokenHeader)) {
+		if want != "" && !ValidLoopbackToken(want, r.Header.Get(LoopbackTokenHeader)) &&
+			!(webSession != nil && webSession(r.Header.Get("X-Nexus-Web-Session"))) {
 			http.Error(w, "missing or invalid loopback token", http.StatusUnauthorized)
 			return
 		}
@@ -156,7 +238,8 @@ func isConnectAPIPath(p string) bool {
 }
 
 // Handler returns the mux serving every registered service, wrapped
-// in h2c so bidi streaming RPCs (TerminalService.Attach) work over
+// in h2c so streaming RPCs (TerminalService.AttachStream,
+// ShareService.OpenShare) work over
 // cleartext HTTP/2 while unary calls keep working over HTTP/1.1. The
 // daemon does not normally need it (ListenLoopback serves the mux
 // directly), but tests and future embedders do.
@@ -195,8 +278,8 @@ func (s *Server) ListenLoopback(addr string) (string, error) {
 	// One http.Server per Serve call: the QUIC bridge (ServeStream)
 	// runs its own servers against the same mux, and sharing one
 	// http.Server across concurrent Serve calls is not a contract
-	// to rely on. The handler is h2c: Attach is a bidi stream and
-	// a plain HTTP/1.1 server answers it 505 (integration catch,
+	// to rely on. The handler is h2c: AttachStream is a server-streaming
+	// RPC and a plain HTTP/1.1 server answers it 505 (integration catch,
 	// 2026-12-09 — M4's CLI already speaks h2c).
 	go func() {
 		_ = (&http.Server{Handler: s.loopbackHandler()}).Serve(ln)
@@ -218,7 +301,7 @@ func (s *Server) ListenLoopback(addr string) (string, error) {
 // error is expected (listener closed) and swallowed.
 //
 // Lifetime note: no read/write timeout is set here — a streaming RPC
-// (TerminalService.Attach) legitimately idles for minutes, and a
+// (TerminalService.AttachStream) legitimately idles for minutes, and a
 // silent peer holds one goroutine until the stream closes. The relay
 // dispatcher's 30s deadline covered only the peek, not the exchange.
 func (s *Server) ServeStream(stream relay.Stream) {

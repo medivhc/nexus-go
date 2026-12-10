@@ -41,6 +41,18 @@ const (
 	AgentServiceCancelTaskProcedure = "/nexus.v1.AgentService/CancelTask"
 	// AgentServiceAskHumanProcedure is the fully-qualified name of the AgentService's AskHuman RPC.
 	AgentServiceAskHumanProcedure = "/nexus.v1.AgentService/AskHuman"
+	// AgentServiceAnswerQuestionProcedure is the fully-qualified name of the AgentService's
+	// AnswerQuestion RPC.
+	AgentServiceAnswerQuestionProcedure = "/nexus.v1.AgentService/AnswerQuestion"
+	// AgentServiceListQuestionsProcedure is the fully-qualified name of the AgentService's
+	// ListQuestions RPC.
+	AgentServiceListQuestionsProcedure = "/nexus.v1.AgentService/ListQuestions"
+	// AgentServiceWatchQuestionsProcedure is the fully-qualified name of the AgentService's
+	// WatchQuestions RPC.
+	AgentServiceWatchQuestionsProcedure = "/nexus.v1.AgentService/WatchQuestions"
+	// AgentServiceNotifyQuestionProcedure is the fully-qualified name of the AgentService's
+	// NotifyQuestion RPC.
+	AgentServiceNotifyQuestionProcedure = "/nexus.v1.AgentService/NotifyQuestion"
 )
 
 // AgentServiceClient is a client for the nexus.v1.AgentService service.
@@ -54,6 +66,36 @@ type AgentServiceClient interface {
 	// AskHuman asks the owner a structured question (R139); the answer is
 	// data, and the question may wake the owner with a push.
 	AskHuman(context.Context, *connect.Request[v1.AskHumanRequest]) (*connect.Response[v1.AskHumanResponse], error)
+	// AnswerQuestion answers a pending question (R139, I5 A3): the RPC
+	// form of `nexus agent answer`, so an answer no longer depends on
+	// the CLI and the daemon sharing a machine (the file path stays as
+	// the fallback when the daemon is down). Remote (cross-device)
+	// answering dials this RPC over the QUIC control plane; the
+	// dial-out is a follow-up, not part of this method.
+	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
+	// ListQuestions lists pending questions on this daemon (R139, I5
+	// C1): the owner's own questions plus remote notices this daemon
+	// has received. The CLI's file listing stays as the fallback when
+	// the daemon is down.
+	ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error)
+	// WatchQuestions streams question events as they happen (R139, I5
+	// C1): on subscribe it replays every currently pending question,
+	// then pushes each new question (asked), each remote notice
+	// (notice), and each answer (answered) immediately — subscribers
+	// never poll. This is the push/event-stream mechanism C2 consumes
+	// read-only for the console; no second channel exists.
+	WatchQuestions(context.Context, *connect.Request[v1.WatchQuestionsRequest]) (*connect.ServerStreamForClient[v1.WatchQuestionsResponse], error)
+	// NotifyQuestion delivers a question asked on another device to
+	// this daemon (R139, I5 C1, m8 push). It is the daemon-to-daemon
+	// form of the roster-notice dial-out pattern (doc.go ask_human):
+	// the asking daemon dials each roster member best-effort, and the
+	// receiving daemon fans the notice out to its own WatchQuestions
+	// subscribers and logs it. The notice carries no authority — the
+	// question still lives on the asking daemon, and answering it
+	// dials AnswerQuestion there. Admission is roster membership,
+	// enforced by the QUIC control-plane dispatcher before this RPC
+	// is served.
+	NotifyQuestion(context.Context, *connect.Request[v1.NotifyQuestionRequest]) (*connect.Response[v1.NotifyQuestionResponse], error)
 }
 
 // NewAgentServiceClient constructs a client for the nexus.v1.AgentService service. By default, it
@@ -91,15 +133,43 @@ func NewAgentServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(agentServiceMethods.ByName("AskHuman")),
 			connect.WithClientOptions(opts...),
 		),
+		answerQuestion: connect.NewClient[v1.AnswerQuestionRequest, v1.AnswerQuestionResponse](
+			httpClient,
+			baseURL+AgentServiceAnswerQuestionProcedure,
+			connect.WithSchema(agentServiceMethods.ByName("AnswerQuestion")),
+			connect.WithClientOptions(opts...),
+		),
+		listQuestions: connect.NewClient[v1.ListQuestionsRequest, v1.ListQuestionsResponse](
+			httpClient,
+			baseURL+AgentServiceListQuestionsProcedure,
+			connect.WithSchema(agentServiceMethods.ByName("ListQuestions")),
+			connect.WithClientOptions(opts...),
+		),
+		watchQuestions: connect.NewClient[v1.WatchQuestionsRequest, v1.WatchQuestionsResponse](
+			httpClient,
+			baseURL+AgentServiceWatchQuestionsProcedure,
+			connect.WithSchema(agentServiceMethods.ByName("WatchQuestions")),
+			connect.WithClientOptions(opts...),
+		),
+		notifyQuestion: connect.NewClient[v1.NotifyQuestionRequest, v1.NotifyQuestionResponse](
+			httpClient,
+			baseURL+AgentServiceNotifyQuestionProcedure,
+			connect.WithSchema(agentServiceMethods.ByName("NotifyQuestion")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // agentServiceClient implements AgentServiceClient.
 type agentServiceClient struct {
-	submitTask *connect.Client[v1.SubmitTaskRequest, v1.SubmitTaskResponse]
-	taskEvents *connect.Client[v1.TaskEventsRequest, v1.TaskEventsResponse]
-	cancelTask *connect.Client[v1.CancelTaskRequest, v1.CancelTaskResponse]
-	askHuman   *connect.Client[v1.AskHumanRequest, v1.AskHumanResponse]
+	submitTask     *connect.Client[v1.SubmitTaskRequest, v1.SubmitTaskResponse]
+	taskEvents     *connect.Client[v1.TaskEventsRequest, v1.TaskEventsResponse]
+	cancelTask     *connect.Client[v1.CancelTaskRequest, v1.CancelTaskResponse]
+	askHuman       *connect.Client[v1.AskHumanRequest, v1.AskHumanResponse]
+	answerQuestion *connect.Client[v1.AnswerQuestionRequest, v1.AnswerQuestionResponse]
+	listQuestions  *connect.Client[v1.ListQuestionsRequest, v1.ListQuestionsResponse]
+	watchQuestions *connect.Client[v1.WatchQuestionsRequest, v1.WatchQuestionsResponse]
+	notifyQuestion *connect.Client[v1.NotifyQuestionRequest, v1.NotifyQuestionResponse]
 }
 
 // SubmitTask calls nexus.v1.AgentService.SubmitTask.
@@ -122,6 +192,26 @@ func (c *agentServiceClient) AskHuman(ctx context.Context, req *connect.Request[
 	return c.askHuman.CallUnary(ctx, req)
 }
 
+// AnswerQuestion calls nexus.v1.AgentService.AnswerQuestion.
+func (c *agentServiceClient) AnswerQuestion(ctx context.Context, req *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
+	return c.answerQuestion.CallUnary(ctx, req)
+}
+
+// ListQuestions calls nexus.v1.AgentService.ListQuestions.
+func (c *agentServiceClient) ListQuestions(ctx context.Context, req *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {
+	return c.listQuestions.CallUnary(ctx, req)
+}
+
+// WatchQuestions calls nexus.v1.AgentService.WatchQuestions.
+func (c *agentServiceClient) WatchQuestions(ctx context.Context, req *connect.Request[v1.WatchQuestionsRequest]) (*connect.ServerStreamForClient[v1.WatchQuestionsResponse], error) {
+	return c.watchQuestions.CallServerStream(ctx, req)
+}
+
+// NotifyQuestion calls nexus.v1.AgentService.NotifyQuestion.
+func (c *agentServiceClient) NotifyQuestion(ctx context.Context, req *connect.Request[v1.NotifyQuestionRequest]) (*connect.Response[v1.NotifyQuestionResponse], error) {
+	return c.notifyQuestion.CallUnary(ctx, req)
+}
+
 // AgentServiceHandler is an implementation of the nexus.v1.AgentService service.
 type AgentServiceHandler interface {
 	// SubmitTask starts a long task.
@@ -133,6 +223,36 @@ type AgentServiceHandler interface {
 	// AskHuman asks the owner a structured question (R139); the answer is
 	// data, and the question may wake the owner with a push.
 	AskHuman(context.Context, *connect.Request[v1.AskHumanRequest]) (*connect.Response[v1.AskHumanResponse], error)
+	// AnswerQuestion answers a pending question (R139, I5 A3): the RPC
+	// form of `nexus agent answer`, so an answer no longer depends on
+	// the CLI and the daemon sharing a machine (the file path stays as
+	// the fallback when the daemon is down). Remote (cross-device)
+	// answering dials this RPC over the QUIC control plane; the
+	// dial-out is a follow-up, not part of this method.
+	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
+	// ListQuestions lists pending questions on this daemon (R139, I5
+	// C1): the owner's own questions plus remote notices this daemon
+	// has received. The CLI's file listing stays as the fallback when
+	// the daemon is down.
+	ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error)
+	// WatchQuestions streams question events as they happen (R139, I5
+	// C1): on subscribe it replays every currently pending question,
+	// then pushes each new question (asked), each remote notice
+	// (notice), and each answer (answered) immediately — subscribers
+	// never poll. This is the push/event-stream mechanism C2 consumes
+	// read-only for the console; no second channel exists.
+	WatchQuestions(context.Context, *connect.Request[v1.WatchQuestionsRequest], *connect.ServerStream[v1.WatchQuestionsResponse]) error
+	// NotifyQuestion delivers a question asked on another device to
+	// this daemon (R139, I5 C1, m8 push). It is the daemon-to-daemon
+	// form of the roster-notice dial-out pattern (doc.go ask_human):
+	// the asking daemon dials each roster member best-effort, and the
+	// receiving daemon fans the notice out to its own WatchQuestions
+	// subscribers and logs it. The notice carries no authority — the
+	// question still lives on the asking daemon, and answering it
+	// dials AnswerQuestion there. Admission is roster membership,
+	// enforced by the QUIC control-plane dispatcher before this RPC
+	// is served.
+	NotifyQuestion(context.Context, *connect.Request[v1.NotifyQuestionRequest]) (*connect.Response[v1.NotifyQuestionResponse], error)
 }
 
 // NewAgentServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -166,6 +286,30 @@ func NewAgentServiceHandler(svc AgentServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(agentServiceMethods.ByName("AskHuman")),
 		connect.WithHandlerOptions(opts...),
 	)
+	agentServiceAnswerQuestionHandler := connect.NewUnaryHandler(
+		AgentServiceAnswerQuestionProcedure,
+		svc.AnswerQuestion,
+		connect.WithSchema(agentServiceMethods.ByName("AnswerQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
+	agentServiceListQuestionsHandler := connect.NewUnaryHandler(
+		AgentServiceListQuestionsProcedure,
+		svc.ListQuestions,
+		connect.WithSchema(agentServiceMethods.ByName("ListQuestions")),
+		connect.WithHandlerOptions(opts...),
+	)
+	agentServiceWatchQuestionsHandler := connect.NewServerStreamHandler(
+		AgentServiceWatchQuestionsProcedure,
+		svc.WatchQuestions,
+		connect.WithSchema(agentServiceMethods.ByName("WatchQuestions")),
+		connect.WithHandlerOptions(opts...),
+	)
+	agentServiceNotifyQuestionHandler := connect.NewUnaryHandler(
+		AgentServiceNotifyQuestionProcedure,
+		svc.NotifyQuestion,
+		connect.WithSchema(agentServiceMethods.ByName("NotifyQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/nexus.v1.AgentService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AgentServiceSubmitTaskProcedure:
@@ -176,6 +320,14 @@ func NewAgentServiceHandler(svc AgentServiceHandler, opts ...connect.HandlerOpti
 			agentServiceCancelTaskHandler.ServeHTTP(w, r)
 		case AgentServiceAskHumanProcedure:
 			agentServiceAskHumanHandler.ServeHTTP(w, r)
+		case AgentServiceAnswerQuestionProcedure:
+			agentServiceAnswerQuestionHandler.ServeHTTP(w, r)
+		case AgentServiceListQuestionsProcedure:
+			agentServiceListQuestionsHandler.ServeHTTP(w, r)
+		case AgentServiceWatchQuestionsProcedure:
+			agentServiceWatchQuestionsHandler.ServeHTTP(w, r)
+		case AgentServiceNotifyQuestionProcedure:
+			agentServiceNotifyQuestionHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -199,4 +351,20 @@ func (UnimplementedAgentServiceHandler) CancelTask(context.Context, *connect.Req
 
 func (UnimplementedAgentServiceHandler) AskHuman(context.Context, *connect.Request[v1.AskHumanRequest]) (*connect.Response[v1.AskHumanResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.AgentService.AskHuman is not implemented"))
+}
+
+func (UnimplementedAgentServiceHandler) AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.AgentService.AnswerQuestion is not implemented"))
+}
+
+func (UnimplementedAgentServiceHandler) ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.AgentService.ListQuestions is not implemented"))
+}
+
+func (UnimplementedAgentServiceHandler) WatchQuestions(context.Context, *connect.Request[v1.WatchQuestionsRequest], *connect.ServerStream[v1.WatchQuestionsResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.AgentService.WatchQuestions is not implemented"))
+}
+
+func (UnimplementedAgentServiceHandler) NotifyQuestion(context.Context, *connect.Request[v1.NotifyQuestionRequest]) (*connect.Response[v1.NotifyQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("nexus.v1.AgentService.NotifyQuestion is not implemented"))
 }

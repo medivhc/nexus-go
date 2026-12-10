@@ -85,15 +85,28 @@ func (v clientVault) ListSecrets(ctx context.Context) ([]string, error) {
 	return resp.Msg.GetNames(), nil
 }
 
-func (v clientVault) GetSecret(ctx context.Context, name string) ([]byte, error) {
+func (v clientVault) GetSecret(ctx context.Context, name string) ([]byte, vault.Version, error) {
 	resp, err := v.c.Vault.GetSecret(ctx, connect.NewRequest(&nexusv1.GetSecretRequest{Name: name}))
 	if err != nil {
-		return nil, err
+		return nil, vault.Version{}, err
 	}
-	return resp.Msg.GetSecret(), nil
+	ver, err := vault.VersionFromProto(resp.Msg.GetVersionCounter(), resp.Msg.GetVersionOrigin())
+	if err != nil {
+		return nil, vault.Version{}, err
+	}
+	return resp.Msg.GetSecret(), ver, nil
 }
 
-func (v clientVault) PutSecret(ctx context.Context, name string, secret []byte) error {
-	_, err := v.c.Vault.PutSecret(ctx, connect.NewRequest(&nexusv1.PutSecretRequest{Name: name, Secret: secret}))
+// PutSecret carries the version the value was stored under (I5-E1):
+// the origin is always sent (32 bytes, even when the counter is 0),
+// so the receiver can tell a sync push from a local write, which
+// carries no version fields at all.
+func (v clientVault) PutSecret(ctx context.Context, name string, secret []byte, ver vault.Version) error {
+	_, err := v.c.Vault.PutSecret(ctx, connect.NewRequest(&nexusv1.PutSecretRequest{
+		Name:           name,
+		Secret:         secret,
+		VersionCounter: ver.Counter,
+		VersionOrigin:  ver.Origin[:],
+	}))
 	return err
 }

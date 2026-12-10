@@ -223,7 +223,7 @@ func TestClientRemoteVaultAdapter(t *testing.T) {
 	}
 	client := NewClient("http://"+addr, nil)
 	rv := client.RemoteVault()
-	if err := rv.PutSecret(ctx, "adapted", []byte("adapter-value")); err != nil {
+	if err := rv.PutSecret(ctx, "adapted", []byte("adapter-value"), vault.Version{}); err != nil {
 		t.Fatalf("RemoteVault.PutSecret: %v", err)
 	}
 	names, err := rv.ListSecrets(ctx)
@@ -233,12 +233,15 @@ func TestClientRemoteVaultAdapter(t *testing.T) {
 	if len(names) != 1 || names[0] != "adapted" {
 		t.Fatalf("RemoteVault.ListSecrets = %v, want [adapted]", names)
 	}
-	got, err := rv.GetSecret(ctx, "adapted")
+	got, ver, err := rv.GetSecret(ctx, "adapted")
 	if err != nil {
 		t.Fatalf("RemoteVault.GetSecret: %v", err)
 	}
 	if string(got) != "adapter-value" {
 		t.Fatalf("RemoteVault.GetSecret = %q, want adapter-value", got)
+	}
+	if !ver.IsZero() {
+		t.Fatalf("RemoteVault.GetSecret version = %+v, want zero (unversioned put)", ver)
 	}
 }
 
@@ -272,5 +275,105 @@ func TestVaultServiceIdenticalPutDoesNotFireOnPut(t *testing.T) {
 	put("v2") // changed: must fire again
 	if len(pushed) != 2 || pushed[1] != "k" {
 		t.Fatalf("OnPut after changed put = %v, want [k k]", pushed)
+	}
+}
+
+// TestVaultServiceVersionedReceive (I5-E1, M1): the versioned receive
+// path — a stale version is ignored outright, a newer version is
+// adopted, a newer version carrying the same value updates the
+// stored version without firing OnPut, and a malformed version is
+// refused. An unversioned put is still the local path: it assigns a
+// fresh version and fires OnPut when the value changes.
+func TestVaultServiceVersionedReceive(t *testing.T) {
+	ctx := context.Background()
+	v, err := vault.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewVaultService(v)
+	var pushed []string
+	svc.OnPut = func(name string) { pushed = append(pushed, name) }
+	a := mustPeerID(t)
+	b := mustPeerID(t)
+	putVer := func(counter uint64, origin [32]byte, value string) {
+		t.Helper()
+		originBytes := origin
+		if _, err := svc.PutSecret(ctx, connect.NewRequest(&nexusv1.PutSecretRequest{
+			Name:           "k",
+			Secret:         []byte(value),
+			VersionCounter: counter,
+			VersionOrigin:  originBytes[:],
+		})); err != nil {
+			t.Fatalf("PutSecret(%d, %q): %v", counter, value, err)
+		}
+	}
+	get := func() (string, vault.Version) {
+		t.Helper()
+		resp, err := svc.GetSecret(ctx, connect.NewRequest(&nexusv1.GetSecretRequest{Name: "k"}))
+		if err != nil {
+			t.Fatalf("GetSecret: %v", err)
+		}
+		ver, err := vault.VersionFromProto(resp.Msg.GetVersionCounter(), resp.Msg.GetVersionOrigin())
+		if err != nil {
+			t.Fatalf("VersionFromProto: %v", err)
+		}
+		return string(resp.Msg.GetSecret()), ver
+	}
+
+	// Newer version adopted, OnPut fires.
+	putVer(5, a, "v5")
+	if got, ver := get(); got != "v5" || ver.Counter != 5 || ver.Origin != a {
+		t.Fatalf("after (5,A) v5: value %q version %+v, want v5 (5,A)", got, ver)
+	}
+	if len(pushed) != 1 {
+		t.Fatalf("OnPut after first versioned put = %v, want [k]", pushed)
+	}
+	// Stale version ignored: no adoption, no OnPut.
+	putVer(1, a, "v1")
+	if got, ver := get(); got != "v5" || ver.Counter != 5 {
+		t.Fatalf("after stale (1,A) v1: value %q version %+v, want v5 (5,A)", got, ver)
+	}
+	if len(pushed) != 1 {
+		t.Fatalf("OnPut after stale put = %v, want still [k]", pushed)
+	}
+	// Newer version, same value: version advances, no OnPut.
+	putVer(6, b, "v5")
+	if got, ver := get(); got != "v5" || ver.Counter != 6 || ver.Origin != b {
+		t.Fatalf("after (6,B) v5: value %q version %+v, want v5 (6,B)", got, ver)
+	}
+	if len(pushed) != 1 {
+		t.Fatalf("OnPut after newer-same-value put = %v, want still [k] (no echo)", pushed)
+	}
+	// Newer version, new value: adopted, OnPut fires.
+	putVer(7, b, "v6")
+	if got, _ := get(); got != "v6" {
+		t.Fatalf("after (7,B) v6: value %q, want v6", got)
+	}
+	if len(pushed) != 2 {
+		t.Fatalf("OnPut after newer changed put = %v, want [k k]", pushed)
+	}
+	// Malformed version (short origin) is refused, store untouched.
+	if _, err := svc.PutSecret(ctx, connect.NewRequest(&nexusv1.PutSecretRequest{
+		Name:           "k",
+		Secret:         []byte("bad"),
+		VersionCounter: 8,
+		VersionOrigin:  []byte{1, 2, 3},
+	})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("PutSecret(short origin) code = %v, want InvalidArgument", connect.CodeOf(err))
+	}
+	if got, _ := get(); got != "v6" {
+		t.Fatalf("after malformed put: value %q, want v6", got)
+	}
+	// Unversioned put: local path, fresh version (counter 8), fires.
+	if _, err := svc.PutSecret(ctx, connect.NewRequest(&nexusv1.PutSecretRequest{
+		Name: "k", Secret: []byte("v7"),
+	})); err != nil {
+		t.Fatalf("unversioned PutSecret: %v", err)
+	}
+	if got, ver := get(); got != "v7" || ver.Counter != 8 {
+		t.Fatalf("after unversioned put: value %q version %+v, want v7 counter 8", got, ver)
+	}
+	if len(pushed) != 3 {
+		t.Fatalf("OnPut at end = %v, want [k k k]", pushed)
 	}
 }

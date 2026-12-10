@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
+	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
@@ -91,18 +94,21 @@ func cmdDevices(args []string) error {
 	if len(devices) == 0 {
 		fmt.Println("no devices yet: create a network first (nexus join <code> or init as manager)")
 	} else {
-		fmt.Printf("%-20s %-10s %-7s %s\n", "NAME", "PEERID", "ONLINE", "VERSION")
+		fmt.Printf("%-20s %-10s %-7s %-8s %-30s %s\n", "NAME", "PEERID", "ONLINE", "VERSION", "CAPS", "MACHINE")
 		for _, d := range devices {
 			online := "no"
 			if d.Online {
 				online = "yes"
 			}
-			fmt.Printf("%-20s %-10s %-7s %s\n",
+			fmt.Printf("%-20s %-10s %-7s %-8s %-30s %s\n",
 				truncateName(string(d.Name), 20),
 				hex.EncodeToString(d.PeerID[:])[:8],
 				online,
-				d.Version)
+				d.Version,
+				strings.Join(enabledCaps(d.Caps), ","),
+				shortMachineID(d.MachineID))
 		}
+		printSameMachineGroups(devices)
 	}
 	// The refresh failure is reported after the listing: the stale
 	// roster is still useful to see, but the command must fail so a
@@ -173,6 +179,62 @@ func truncateName(s string, n int) string {
 		return s[:n]
 	}
 	return s[:n-3] + "..."
+}
+
+// enabledCaps lists the capability labels a device actually supports
+// (R148): a cap with value "0" is explicitly unsupported (files=0
+// on every I5 daemon — the protocol is not in the tree yet) and is
+// not listed; an absent cap is a downgrade, also not listed. The
+// result is sorted, so the column is stable run to run.
+func enabledCaps(caps core.CapabilitySet) []string {
+	out := make([]string, 0, len(caps))
+	for name, v := range caps {
+		if v != "" && v != "0" {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// shortMachineID renders the machine id the way the PEERID column
+// renders the peer id: the first 8 characters, "-" when the device
+// never reported one (admitted by an older binary, or the platform
+// could not provide one).
+func shortMachineID(id string) string {
+	if id == "" {
+		return "-"
+	}
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+// printSameMachineGroups notes the devices that share one machine
+// (R148): two roster entries with the same MachineID are nodes on
+// the same physical/virtual machine — e.g. a daemon and a second
+// node on one laptop. Entries with no machine id are never grouped:
+// "unknown" is not an identity.
+func printSameMachineGroups(devices []core.Device) {
+	groups := map[string][]string{}
+	order := []string{}
+	for _, d := range devices {
+		if d.MachineID == "" {
+			continue
+		}
+		if _, ok := groups[d.MachineID]; !ok {
+			order = append(order, d.MachineID)
+		}
+		groups[d.MachineID] = append(groups[d.MachineID], string(d.Name))
+	}
+	for _, id := range order {
+		names := groups[id]
+		if len(names) < 2 {
+			continue
+		}
+		fmt.Printf("same machine: %s share machine %s\n", strings.Join(names, ", "), shortMachineID(id))
+	}
 }
 
 // hasHelpFlag reports whether args ask for help; shared by the

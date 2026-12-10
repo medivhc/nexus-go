@@ -26,6 +26,10 @@
 //	  "started_at_unix": 1730000000,
 //	  "listen_addr": ":4433",      // QUIC UDP listen address (default :4433)
 //	  "control_addr": "127.0.0.1:4434" // optional: M3 Connect control plane (TCP, loopback)
+//	  "tun_name": "nexus0",        // TUN interface name, when TUN is enabled (R43, I5-B3)
+//	  "tun_addr": "100.64.1.2",    // this node's TUN address (100.64.0.0/10)
+//	  "tun_ok": true,              // false when TUN failed to come up; absent on old daemons
+//	  "tun_error": ""              // why TUN is down, when tun_ok is false
 //	}
 //
 // The listener check reads this file: missing file means "daemon not
@@ -40,18 +44,26 @@ package doctor
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/platform"
+	"github.com/medivhc/nexus-go/internal/relay"
 	"github.com/medivhc/nexus-go/internal/transport"
 )
 
@@ -117,6 +129,10 @@ type IdentityReader interface {
 	// non-managing device; RootPublic is the fallback for that case.
 	RootPublic() (ed25519.PublicKey, error)
 	Roster() ([]core.Device, error)
+	// RecoveryCheck reports the transcription-verification state
+	// (R144) for the current root generation: whether the operator
+	// has copied the recovery code and proved the copy by re-entry.
+	RecoveryCheck() (identity.RecoveryCheck, error)
 }
 
 // Options configures a Runner. Zero values are replaced with defaults by
@@ -140,19 +156,31 @@ type Options struct {
 	ListenAddr string
 	// DialTimeout bounds each peer dial. Default 3s.
 	DialTimeout time.Duration
+	// ListInterfaces lists network interfaces for the TUN check
+	// (R149). Nil means the live system interfaces (net.Interfaces);
+	// tests inject a fake. The check only reads names + addresses.
+	ListInterfaces func() ([]InterfaceInfo, error)
 	// Now is the clock, injected for tests. Default time.Now.
 	Now func() time.Time
 }
 
+// InterfaceInfo is one network interface as the TUN check sees it:
+// a name and its addresses.
+type InterfaceInfo struct {
+	Name  string
+	Addrs []netip.Addr
+}
+
 // Runner runs the I1 doctor checks.
 type Runner struct {
-	homeDir     string
-	store       IdentityReader
-	transport   transport.Transport
-	skipRemote  bool
-	listenAddr  string
-	dialTimeout time.Duration
-	now         func() time.Time
+	homeDir        string
+	store          IdentityReader
+	transport      transport.Transport
+	skipRemote     bool
+	listenAddr     string
+	dialTimeout    time.Duration
+	listInterfaces func() ([]InterfaceInfo, error)
+	now            func() time.Time
 }
 
 // DefaultListenAddr is the daemon QUIC listen address (DESIGN §3 / task).
@@ -167,11 +195,7 @@ func ResolveHomeDir() (string, error) {
 	if dir := os.Getenv("NEXUS_HOME"); dir != "" {
 		return dir, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("cannot locate home directory: %w", err)
-	}
-	return filepath.Join(home, ".nexus"), nil
+	return platform.DaemonHomeDir()
 }
 
 // NewRunner builds a Runner, applying defaults. Store is required.
@@ -199,15 +223,48 @@ func NewRunner(opts Options) (*Runner, error) {
 	if now == nil {
 		now = time.Now
 	}
+	listInterfaces := opts.ListInterfaces
+	if listInterfaces == nil {
+		listInterfaces = listSystemInterfaces
+	}
 	return &Runner{
-		homeDir:     homeDir,
-		store:       opts.Store,
-		transport:   opts.Transport,
-		skipRemote:  opts.SkipRemote,
-		listenAddr:  listenAddr,
-		dialTimeout: dialTimeout,
-		now:         now,
+		homeDir:        homeDir,
+		store:          opts.Store,
+		transport:      opts.Transport,
+		skipRemote:     opts.SkipRemote,
+		listenAddr:     listenAddr,
+		dialTimeout:    dialTimeout,
+		listInterfaces: listInterfaces,
+		now:            now,
 	}, nil
+}
+
+// listSystemInterfaces reads the live network interfaces (names +
+// addresses) for the TUN check.
+func listSystemInterfaces() ([]InterfaceInfo, error) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]InterfaceInfo, 0, len(ifs))
+	for _, iface := range ifs {
+		addrs, _ := iface.Addrs()
+		var ips []netip.Addr
+		for _, a := range addrs {
+			ip, _, err := net.ParseCIDR(a.String())
+			if err != nil {
+				continue
+			}
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				// net.ParseCIDR hands back a 16-byte IPv4-mapped
+				// IPv6 slice; Unmap it to a plain IPv4 addr, or
+				// it never equals the daemon.json address.
+				ips = append(ips, addr.Unmap())
+			}
+		}
+		out = append(out, InterfaceInfo{Name: iface.Name, Addrs: ips})
+	}
+	return out, nil
 }
 
 // HomeDir returns the state directory this Runner reads.
@@ -243,7 +300,12 @@ func (r *Runner) Run(ctx context.Context, emit func(Check)) Report {
 	roster, rosterCheck := r.checkRoster()
 	run(rosterCheck)
 	run(r.checkRootKey())
+	run(r.checkRecovery())
 	run(r.checkListener())
+	run(r.checkStartup())
+	run(r.checkTUN())
+	run(r.checkController())
+	run(r.checkRelayCounters())
 	if !r.skipRemote {
 		for _, c := range r.checkPeerDial(ctx, roster) {
 			run(c)
@@ -382,6 +444,147 @@ type daemonStatus struct {
 	StartedAtUnix int64  `json:"started_at_unix"`
 	ListenAddr    string `json:"listen_addr"`
 	ControlAddr   string `json:"control_addr"`
+	// Entry status (遗留 22, I5-D6): the daemon records whether the
+	// unified entry (SOCKS5+HTTP) came up. EntryOK is a plain bool
+	// — a missing field reads false, which is the honest answer
+	// for a daemon predating entry reporting (it cannot claim an
+	// entry it never reported). The external-controller (I5-D6,
+	// M7 note) is separate: ControllerOK is a pointer so "absent"
+	// (a daemon predating controller reporting) reads differently
+	// from false, like TunOK below.
+	EntryOK         bool   `json:"entry_ok"`
+	EntryError      string `json:"entry_error,omitempty"`
+	ControllerOK    *bool  `json:"controller_ok,omitempty"`
+	ControllerError string `json:"controller_error,omitempty"`
+	ControllerAddr  string `json:"controller_addr,omitempty"`
+	// TUN status (R43/R149, I5-B3): the daemon reports its TUN
+	// interface here. TunOK is a pointer so "absent" (a daemon
+	// predating TUN status) reads differently from false.
+	TunName  string `json:"tun_name,omitempty"`
+	TunAddr  string `json:"tun_addr,omitempty"`
+	TunOK    *bool  `json:"tun_ok,omitempty"`
+	TunError string `json:"tun_error,omitempty"`
+	// Startup summary (R154, I5-C3): the redacted start command and
+	// the first 16 hex chars of the live binary's SHA-256 at start.
+	// A reader that hashes the binary on disk and finds a different
+	// value knows the binary was replaced under this running daemon.
+	ArgsSummary  string `json:"args_summary,omitempty"`
+	BinarySHA256 string `json:"binary_sha256,omitempty"`
+}
+
+// checkRecovery verifies the recovery code was copied and its copy
+// proved by re-entry (R144, I5-C3). Only the managing device can
+// answer: members pass with "the code lives on the managing device",
+// and a device with no network yet passes with "no code exists yet".
+// An unverified manager warns — the network still works, but the
+// root is one disk failure away from unrecoverable.
+func (r *Runner) checkRecovery() Check {
+	const name = "recovery"
+	root, err := r.store.Root()
+	if err != nil {
+		if errors.Is(err, identity.ErrNoRoot) {
+			return Check{Name: name, Status: StatusPass,
+				Detail: "no network yet — no recovery code exists"}
+		}
+		if errors.Is(err, identity.ErrNotManagingDevice) {
+			return Check{Name: name, Status: StatusPass,
+				Detail: "not the managing device — the recovery code lives on the managing device"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot read recovery state: %v", err),
+			Hint:   "check the state directory permissions"}
+	}
+	if len(root.Private) == 0 {
+		return Check{Name: name, Status: StatusPass,
+			Detail: "not the managing device — the recovery code lives on the managing device"}
+	}
+	check, err := r.store.RecoveryCheck()
+	if err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot read recovery state: %v", err),
+			Hint:   "check the state directory permissions"}
+	}
+	if check.Verified {
+		return Check{Name: name, Status: StatusPass,
+			Detail: fmt.Sprintf("recovery code for generation %d verified by re-entry %s",
+				check.Generation, check.VerifiedAt.Format(time.RFC3339))}
+	}
+	return Check{Name: name, Status: StatusWarn,
+		Detail: fmt.Sprintf("recovery code for generation %d has not been transcription-verified — a mistyped copy would only be discovered when the root is needed", check.Generation),
+		Hint:   "copy the code (`nexus recover show`) and prove the copy with `nexus recover --verify`"}
+}
+
+// checkStartup reports the daemon's start arguments (redacted, R154)
+// and whether a restart is pending: an upgrade staged and awaiting
+// restart (upgrade.json state), or the binary on disk no longer
+// matching the hash the running daemon recorded at start. Either
+// leg alone is enough — a staged upgrade with the old binary still
+// on disk is pending, and a replaced binary with no upgrade record
+// is pending too.
+func (r *Runner) checkStartup() Check {
+	const name = "startup"
+	raw, err := os.ReadFile(filepath.Join(r.homeDir, "daemon.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: "daemon not running — no startup args to report",
+				Hint:   "start the daemon; its start command and binary hash are then recorded in daemon.json"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon status file unreadable: %v", err),
+			Hint:   "check the permissions on daemon.json, or restart the daemon to rewrite it"}
+	}
+	var st daemonStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon.json is malformed: %v", err),
+			Hint:   "delete the stale daemon.json and restart the daemon to rewrite it"}
+	}
+	if up, uerr := os.ReadFile(filepath.Join(r.homeDir, "upgrade.json")); uerr == nil {
+		var us struct {
+			State         string `json:"state"`
+			TargetVersion string `json:"target_version"`
+		}
+		if json.Unmarshal(up, &us) == nil && us.State == "awaiting-restart" {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: fmt.Sprintf("restart pending: upgrade to %s is staged — restart the daemon to take it (started %s with: %s)",
+					us.TargetVersion, time.Unix(st.StartedAtUnix, 0).Format(time.RFC3339), st.ArgsSummary),
+				Hint: "restart the daemon (`nexus upgrade apply` or the service manager)"}
+		}
+	}
+	if st.BinarySHA256 != "" {
+		if current := executableSHA256Prefix(); current != "" && current != st.BinarySHA256 {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: fmt.Sprintf("restart pending: the binary on disk changed since this daemon started (was %s, now %s) — the running daemon is still the old binary",
+					st.BinarySHA256, current),
+				Hint: "restart the daemon to run the new binary"}
+		}
+	}
+	detail := fmt.Sprintf("daemon %s started %s", st.Version, time.Unix(st.StartedAtUnix, 0).Format(time.RFC3339))
+	if st.ArgsSummary != "" {
+		detail += fmt.Sprintf(" with: %s", st.ArgsSummary)
+	}
+	return Check{Name: name, Status: StatusPass, Detail: detail}
+}
+
+// executableSHA256Prefix returns the first 16 hex characters of the
+// running binary's SHA-256 (R154), or "" when it cannot be read.
+// Mirrors the daemon's own recording in cmd/nexus/daemon.go.
+func executableSHA256Prefix() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(sum.Sum(nil))[:16]
 }
 
 // checkListener verifies the daemon is listening, using the address named
@@ -478,6 +681,217 @@ func loopbackAddr(listenAddr string) string {
 	}
 }
 
+// checkTUN verifies the TUN interface (R149: the TUN-network half
+// of the local self-check; the listener half is checkListener).
+// It trusts daemon.json for what the daemon claims (interface name,
+// address, up/down) and verifies the claim against the live
+// interfaces — a daemon that says TUN is up while the interface
+// is gone fails, instead of passing on a stale file.
+//
+//   - No daemon.json: warn (the daemon is not running; the
+//     listener check already says so).
+//   - No TUN status in daemon.json: warn (a daemon predating TUN
+//     status reporting).
+//   - tun_ok=false: warn with the recorded reason. TUN being down
+//     does not fail the run: the daemon still serves QUIC, and a
+//     light node (or an unsupported platform, or a sandbox
+//     without CAP_NET_ADMIN) legitimately has no TUN.
+//   - tun_ok=true: the interface must exist with the recorded
+//     address, or the check fails.
+func (r *Runner) checkTUN() Check {
+	const name = "tun"
+	raw, err := os.ReadFile(filepath.Join(r.homeDir, "daemon.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: "daemon status file daemon.json not found — cannot verify the TUN interface (daemon does not appear to be running)",
+				Hint:   "start the daemon so it writes daemon.json and brings up its TUN interface"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon status file unreadable: %v", err),
+			Hint:   "check the permissions on daemon.json, or restart the daemon to rewrite it"}
+	}
+	var st daemonStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon.json is malformed: %v", err),
+			Hint:   "delete the stale daemon.json and restart the daemon to rewrite it"}
+	}
+	if st.TunOK == nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: "daemon.json has no TUN status (this daemon predates TUN status reporting)",
+			Hint:   "restart the daemon so it reports its TUN interface in daemon.json"}
+	}
+	if !*st.TunOK {
+		reason := st.TunError
+		if reason == "" {
+			reason = "TUN did not come up (no reason recorded)"
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("TUN interface is down: %s", reason),
+			Hint:   "the daemon still serves QUIC without TUN; to become a full node, run it where TUN is supported (Linux, as root or with CAP_NET_ADMIN) and without --tun off"}
+	}
+	addr, err := netip.ParseAddr(st.TunAddr)
+	if err != nil || !addr.Is4() {
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("daemon reports TUN up but names an unusable address %q", st.TunAddr),
+			Hint:   "restart the daemon so it re-derives its TUN address from its PeerID"}
+	}
+	ifaces, err := r.listInterfaces()
+	if err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("cannot list network interfaces to verify TUN: %v", err),
+			Hint:   "re-run `nexus doctor` when the system can list interfaces"}
+	}
+	for _, iface := range ifaces {
+		if iface.Name != st.TunName {
+			continue
+		}
+		for _, a := range iface.Addrs {
+			// Compare unmapped: a lister may hand back a
+			// 4-in-6 form of the same IPv4 address.
+			if a.Unmap() == addr.Unmap() {
+				return Check{Name: name, Status: StatusPass,
+					Detail: fmt.Sprintf("TUN interface %s up with address %s (100.64.0.0/10)", st.TunName, addr)}
+			}
+		}
+		return Check{Name: name, Status: StatusFail,
+			Detail: fmt.Sprintf("TUN interface %s exists but does not hold address %s", st.TunName, addr),
+			Hint:   "the TUN device lost its address; restart the daemon to recreate it"}
+	}
+	return Check{Name: name, Status: StatusFail,
+		Detail: fmt.Sprintf("daemon reports TUN up on %s (%s) but no such interface exists", st.TunName, addr),
+		Hint:   "the TUN device is gone while the daemon still runs; restart the daemon to recreate it"}
+}
+
+// checkController verifies the mihomo external-controller (the
+// diagnosis API on 127.0.0.1:9090 by default, I5-D6, M7 note). It
+// mirrors checkTUN: the start-time status in daemon.json
+// (controller_ok, written by the daemon at Start) plus a live
+// probe, so a controller that died after start is caught too.
+// Severity is warn throughout, never fail: the controller is the
+// diagnosis API only — the daemon keeps serving QUIC and the
+// unified entry with it down, exactly as entry_ok stays true when
+// 9090 fails (M7定性). A controller that was never configured
+// passes: there is nothing to check.
+func (r *Runner) checkController() Check {
+	const name = "controller"
+	raw, err := os.ReadFile(filepath.Join(r.homeDir, "daemon.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return Check{Name: name, Status: StatusWarn,
+				Detail: "daemon status file daemon.json not found — cannot verify the external-controller (daemon does not appear to be running)",
+				Hint:   "start the daemon so it writes daemon.json and brings up its external-controller"}
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon status file unreadable: %v", err),
+			Hint:   "check the permissions on daemon.json, or restart the daemon to rewrite it"}
+	}
+	var st daemonStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon.json is malformed: %v", err),
+			Hint:   "delete the stale daemon.json and restart the daemon to rewrite it"}
+	}
+	if st.ControllerAddr == "" {
+		return Check{Name: name, Status: StatusPass,
+			Detail: "external-controller not configured — no diagnosis API to check"}
+	}
+	if st.ControllerOK == nil {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: "daemon.json has no external-controller status (this daemon predates controller status reporting)",
+			Hint:   "restart the daemon so it reports its external-controller in daemon.json"}
+	}
+	if !*st.ControllerOK {
+		reason := st.ControllerError
+		if reason == "" {
+			reason = "external-controller did not come up (no reason recorded)"
+		}
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("external-controller %s is down: %s", st.ControllerAddr, reason),
+			Hint:   "the daemon still serves QUIC and the unified entry without it; restart the daemon, and if the port stays held, find the process holding it (the diagnosis API is unavailable until it is free)"}
+	}
+	// Reported up at start: prove it still answers now. A bare TCP
+	// dial would pass for any squatter, so the probe is the same
+	// /version check the daemon runs at Start: HTTP 200 with a
+	// mihomo version in the body.
+	if ok, why := controllerVersionOnce(st.ControllerAddr); !ok {
+		return Check{Name: name, Status: StatusWarn,
+			Detail: fmt.Sprintf("daemon reported the external-controller up at start, but it does not answer now (%s): %s", st.ControllerAddr, why),
+			Hint:   "the diagnosis API died after start; restart the daemon to bring it back"}
+	}
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("external-controller %s answering /version", st.ControllerAddr)}
+}
+
+// controllerVersionOnce GETs the external-controller's /version
+// endpoint once and reports whether it answers as mihomo's
+// controller (HTTP 200 with a "version" field). It mirrors the
+// daemon's start-time probe in internal/routing (mihomo.go);
+// doctor keeps its own copy so it does not import routing — the
+// same reason checkTUN verifies the interface itself instead of
+// asking another package.
+func controllerVersionOnce(addr string) (bool, string) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/version")
+	if err != nil {
+		return false, fmt.Sprintf("GET /version: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Sprintf("GET /version: HTTP %d", resp.StatusCode)
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return false, fmt.Sprintf("GET /version: bad JSON: %v", err)
+	}
+	if body.Version == "" {
+		return false, "GET /version: no version in response (not mihomo's controller?)"
+	}
+	return true, ""
+}
+
+// checkRelayCounters reports the relay accept/dial counters
+// (I5-E2, m3): the minimal production consumer for AcceptCounts /
+// DialFailureCounts, which previously had no reader outside tests
+// (the recorders — relay.RecordAccept / RecordDialFailure — were
+// production, the snapshots were not). The counters are cumulative
+// since the daemon started, so the check always passes: a past
+// transient failure must not warn forever. The numbers are the
+// point — a storm's drain rate and failure reasons in `nexus
+// doctor` output instead of only in log greps.
+func (r *Runner) checkRelayCounters() Check {
+	const name = "relay-counters"
+	accepts := relay.AcceptCounts()
+	dialFails := relay.DialFailureCounts()
+	if len(accepts) == 0 && len(dialFails) == 0 {
+		return Check{Name: name, Status: StatusPass,
+			Detail: "no relay accept or dial activity recorded yet (counters start at zero per process)"}
+	}
+	return Check{Name: name, Status: StatusPass,
+		Detail: fmt.Sprintf("accepts: %s; dial failures: %s", formatCounts(accepts), formatCounts(dialFails))}
+}
+
+// formatCounts renders a per-reason counter map as "k=v, k=v" with
+// sorted keys, or "none" when empty.
+func formatCounts(m map[string]uint64) string {
+	if len(m) == 0 {
+		return "none"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(m))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // checkPeerDial dials every online roster peer (except ourselves) through
 // the injected transport and reports one check per peer.
 func (r *Runner) checkPeerDial(ctx context.Context, roster []core.Device) []Check {
@@ -547,6 +961,26 @@ func (r *Runner) checkPeerDial(ctx context.Context, roster []core.Device) []Chec
 
 // checkClock sanity-checks the local clock against roster LastSeen values:
 // a LastSeen more than an hour in the future means somebody's clock is off.
+//
+// How to trigger this branch on real hardware (§8.4, verified I5-A2):
+// set the checking member's clock back 90 minutes (disable NTP first so
+// the skew sticks, restore the clock right after; the skew window is
+// ~30s), then run `nexus doctor`: it reports "LastSeen is more than 1h
+// in the future" (6 passed, 1 warning); restoring the clock self-heals
+// to 7/7 within a minute. Trigger script:
+// ~/workspace/nexus-go-rewrite/i5a2-clock-trigger.sh.
+//
+// Freshness premise: LastSeen is stamped by the manager's clock at join
+// (internal/relay/join.go:239) and saved verbatim by the member
+// (join.go:826, never re-stamped on sync), so the check compares the
+// roster's LastSeen against the checker's local now. The skew must
+// therefore be on the checker (member) relative to the manager —
+// dialing the manager's clock back re-stamps LastSeen and masks the
+// branch. The roster file is also only refreshed on a roster version
+// change, so a stale LastSeen (hours old) stays in the past even after
+// a 90-minute dial-back and the check will not fire: re-test only with
+// a fresh LastSeen (a roster version change or a new join within
+// ~30 minutes), or compute the dial-back from the LastSeen age + 1h.
 func (r *Runner) checkClock(roster []core.Device) Check {
 	const name = "clock"
 	if roster == nil {

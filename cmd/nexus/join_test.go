@@ -170,3 +170,31 @@ func TestManagerAddrsForIncludesVia(t *testing.T) {
 		t.Fatalf("managerAddrsFor (via already recorded) = %v, want [10.144.144.4:4433]", got)
 	}
 }
+
+// TestOrderAdvertisedAddrs (minor 5): the Clash TUN gateway
+// 198.18.0.1 and the rest of 198.18.0.0/15 are never advertised;
+// the mesh address comes first so the printed manager address is
+// the reachable one.
+func TestOrderAdvertisedAddrs(t *testing.T) {
+	ips := []netip.Addr{
+		netip.MustParseAddr("192.168.1.5"),
+		netip.MustParseAddr("198.18.0.1"),
+		netip.MustParseAddr("10.144.144.3"),
+		netip.MustParseAddr("198.19.200.3"),
+		netip.MustParseAddr("172.17.0.5"),
+		netip.MustParseAddr("203.0.113.7"),
+	}
+	got := orderAdvertisedAddrs(ips, 4433)
+	want := []string{"10.144.144.3:4433", "192.168.1.5:4433", "172.17.0.5:4433", "203.0.113.7:4433"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i, w := range want {
+		if got[i] != w {
+			t.Fatalf("position %d: got %v, want %v (full: %v)", i, got[i], w, got)
+		}
+	}
+	if len(orderAdvertisedAddrs([]netip.Addr{netip.MustParseAddr("198.18.0.1")}, 4433)) != 0 {
+		t.Fatalf("benchmark-only input must advertise nothing")
+	}
+}

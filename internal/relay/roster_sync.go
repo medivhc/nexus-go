@@ -294,6 +294,20 @@ func (h *RosterSyncHandler) HandleAs(ctx context.Context, peer core.PeerID, stre
 		return h.fail(stream, peer, errors.New("roster-sync: requester is not a roster member"))
 	}
 
+	// Liveness evidence (I5-E, F1): a member that reaches the
+	// manager for a version query, a query-versions, or a pull is
+	// alive now. Every member queries at least every
+	// RosterSyncInterval (5 minutes), so this touch is the
+	// heartbeat the stale-offline sweep reads — without it, a
+	// member's LastSeen would freeze at its last announce (start /
+	// address change) and the sweep would mistake a live, stable
+	// member for a dead one. Best-effort: a touch failure must not
+	// fail the sync, and a store without the capability simply
+	// keeps the old stamp.
+	if dt, ok := h.Store.(deviceToucher); ok {
+		_ = dt.TouchDevice(peer, time.Now())
+	}
+
 	roster, err := h.Store.Roster()
 	if err != nil {
 		return h.fail(stream, peer, fmt.Errorf("roster-sync: read roster: %w", err))
@@ -860,6 +874,12 @@ type Syncer struct {
 	// SelfKey signs the announcement; without it no announce is sent.
 	AdvertiseAddrs []netip.AddrPort
 	SelfKey        ed25519.PrivateKey
+	// SelfDesc, when set, is this daemon's self-description
+	// (version, caps, machine id — R148). maybeAnnounce sends it
+	// with the addresses (op 0x0A, falling back to op 0x09 on an
+	// older manager), so a version upgrade or a capability change
+	// converges the same way a listen-port change does.
+	SelfDesc SelfDesc
 
 	mu        sync.Mutex
 	status    SyncStatus
@@ -992,14 +1012,16 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 	}
 }
 
-// maybeAnnounce re-advertises this device's listen addresses to the
-// manager when the freshly pulled roster still shows different ones
-// for this device (see Syncer.AdvertiseAddrs). Best-effort: a
-// failure is logged and retried after the next successful pull, and
-// the manager device never announces (its own entry is fixed by
-// RefreshOwnEntry at daemon start).
+// maybeAnnounce re-advertises this device's listen addresses (and,
+// when SelfDesc is set, its self-description) to the manager when
+// the freshly pulled roster still shows different ones for this
+// device (see Syncer.AdvertiseAddrs). Best-effort: a failure is
+// logged and retried after the next successful pull, and the manager
+// device never announces (its own entry is fixed by RefreshOwnEntry
+// at daemon start).
 func (s *Syncer) maybeAnnounce(ctx context.Context) {
-	if len(s.AdvertiseAddrs) == 0 || s.SelfKey == nil {
+	advertiseAddrs := s.advertiseAddrs()
+	if len(advertiseAddrs) == 0 || s.SelfKey == nil {
 		return
 	}
 	if _, err := s.Store.Root(); err == nil {
@@ -1013,7 +1035,13 @@ func (s *Syncer) maybeAnnounce(ctx context.Context) {
 		if d.PeerID != s.Self {
 			continue
 		}
-		if addrsEqual(d.Addrs, s.AdvertiseAddrs) {
+		// A zero SelfDesc (version "") means "addresses only": an
+		// unset descriptor must not keep the entry looking stale.
+		stale := !addrsEqual(d.Addrs, advertiseAddrs)
+		if s.SelfDesc.Version != "" && !selfDescEqual(d, s.SelfDesc) {
+			stale = true
+		}
+		if !stale {
 			return
 		}
 		ms, ok := s.Store.(ManagerSource)
@@ -1024,18 +1052,46 @@ func (s *Syncer) maybeAnnounce(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		version, err := AnnounceAddrs(ctx, s.Transport, s.Pool, rec.Peer, ResolveManagerAddrs(s.Store, rec), s.AdvertiseAddrs, s.Self, s.SelfKey)
+		version, selfApplied, err := AnnounceSelfOrAddrs(ctx, s.Transport, s.Pool, rec.Peer, ResolveManagerAddrs(s.Store, rec), advertiseAddrs, s.SelfDesc, s.Self, s.SelfKey)
 		if err != nil {
-			s.logf("announce-addrs failed (keeping last known roster): %v", err)
+			s.logf("announce-self failed (keeping last known roster): %v", err)
 			return
 		}
-		s.logf("announce-addrs: manager updated roster to version %d", version)
+		if selfApplied {
+			s.logf("announce-self: manager updated roster to version %d", version)
+		} else {
+			s.logf("announce-addrs (manager predates self-announce): manager updated roster to version %d", version)
+		}
 		s.Trigger() // pull the corrected roster promptly
 		return
 	}
 }
 
-// --- manager-side watcher: push notices + terminate revoked ---
+// SetAdvertiseAddrs replaces the addresses maybeAnnounce compares
+// the roster against (I5-D2, M-1): the daemon recomputes its listen
+// addresses periodically, and an interface address that vanished
+// (DHCP change, unplugged LAN) must leave the roster instead of
+// being dialed forever — the startup snapshot alone never learned
+// about it. It reports whether the set changed (order-insensitive).
+// It is safe to call from any goroutine; maybeAnnounce reads the
+// same field under the same mutex.
+func (s *Syncer) SetAdvertiseAddrs(addrs []netip.AddrPort) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if addrsEqual(s.AdvertiseAddrs, addrs) {
+		return false
+	}
+	s.AdvertiseAddrs = append([]netip.AddrPort(nil), addrs...)
+	return true
+}
+
+// advertiseAddrs snapshots the current announce addresses under the
+// mutex (see SetAdvertiseAddrs).
+func (s *Syncer) advertiseAddrs() []netip.AddrPort {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]netip.AddrPort(nil), s.AdvertiseAddrs...)
+}
 
 // RosterWatcher runs on the managing device only (Run returns
 // immediately elsewhere). It polls the local roster version; when the
@@ -1114,6 +1170,28 @@ func (w *RosterWatcher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		// Manager-side hygiene (I5-E2, m4): drop addresses
+		// un-re-announced past StaleAddrTTL before the version
+		// snapshot, so a prune bumps the version and the notice
+		// below carries it to members in the same tick. A no-op
+		// prune costs one roster read — the snapshot does the
+		// same — and never writes.
+		if pruned, err := PruneStaleAddrs(w.Store, w.Self, time.Now()); err != nil {
+			w.logf("roster watcher: prune stale addresses failed: %v", err)
+		} else if pruned > 0 {
+			w.logf("roster watcher: pruned %d stale address(es) (un-re-announced past %v)", pruned, StaleAddrTTL)
+		}
+		// Liveness sweep (I5-E, F1): mark entries silent past
+		// OfflineAfter offline (and revive entries heard from
+		// again) before the version snapshot, so a flip bumps the
+		// version and the notice below carries it to members in
+		// the same tick. Transition-only writes: a steady roster
+		// costs no churn.
+		if changed, err := MarkStaleOffline(w.Store, w.Self, time.Now()); err != nil {
+			w.logf("roster watcher: stale-offline sweep failed: %v", err)
+		} else if changed > 0 {
+			w.logf("roster watcher: marked %d device(s) offline/online by liveness (silent past %v)", changed, OfflineAfter)
 		}
 		version, revoked := w.snapshot()
 		if version == lastVersion {

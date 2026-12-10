@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nexus</string>
+    <string name="channel_vpn">VPN service</string>
+    <string name="channel_vpn_desc">Persistent notification while the Nexus VPN runs.</string>
+    <string name="channel_policy">Policy updates</string>
+    <string name="channel_policy_desc">Notifies when the network policy changes.</string>
+
+    <string name="state_connected">已连接</string>
+    <string name="state_connecting">连接中</string>
+    <string name="state_degraded">已降级</string>
+    <string name="state_reconnecting">重连中</string>
+    <string name="state_off">已停止</string>
+
+    <string name="probe_running">正在探测 DNS…</string>
+    <string name="probe_failed">DNS 探测失败：%1$s</string>
+    <string name="probe_last">上次探针：%1$dms 前成功</string>
+    <string name="probe_none">尚未探测</string>
+    <string name="policy_line">策略版本 v%1$d · %2$d 条规则</string>
+
+    <string name="btn_start">启动 VPN</string>
+    <string name="btn_stop">一键停止</string>
+    <string name="btn_probe">DNS 探测</string>
+    <string name="btn_join">加入网络</string>
+    <string name="btn_app_exit">按应用选出口</string>
+    <string name="btn_keep_alive">后台保活</string>
+    <string name="power_mode">电源模式</string>
+    <string name="power_balanced">均衡</string>
+    <string name="power_performance">性能</string>
+    <string name="power_saver">省电</string>
+
+    <string name="join_brand">Nexus</string>
+    <string name="join_subtitle">入网唯一方式是短加入码</string>
+    <string name="join_title">加入网络</string>
+    <string name="join_hint">加入码（6 位 - 6 位）</string>
+    <string name="join_code_valid">格式正确</string>
+    <string name="join_code_ok">加入码格式正确，已保存到本机。</string>
+    <string name="join_code_saved">已保存加入码 %1$s。提交入网需要 daemon 连接（后续接控制面客户端）。</string>
+    <string name="scan_prompt">将加入码二维码放入框内</string>
+    <string name="scan_join">扫码加入</string>
+
+    <string name="app_exit_title">按应用选出口</string>
+    <string name="app_exit_default">默认出口</string>
+    <string name="app_exit_hint">出口设备名，如 xc-pc-linux</string>
+    <string name="app_exit_need_both">请填写应用包名和出口设备名</string>
+    <string name="app_exit_edit_msg">为 %1$s 选择出口设备（留空即删除规则）</string>
+    <string name="app_exit_saved">已保存：%1$s 经 %2$s</string>
+    <string name="app_exit_deleted">已删除 %1$s 的出口规则</string>
+    <string name="app_exit_delete">删除规则</string>
+    <string name="save">保存</string>
+    <string name="pkg_hint">应用包名，如 com.example.browser</string>
+    <string name="exit_hint">出口设备名</string>
+    <string name="add_rule">添加规则</string>
+
+    <string name="keep_alive_title">后台保活</string>
+    <string name="battery_ignored">电池优化：已忽略</string>
+    <string name="battery_not_ignored">电池优化：未忽略——系统可能在后台杀掉 VPN</string>
+    <string name="keep_alive_intervals">前台巡检每 %1$d 秒 · WorkManager 每 %2$d 分钟</string>
+    <string name="allow_background">允许后台使用</string>
+    <string name="refresh_status">检查状态</string>
+
+    <string name="vpn_session">Nexus</string>
+    <string name="vpn_running">Nexus VPN 运行中</string>
+    <string name="policy_notify_title">策略已生效 v%1$d</string>
+    <string name="policy_notify_body">路由与出口配置已更新，当前版本 v%1$d</string>
+</resources>

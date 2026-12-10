@@ -68,11 +68,19 @@ const (
 //     RFC 9425 native multipath, which quic-go v0.54.0 does not have.
 //   - "datagram": "1" — QUIC datagrams (RFC 9221) are always on.
 //   - "files": "0" — file sync is V1.1 (M7); explicitly unavailable.
+//   - "terminal"/"service"/"vault": "1" — every daemon serves them
+//     (R148 runtime capability labels, matching relay.DefaultCaps).
+//   - "exit": "0" — device exits need the exit-forward protocol
+//     (I5, not in tree); a peer advertising exit "1" is lying.
 func defaultCaps() core.CapabilitySet {
 	return core.CapabilitySet{
 		"multipath": "app-agg-1",
 		"datagram":  "1",
 		"files":     "0",
+		"terminal":  "1",
+		"service":   "1",
+		"vault":     "1",
+		"exit":      "0",
 	}
 }
 
@@ -85,6 +93,8 @@ type Options struct {
 	Version string
 	// DeviceName advertised in the handshake; defaults to "".
 	DeviceName string
+	// MachineID advertised in the handshake (R148); defaults to "".
+	MachineID string
 	// LocalCaps overrides defaultCaps; nil means defaultCaps().
 	LocalCaps core.CapabilitySet
 	// QUICConfig overrides the default *quic.Config. It is cloned;
@@ -465,11 +475,6 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	type attemptResult struct {
-		conn *quicConn
-		qc   *quic.Conn
-		rtt  time.Duration
-	}
 	winCh := make(chan attemptResult, 1)
 	var won atomic.Bool
 
@@ -559,8 +564,9 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		}
 	}
 
-	select {
-	case win := <-winCh:
+	win, kind := awaitDialResult(ctx, winCh, doneCh)
+	switch kind {
+	case dialWon:
 		// Cancel the rest and close any in-flight loser connection
 		// before returning. Loser goroutines still running clean
 		// themselves up (their dial/handshake fails on the cancelled
@@ -576,13 +582,19 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		win.conn.setRTT(win.rtt)
 		t.observeConn("out", win.conn.remotePeer, addrString(win.conn.LocalAddr()), addrString(win.conn.RemoteAddr()), win.conn.via, win.conn.relay, win.rtt, "ok", nil)
 		return win.conn, nil
-	case <-doneCh:
+	case dialAllDone:
 		mu.Lock()
 		defer mu.Unlock()
 		err := fmt.Errorf("transport: dial peer %x: all %d addresses failed: %w", peer, len(addrs), errors.Join(attempts...))
 		t.observeConn("out", peer, "", addrsString(addrs), core.PathDirect, core.PeerID{}, 0, "failed", err)
 		return nil, err
-	case <-ctx.Done():
+	default: // dialCtxDone
+		// The caller gave up: a winner that landed at the same
+		// moment is closed, not returned — the caller has already
+		// given up (same rule as race() in terminal/dialer.go).
+		if win.qc != nil {
+			_ = win.qc.CloseWithError(0, "dial: cancelled")
+		}
 		cancel()
 		mu.Lock()
 		closeInFlight(nil)
@@ -607,6 +619,59 @@ func (t *quicTransport) dial(ctx context.Context, peer core.PeerID, addrs []neti
 		}
 		t.observeConn("out", peer, "", addrsString(addrs), core.PathDirect, core.PeerID{}, 0, "failed", err)
 		return nil, err
+	}
+}
+
+// attemptResult is one dial attempt that completed the QUIC handshake
+// and the app-level Handshake exchange.
+type attemptResult struct {
+	conn *quicConn
+	qc   *quic.Conn
+	rtt  time.Duration
+}
+
+// dialWaitKind is what awaitDialResult observed.
+type dialWaitKind int
+
+const (
+	// dialWon: a winning attempt is queued in winCh.
+	dialWon dialWaitKind = iota
+	// dialAllDone: every attempt finished with no winner.
+	dialAllDone
+	// dialCtxDone: the caller's context ended first.
+	dialCtxDone
+)
+
+// awaitDialResult waits for the first winning attempt, for all
+// attempts to finish, or for ctx to end — preferring a queued winner
+// over the all-done signal. The winning goroutine sends on winCh and
+// then returns, so both winCh and doneCh can be ready at once and a
+// plain select would pick at random: taking doneCh there reports
+// "all addresses failed" for a dial that succeeded, and the winner
+// QUIC connection leaks (winCh is buffered, nobody drains it). Same
+// guard as race() in internal/terminal/dialer.go (I5-D4); this is
+// the transport-side instance the wave-D review found unrepaired
+// (M2). On dialCtxDone the queued winner, if any, is returned so the
+// caller can close it — the caller gave up, so it must not be
+// returned as a success.
+func awaitDialResult(ctx context.Context, winCh <-chan attemptResult, doneCh <-chan struct{}) (attemptResult, dialWaitKind) {
+	select {
+	case win := <-winCh:
+		return win, dialWon
+	case <-doneCh:
+		select {
+		case win := <-winCh:
+			return win, dialWon
+		default:
+		}
+		return attemptResult{}, dialAllDone
+	case <-ctx.Done():
+		select {
+		case win := <-winCh:
+			return win, dialCtxDone
+		default:
+		}
+		return attemptResult{}, dialCtxDone
 	}
 }
 
@@ -706,12 +771,21 @@ func (t *quicTransport) Accept(ctx context.Context) (Conn, error) {
 	peer, err := remotePeerFromState(qc, t.creds)
 	if err != nil {
 		_ = qc.CloseWithError(0, "no peer certificate")
-		return nil, fmt.Errorf("transport: accept: %w", err)
+		// I5-A4: observe the failed accept (M12): a failed inbound
+		// handshake is the server-side half of a dial failure, and
+		// without it the accept queue's drain rate is invisible —
+		// the storm analysis (2026-12-09) had to infer it from
+		// log lines. Best-effort, never fails the accept.
+		acceptErr := fmt.Errorf("transport: accept: %w", err)
+		t.observeConn("in", core.PeerID{}, addrString(qc.LocalAddr()), addrString(qc.RemoteAddr()), core.PathDirect, core.PeerID{}, 0, "failed", acceptErr)
+		return nil, acceptErr
 	}
 	c.remotePeer = peer
 	if err := t.acceptHandshake(ctx, c); err != nil {
 		_ = qc.CloseWithError(0, "handshake failed")
-		return nil, fmt.Errorf("transport: accept handshake: %w", err)
+		acceptErr := fmt.Errorf("transport: accept handshake: %w", err)
+		t.observeConn("in", peer, addrString(qc.LocalAddr()), addrString(qc.RemoteAddr()), core.PathDirect, core.PeerID{}, time.Since(hsStart), "failed", acceptErr)
+		return nil, acceptErr
 	}
 	// Initial RTT sample: the app-level handshake duration (~1 RTT).
 	// Same seed role as the dial side's QUIC+app handshake duration.
@@ -771,6 +845,7 @@ func (t *quicTransport) localHandshake() *nexusv1.Handshake {
 		Caps:       t.localCaps(),
 		Version:    t.version(),
 		DeviceName: t.opts.DeviceName,
+		MachineId:  t.opts.MachineID,
 	}
 }
 
@@ -918,6 +993,7 @@ type quicConn struct {
 	peerCaps       core.CapabilitySet
 	peerVersion    string
 	peerDeviceName string
+	peerMachineID  string
 
 	// mu guards extraTransports: egresses acquired through Migrate.
 	mu              sync.Mutex
@@ -952,6 +1028,7 @@ func (c *quicConn) setPeerHandshake(hs *nexusv1.Handshake) {
 	c.peerCaps = caps
 	c.peerVersion = hs.GetVersion()
 	c.peerDeviceName = hs.GetDeviceName()
+	c.peerMachineID = hs.GetMachineId()
 }
 
 func (c *quicConn) setRTT(rtt time.Duration) {
@@ -1115,6 +1192,14 @@ func (c *quicConn) PeerDeviceName() string {
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
 	return c.peerDeviceName
+}
+
+// PeerMachineID is the machine ID the peer advertised in its
+// handshake (R148); "" when the peer predates machine IDs.
+func (c *quicConn) PeerMachineID() string {
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	return c.peerMachineID
 }
 
 // PeerSupports reports whether the peer advertised capability name with a

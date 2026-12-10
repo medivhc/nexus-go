@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Liquid Obsidian tokens (web/src/index.css). -->
+    <color name="obsidian">#05080E</color>
+    <color name="panel">#0D1117</color>
+    <color name="panel_border">#FFFFFF14</color>
+    <color name="text_primary">#E2E8F0</color>
+    <color name="text_muted">#94A3B8</color>
+    <color name="accent">#38BDF8</color>
+    <color name="ok">#34D399</color>
+    <color name="warn">#F59E0B</color>
+    <color name="danger">#F87171</color>
+</resources>

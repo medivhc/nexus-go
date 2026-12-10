@@ -1,0 +1,36 @@
+===== sandbox route A start 2026-12-09T13:38:44Z =====
+go version go1.26.0 linux/amd64
+build-exit=0
+vet-exit=0
+gofmt: []
+check ok: internal/core respects the layering rules
+tools-exit=0
+buf-lint-exit=0
+buf-generate-exit=0
+buf-generate: ZERO DIFF vs baseline
+ok  	github.com/medivhc/nexus-go/cmd/nexus	2.805s
+?   	github.com/medivhc/nexus-go/gen/nexus/v1	[no test files]
+?   	github.com/medivhc/nexus-go/gen/nexus/v1/nexusv1connect	[no test files]
+ok  	github.com/medivhc/nexus-go/internal/agent	5.901s
+ok  	github.com/medivhc/nexus-go/internal/console	0.084s
+ok  	github.com/medivhc/nexus-go/internal/control	7.029s
+?   	github.com/medivhc/nexus-go/internal/core	[no test files]
+ok  	github.com/medivhc/nexus-go/internal/doctor	0.223s
+ok  	github.com/medivhc/nexus-go/internal/files	0.012s
+ok  	github.com/medivhc/nexus-go/internal/identity	1.306s
+ok  	github.com/medivhc/nexus-go/internal/observe	0.085s
+ok  	github.com/medivhc/nexus-go/internal/relay	6.282s
+ok  	github.com/medivhc/nexus-go/internal/routing	13.290s
+ok  	github.com/medivhc/nexus-go/internal/terminal	22.921s
+ok  	github.com/medivhc/nexus-go/internal/transport	22.401s
+ok  	github.com/medivhc/nexus-go/internal/vault	0.569s
+ok  	github.com/medivhc/nexus-go/mobilebind	0.009s
+?   	github.com/medivhc/nexus-go/tools	[no test files]
+test-exit=0
+FAIL	./internal/mobilebind [setup failed]
+FAIL
+race-mobilebind-exit=0
+FAIL	./internal/mobilebind [setup failed]
+FAIL
+count10-exit=0
+===== sandbox route A done 2026-12-09T13:45:05Z =====

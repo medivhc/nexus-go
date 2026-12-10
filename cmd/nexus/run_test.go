@@ -108,6 +108,12 @@ func TestRunJSON(t *testing.T) {
 
 // TestRunDashArgs: dash-led command args go through verbatim after --.
 func TestRunDashArgs(t *testing.T) {
+	// ls reports a missing path in the process locale: on a
+	// Chinese-locale machine (NU) the message is not "No such file"
+	// and the assertion below fails (I5-E2, m9 — pre-existing).
+	// Pin the locale for the spawned ls so the assertion is
+	// locale-independent.
+	t.Setenv("LC_ALL", "C")
 	testTerminalServer(t)
 	_, errOut := captureStdoutStderr(t, func() {
 		if err := cmdRun([]string{"alpha", "--", "ls", "-la", "/nonexistent-nexus-test"}); err == nil {

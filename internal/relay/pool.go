@@ -273,6 +273,74 @@ func (p *PoolImpl) Probe(c RelayCandidate) (time.Duration, error) {
 	return rtt, nil
 }
 
+// probeSweepInterval is the background relay-probe cadence (I5-E,
+// route B): 20s, under the 30s probeCacheTTL, so a healthy relay's
+// cache entry is refreshed before it expires and ListRelays keeps
+// showing a real RTT instead of "未探测".
+var probeSweepInterval = 20 * time.Second
+
+// StartProbing launches the background relay prober: one sweep at
+// once, then every probeSweepInterval, until ctx ends. A sweep
+// probes every current relay candidate concurrently (Probe dials
+// with a 5s timeout); failures are silent by design — a dead relay
+// simply leaves a stale cache entry, and ListRelays shows it
+// unprobed until it answers again.
+//
+// Nothing in production called Probe before this: the cache was
+// only ever filled by tests, so the network page's relay pool
+// showed "未探测" forever on a daemon that never dialed a relay
+// (route B, R159 PARTIAL). ListPaths/ListRelays deliberately never
+// trigger a re-probe (P1/P2) — the prober is the only writer, so
+// the read path stays cheap and the probe cadence stays in one
+// place.
+func (p *PoolImpl) StartProbing(ctx context.Context) {
+	go p.probeLoop(ctx)
+}
+
+func (p *PoolImpl) probeLoop(ctx context.Context) {
+	p.probeSweep(ctx)
+	ticker := time.NewTicker(probeSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.probeSweep(ctx)
+		}
+	}
+}
+
+// probeSweep probes every relay candidate once, concurrently.
+// Candidates(self) is the sweep set: every roster relay advertiser
+// except self (peer==self is excluded, and so is self) — no
+// roster re-read, no allowlist duplication.
+func (p *PoolImpl) probeSweep(ctx context.Context) {
+	cands := p.Candidates(p.self)
+	var wg sync.WaitGroup
+	for _, c := range cands {
+		if len(c.Addrs) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func(c RelayCandidate) {
+			defer wg.Done()
+			_, _ = p.Probe(c)
+		}(c)
+	}
+	// Wait for the sweep, but not past the ctx: each Probe is
+	// bounded by its own 5s timeout, yet a cancelled daemon
+	// should not wait out a stuck dial to shut down. Probes that
+	// outlive the loop finish in the background; their cache write
+	// is harmless.
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-ctx.Done():
+	case <-done:
+	}
+}
+
 // DialVia implements Pool.DialVia: dial the relay, open a 0x05 stream,
 // establish the relay session (first RelayFrame + ack), and return a Conn
 // whose single logical stream carries bytes to the target.

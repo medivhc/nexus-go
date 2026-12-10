@@ -20,16 +20,77 @@ func init() {
 	Register("unpublish", cmdUnpublish)
 }
 
-const servicesUsage = `usage: nexus services [--all]
+const servicesUsage = `usage: nexus services [--all] [--group <name>]
+   or: nexus services discover
 
 List the services published on this device: name, protocol, port and
 health. With --all, list every published service in the network
 (P3): services on other devices are fetched over the QUIC control
 plane, and devices that cannot be reached are named instead of
 failing the call.
+
+With --group <name>, list only the local services in one R159 port
+group (groups are a local publish attribute, carried by the proto
+Service message since I5-C2b).
+
+discover probes this machine for a local VNC/RDP server (R77): if
+one is listening it is listed with its banner, ready to publish
+with nexus publish; if none is, it says so honestly — Nexus never
+installs or configures a desktop server for you.
 `
 
-const publishUsage = `usage: nexus publish <name> <port> [--proto tcp|udp|http]
+// cmdServicesDiscover probes this machine for a VNC/RDP server
+// (I5 C1, R77) and prints what it found, with the publish command
+// for each unpublished server.
+func cmdServicesDiscover(args []string) error {
+	if hasHelp(args) {
+		fmt.Print(servicesUsage)
+		return nil
+	}
+	pos, flags, err := parseMixedArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := checkFlags(flags); err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return fmt.Errorf("usage: nexus services discover")
+	}
+	c, err := control.DialLocal()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := c.Share.DiscoverDesktop(ctx, connect.NewRequest(&nexusv1.DiscoverDesktopRequest{}))
+	if err != nil {
+		return fmt.Errorf("discover desktop: %w", err)
+	}
+	servers := resp.Msg.GetServers()
+	if len(servers) == 0 {
+		fmt.Println("no VNC or RDP server listening on this device (nothing to publish)")
+		fmt.Println("start a VNC/RDP server first, then run `nexus services discover` again")
+		return nil
+	}
+	fmt.Printf("%-6s %-6s %-16s %-10s %s\n", "KIND", "PORT", "BANNER", "PUBLISHED", "SERVICE")
+	for _, s := range servers {
+		published := "no"
+		if s.GetPublished() {
+			published = "yes"
+		}
+		fmt.Printf("%-6s %-6d %-16s %-10s %s\n", s.GetKind(), s.GetPort(), s.GetBanner(), published, s.GetServiceName())
+	}
+	for _, s := range servers {
+		if !s.GetPublished() {
+			fmt.Printf("publish it: nexus publish %s %d\n", s.GetKind(), s.GetPort())
+			fmt.Printf("then share it: nexus share create --kind tcp --target %s\n", s.GetKind())
+		}
+	}
+	return nil
+}
+
+const publishUsage = `usage: nexus publish <name> <port> [--proto tcp|udp|http] [--group <name>]
 
 Publish a service running on this device so other devices in the
 network can reach it by name: <name>.<this-device>.internal.
@@ -38,6 +99,10 @@ network can reach it by name: <name>.<this-device>.internal.
             (code-server.xc-pc-linux.internal)
   <port>    local port the service listens on
   --proto   tcp (default), udp or http
+  --group   R159 port-group label (e.g. dev-stack): services
+            published with the same group form one multi-port group,
+            listed together with nexus services --group <name>.
+            The group travels in the proto Service message (I5-C2b).
 
 Only services listening on this device may be published here (R37).
 The daemon probes the port first (TCP + application layer: http gets
@@ -61,15 +126,69 @@ func cmdServices(args []string) error {
 		fmt.Print(servicesUsage)
 		return nil
 	}
-	pos, flags, err := parseMixedArgs(args)
+	// `nexus services discover` probes this machine for a local
+	// VNC/RDP server and reports it (I5 C1, R77): publish what it
+	// finds, or say honestly that there is nothing to publish.
+	if len(args) > 0 && args[0] == "discover" {
+		return cmdServicesDiscover(args[1:])
+	}
+	// --all is a bare boolean flag; parseMixedArgs expects every
+	// flag to carry a value, so strip it before parsing (the
+	// --refresh pattern from devices.go). Without this, the
+	// documented `nexus services --all` fails with "flag --all
+	// needs a value" (pre-existing: the parser is untouched since
+	// I2, only the --all branch ever read the flag).
+	all := false
+	rest := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--all" {
+			all = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	pos, flags, err := parseMixedArgs(rest)
 	if err != nil {
 		return err
 	}
-	if err := checkFlags(flags, "all"); err != nil {
+	if err := checkFlags(flags, "all", "group"); err != nil {
 		return err
 	}
+	if _, v := flags["all"]; v {
+		all = true // --all=<anything> also counts
+	}
 	if len(pos) != 0 {
-		return fmt.Errorf("usage: nexus services [--all]")
+		return fmt.Errorf("usage: nexus services [--all] [--group <name>]")
+	}
+	// --group lists one local R159 port group: the proto Service
+	// message carries the group since I5-C2b, so the filter runs
+	// over the RPC list (ListServices), not /web/services.
+	if group := flags["group"]; group != "" {
+		c, err := control.DialLocal()
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		resp, err := c.Directory.ListServices(ctx, connect.NewRequest(&nexusv1.ListServicesRequest{}))
+		if err != nil {
+			return fmt.Errorf("list services: %w", err)
+		}
+		shown := 0
+		for _, s := range resp.Msg.GetServices() {
+			if s.GetGroup() != group {
+				continue
+			}
+			if shown == 0 {
+				fmt.Printf("%-42s %-6s %-6s %-8s %s\n", "NAME", "PROTO", "PORT", "HEALTH", "GROUP")
+			}
+			fmt.Printf("%-42s %-6s %-6d %-8s %s\n", s.GetName(), s.GetProto(), s.GetPort(), healthLabel(s.GetHealth()), s.GetGroup())
+			shown++
+		}
+		if shown == 0 {
+			fmt.Printf("no published service in group %q\n", group)
+		}
+		return nil
 	}
 	c, err := control.DialLocal()
 	if err != nil {
@@ -78,7 +197,7 @@ func cmdServices(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := c.Directory
-	if _, all := flags["all"]; all {
+	if all {
 		resp, err := client.ListAllServices(ctx, connect.NewRequest(&nexusv1.ListAllServicesRequest{}))
 		if err != nil {
 			return fmt.Errorf("list all services: %w", err)
@@ -87,9 +206,9 @@ func cmdServices(args []string) error {
 		if len(svcs) == 0 {
 			fmt.Println("no services published anywhere in the network")
 		} else {
-			fmt.Printf("%-42s %-16s %-6s %-6s %s\n", "NAME", "DEVICE", "PROTO", "PORT", "HEALTH")
+			fmt.Printf("%-42s %-16s %-6s %-6s %-8s %s\n", "NAME", "DEVICE", "PROTO", "PORT", "HEALTH", "GROUP")
 			for _, s := range svcs {
-				fmt.Printf("%-42s %-16s %-6s %-6d %s\n", s.GetName(), s.GetDevice(), s.GetProto(), s.GetPort(), healthLabel(s.GetHealth()))
+				fmt.Printf("%-42s %-16s %-6s %-6d %-8s %s\n", s.GetName(), s.GetDevice(), s.GetProto(), s.GetPort(), healthLabel(s.GetHealth()), s.GetGroup())
 			}
 		}
 		for _, d := range resp.Msg.GetUnreachableDevices() {
@@ -106,9 +225,9 @@ func cmdServices(args []string) error {
 		fmt.Println("no services published on this device (publish one with `nexus publish <name> <port>`)")
 		return nil
 	}
-	fmt.Printf("%-42s %-6s %-6s %s\n", "NAME", "PROTO", "PORT", "HEALTH")
+	fmt.Printf("%-42s %-6s %-6s %-8s %s\n", "NAME", "PROTO", "PORT", "HEALTH", "GROUP")
 	for _, s := range svcs {
-		fmt.Printf("%-42s %-6s %-6d %s\n", s.GetName(), s.GetProto(), s.GetPort(), healthLabel(s.GetHealth()))
+		fmt.Printf("%-42s %-6s %-6d %-8s %s\n", s.GetName(), s.GetProto(), s.GetPort(), healthLabel(s.GetHealth()), s.GetGroup())
 	}
 	return nil
 }
@@ -137,7 +256,7 @@ func cmdPublish(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkFlags(flags, "proto"); err != nil {
+	if err := checkFlags(flags, "proto", "group"); err != nil {
 		return err
 	}
 	if len(pos) != 2 {
@@ -187,6 +306,10 @@ func cmdPublish(args []string) error {
 	} else {
 		fullName = strings.ToLower(name) + "." + strings.ToLower(selfName) + ".internal"
 	}
+	// The group travels in the proto Service message (I5-C2b), so a
+	// grouped publish is the same RPC call: lower-cased first, as
+	// ValidateGroup requires a lower-case label.
+	group := strings.ToLower(flags["group"])
 	c, err := control.DialLocal()
 	if err != nil {
 		return err
@@ -195,10 +318,14 @@ func cmdPublish(args []string) error {
 	defer cancel()
 	client := c.Directory
 	_, err = client.PublishService(ctx, connect.NewRequest(&nexusv1.PublishServiceRequest{
-		Service: &nexusv1.Service{Name: fullName, Device: selfName, Proto: proto, Port: int32(port)},
+		Service: &nexusv1.Service{Name: fullName, Device: selfName, Proto: proto, Port: int32(port), Group: group},
 	}))
 	if err != nil {
 		return fmt.Errorf("publish service: %w", err)
+	}
+	if group != "" {
+		fmt.Printf("published %s (%s :%d) in group %q\n", fullName, proto, port, group)
+		return nil
 	}
 	fmt.Printf("published %s (%s :%d)\n", fullName, proto, port)
 	return nil

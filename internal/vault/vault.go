@@ -23,6 +23,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -36,6 +37,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/medivhc/nexus-go/internal/core"
 	"github.com/medivhc/nexus-go/internal/identity"
 )
 
@@ -64,10 +66,34 @@ const MaxSecretBytes = 1 << 20
 
 // Vault is the DESIGN M8 interface: Put/Get/List over secret names.
 // Implementations never log secret values.
+//
+// Versioned writes (I5-E1, M1): every stored secret carries a
+// Version (see version.go) — a Lamport-style per-name (counter,
+// origin) pair persisted next to the value. Put assigns the next
+// version for a local write; PutVersioned adopts a received write
+// only when its version is newer (or when both are the zero legacy
+// version). GetVersioned / Version expose the stored version so the
+// syncer can send it on and compare it on receipt.
 type Vault interface {
 	Put(ctx context.Context, name string, secret []byte) error
 	Get(ctx context.Context, name string) ([]byte, error)
 	List(ctx context.Context) ([]string, error)
+	// PutVersioned stores a received write under its version ver
+	// and reports whether the stored VALUE changed (the caller's
+	// OnPut gate). A write is adopted when ver is strictly newer
+	// than the stored version, or when both are the zero Version
+	// (legacy traffic, last-writer-wins as before); anything older
+	// is ignored without touching the store. Adopting a newer
+	// version with an unchanged value still updates the stored
+	// version (otherwise the stale version could win later) but
+	// reports changed=false.
+	PutVersioned(ctx context.Context, name string, secret []byte, ver Version) (changed bool, err error)
+	// GetVersioned returns the secret and its stored version.
+	GetVersioned(ctx context.Context, name string) ([]byte, Version, error)
+	// Version returns the stored version of name; a missing name
+	// or a legacy entry without a version file reports the zero
+	// Version.
+	Version(ctx context.Context, name string) (Version, error)
 }
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -89,13 +115,30 @@ const (
 
 // FileVault is the Vault backed by the local filesystem: one encrypted
 // file per secret under <dir>/vault/, one device key at <dir>/vault.key.
+// Each secret also carries a <name>.ver sidecar with its Version
+// (8-byte counter + 32-byte origin); a secret without a sidecar is a
+// legacy entry and reads as the zero Version.
 type FileVault struct {
 	dir        string
 	secretsDir string
 	keyPath    string
 
+	// Self is this device's PeerID: the origin a local Put stamps
+	// its version with. The daemon sets it after New; the zero
+	// value (tests, tools) still orders writes by counter, which
+	// dominates the comparison.
+	Self core.PeerID
+
 	mu  sync.Mutex // guards key load/create; file writes are atomic renames
 	key []byte     // nil until loaded
+
+	// verMu serialises versioned writes: the read of the stored
+	// version, the value write and the sidecar write are one atomic
+	// step, so two racing writers (local + incoming) cannot assign
+	// the same counter or interleave a value with the wrong
+	// version. Lock order is verMu before mu (loadKey); Get takes
+	// only mu and never verMu, so there is no reverse nesting.
+	verMu sync.Mutex
 }
 
 // New opens (creating if needed) the vault in dir, the daemon state
@@ -172,7 +215,169 @@ func ValidateName(name string) error {
 // codes (R145), empty secrets and over-large secrets. Overwriting an
 // existing name replaces it (last writer wins); the write is atomic,
 // so a concurrent Get never sees a partial file.
+//
+// Versioned (I5-E1): a local Put assigns the next version — stored
+// counter + 1 under Self — and persists it in the <name>.ver sidecar
+// next to the value, so the version survives a restart and travels
+// with the value when the syncer pushes it on.
 func (v *FileVault) Put(ctx context.Context, name string, secret []byte) error {
+	if err := v.validatePut(ctx, name, secret); err != nil {
+		return err
+	}
+	v.verMu.Lock()
+	defer v.verMu.Unlock()
+	ver := v.readVersion(name).Next(v.Self)
+	if err := v.writeSecret(name, secret); err != nil {
+		return err
+	}
+	return v.writeVersion(name, ver)
+}
+
+// PutVersioned stores a received write under its version ver and
+// reports whether the stored value changed. See the Vault interface
+// for the adoption rule. A refused value (R145, empty, over-large)
+// is an error even when the version is stale: the refusal is about
+// the value, and the caller reports it the same way for every Put.
+func (v *FileVault) PutVersioned(ctx context.Context, name string, secret []byte, ver Version) (bool, error) {
+	if err := v.validatePut(ctx, name, secret); err != nil {
+		return false, err
+	}
+	v.verMu.Lock()
+	defer v.verMu.Unlock()
+	stored := v.readVersion(name)
+	if ver.Compare(stored) <= 0 && !(ver.IsZero() && stored.IsZero()) {
+		// Stale (or equal) version: ignore, store untouched.
+		return false, nil
+	}
+	if ver.IsZero() && stored.IsZero() && v.versionSidecarCorrupt(name) {
+		// A damaged sidecar is not a legacy entry (review m-E3):
+		// the stored version is UNKNOWN, not zero — the entry was
+		// versioned once and its counter is lost. A legacy
+		// zero-version write must not silently overwrite a value
+		// whose version we can no longer prove; refuse it. A
+		// versioned (non-zero) write still adopts above, and the
+		// next local Put re-stamps the version from the stored
+		// counter (which restarts at 1 for a corrupt sidecar —
+		// the counter itself is unrecoverable).
+		return false, nil
+	}
+	old, err := v.readSecret(name)
+	switch {
+	case err == nil:
+		changed := !bytes.Equal(old, secret)
+		if changed {
+			// Value first, version second: a crash between the
+			// two leaves a new value with an old version, never
+			// a new version with an old value.
+			if err := v.writeSecret(name, secret); err != nil {
+				return false, err
+			}
+		}
+		if ver.Compare(stored) != 0 {
+			if err := v.writeVersion(name, ver); err != nil {
+				return false, err
+			}
+		}
+		// Same value under a newer version still advances the
+		// stored version (otherwise the stale version could win
+		// later) but reports unchanged: no OnPut, no echo.
+		return changed, nil
+	case errors.Is(err, ErrNotFound):
+		// First write of this name: store value + version.
+		if err := v.writeSecret(name, secret); err != nil {
+			return false, err
+		}
+		if !ver.IsZero() {
+			if err := v.writeVersion(name, ver); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
+	default:
+		return false, err
+	}
+}
+
+// GetVersioned returns the secret and its stored version, read as
+// one step under verMu so a racing write cannot pair a new value
+// with an old version (or the reverse) in the reply.
+func (v *FileVault) GetVersioned(ctx context.Context, name string) ([]byte, Version, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, Version{}, err
+	}
+	if err := ValidateName(name); err != nil {
+		return nil, Version{}, err
+	}
+	v.verMu.Lock()
+	defer v.verMu.Unlock()
+	secret, err := v.readSecret(name)
+	if err != nil {
+		return nil, Version{}, err
+	}
+	return secret, v.readVersion(name), nil
+}
+
+// Version returns the stored version of name; a missing name or a
+// legacy entry without a sidecar reports the zero Version.
+func (v *FileVault) Version(ctx context.Context, name string) (Version, error) {
+	if err := ctx.Err(); err != nil {
+		return Version{}, err
+	}
+	if err := ValidateName(name); err != nil {
+		return Version{}, err
+	}
+	v.verMu.Lock()
+	defer v.verMu.Unlock()
+	return v.readVersion(name), nil
+}
+
+// readVersion reads the <name>.ver sidecar. Callers hold verMu. A
+// missing or damaged sidecar is the zero Version (legacy entry),
+// never an error: the value is still readable and a newer incoming
+// version adopts cleanly over it.
+func (v *FileVault) readVersion(name string) Version {
+	raw, err := os.ReadFile(filepath.Join(v.secretsDir, name+".ver"))
+	if err != nil {
+		return Version{}
+	}
+	ver, err := ParseVersion(raw)
+	if err != nil {
+		return Version{}
+	}
+	return ver
+}
+
+// versionSidecarCorrupt reports whether the <name>.ver sidecar
+// exists but does not parse (review m-E3). Callers hold verMu.
+// Missing means legacy (zero version); present-but-damaged means the
+// entry was versioned once and its counter is lost — the version is
+// unknown, not zero, so PutVersioned must not let a legacy
+// zero-version write silently overwrite it. There is no logger in
+// this package by design, so the refusal itself is the signal; the
+// next local Put re-stamps a fresh version.
+func (v *FileVault) versionSidecarCorrupt(name string) bool {
+	raw, err := os.ReadFile(filepath.Join(v.secretsDir, name+".ver"))
+	if err != nil {
+		return false
+	}
+	_, err = ParseVersion(raw)
+	return err != nil
+}
+
+// writeVersion persists ver in the <name>.ver sidecar (0600,
+// atomic). Callers hold verMu. The value file is always written
+// first (see Put / PutVersioned), so a crash can leave a new value
+// with an old version — never a new version with an old value —
+// and the next local Put re-stamps the version from the stored
+// counter anyway.
+func (v *FileVault) writeVersion(name string, ver Version) error {
+	return writeFileAtomic(filepath.Join(v.secretsDir, name+".ver"), ver.Marshal(), 0o600)
+}
+
+// validatePut runs the checks Put and PutVersioned share: context,
+// name, empty / over-large / recovery-code values. The device key
+// is not touched here.
+func (v *FileVault) validatePut(ctx context.Context, name string, secret []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -190,6 +395,13 @@ func (v *FileVault) Put(ctx context.Context, name string, secret []byte) error {
 	if identity.ContainsRecoveryShare(string(secret)) {
 		return ErrRecoveryCode
 	}
+	return nil
+}
+
+// writeSecret encrypts secret under the device key and atomically
+// installs it as <name>.enc. Callers hold verMu (Put /
+// PutVersioned); loadKey takes mu, after verMu, in that order.
+func (v *FileVault) writeSecret(name string, secret []byte) error {
 	key, err := v.loadKey()
 	if err != nil {
 		return err
@@ -214,14 +426,9 @@ func (v *FileVault) Put(ctx context.Context, name string, secret []byte) error {
 	return writeFileAtomic(filepath.Join(v.secretsDir, name+".enc"), out, 0o600)
 }
 
-// Get decrypts and returns the secret under name.
-func (v *FileVault) Get(ctx context.Context, name string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidateName(name); err != nil {
-		return nil, err
-	}
+// readSecret decrypts and returns the secret under name. It assumes
+// the name is already validated. A missing file is ErrNotFound.
+func (v *FileVault) readSecret(name string) ([]byte, error) {
 	key, err := v.loadKey()
 	if err != nil {
 		return nil, err
@@ -250,6 +457,17 @@ func (v *FileVault) Get(ctx context.Context, name string) ([]byte, error) {
 		return nil, fmt.Errorf("vault: secret %q cannot be decrypted (wrong device key or damaged file)", name)
 	}
 	return plain, nil
+}
+
+// Get decrypts and returns the secret under name.
+func (v *FileVault) Get(ctx context.Context, name string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateName(name); err != nil {
+		return nil, err
+	}
+	return v.readSecret(name)
 }
 
 // List returns the stored secret names in sorted order. Names are

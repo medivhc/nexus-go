@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import type { Device } from "../gen/nexus/v1/common_pb.js";
 import { useApi } from "../api/context.js";
 import {
   Chip,
@@ -6,6 +7,7 @@ import {
   ErrorBox,
   GlassCard,
   GhostButton,
+  Modal,
   PrimaryButton,
   Spinner,
   StatusDot,
@@ -17,9 +19,99 @@ import {
   deviceStatus,
   fmtRtt,
   useDeviceLatencies,
+  viaLabel,
+  viaTone,
 } from "../components/helpers.js";
 import { DoctorModal } from "../components/DoctorModal.js";
 import { ConfirmModal, InviteCodeModal, JoinDeviceModal } from "../components/Modals.js";
+
+/** Device detail (R121): device → detail → paths → services, one
+ *  unified path. Fields come from the same RPCs the CLI uses
+ *  (ListDevices / ListPaths / ListAllServices); actions jump to the
+ *  Terminal page (same session the CLI's `nexus ssh` attaches to)
+ *  or open a service through the proxy (R69/R71). */
+function DeviceDetail({
+  device,
+  onClose,
+  onTerminal,
+  onRemoteDoctor,
+}: {
+  device: Device;
+  onClose: () => void;
+  onTerminal: (name: string) => void;
+  onRemoteDoctor: (name: string, peerId: Uint8Array<ArrayBuffer>) => void;
+}) {
+  const { api } = useApi();
+  const pathsLoad = useLoad(() => api.listPaths(device.peerId), [api, device]);
+  const servicesLoad = useLoad(() => api.listAllServices(), [api]);
+  const services = (servicesLoad.data?.services ?? []).filter(
+    (s) => s.device === device.name,
+  );
+  const paths = pathsLoad.data?.paths ?? [];
+  return (
+    <Modal title={`设备 · ${device.name}`} onClose={onClose}>
+      <dl className="mb-4 space-y-2 text-sm">
+        <div className="flex justify-between"><dt className="text-slate-400">设备地址（R159）</dt><dd className="font-mono text-slate-100">{device.name.toLowerCase()}.internal</dd></div>
+        <div className="flex justify-between"><dt className="text-slate-400">状态</dt><dd><StatusDot tone={device.online ? "green" : "gray"} label={device.online ? "在线" : "离线"} /></dd></div>
+        <div className="flex justify-between"><dt className="text-slate-400">版本</dt><dd className="font-mono text-slate-100">v{device.version || "0.1.0"}</dd></div>
+        <div className="flex justify-between"><dt className="text-slate-400">候选地址</dt><dd className="font-mono text-slate-100">{(device.addrs ?? []).join("、") || "—"}</dd></div>
+        <div className="flex justify-between"><dt className="text-slate-400">能力</dt><dd>{capsOf(device).join("、") || "—"}</dd></div>
+      </dl>
+      <h3 className="mb-2 text-sm font-semibold text-slate-200">到本设备的路径</h3>
+      {pathsLoad.loading ? (
+        <div className="py-4 text-center"><Spinner /></div>
+      ) : pathsLoad.error ? (
+        <ErrorBox message={pathsLoad.error} onRetry={pathsLoad.retry} />
+      ) : paths.length === 0 ? (
+        <p className="mb-4 text-sm text-slate-500">暂无已测路径（仅本机视角；缺失不等于断开）。</p>
+      ) : (
+        <ul className="mb-4 divide-y divide-white/5">
+          {paths.map((p) => (
+            <li key={p.id} className="flex items-center gap-3 py-2 text-sm">
+              <Chip tone={viaTone(p.via)}>{viaLabel(p.via)}</Chip>
+              <span className="flex-1 font-mono text-slate-300">{p.id}</span>
+              <span className="text-slate-200">{fmtRtt(p.rttMs)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <h3 className="mb-2 text-sm font-semibold text-slate-200">该设备发布的服务</h3>
+      {servicesLoad.loading ? (
+        <div className="py-4 text-center"><Spinner /></div>
+      ) : servicesLoad.error ? (
+        <ErrorBox message={servicesLoad.error} onRetry={servicesLoad.retry} />
+      ) : services.length === 0 ? (
+        <p className="mb-4 text-sm text-slate-500">该设备未发布服务。</p>
+      ) : (
+        <ul className="mb-4 divide-y divide-white/5">
+          {services.map((s) => (
+            <li key={s.name} className="flex items-center gap-3 py-2 text-sm">
+              <span className="w-40 text-slate-100">{s.name.split(".")[0]}</span>
+              <span className="flex-1 font-mono text-slate-300">{s.name}:{s.port}</span>
+              <Chip tone="blue">{s.proto.toUpperCase()}</Chip>
+              <GhostButton
+                onClick={() => {
+                  const url = api.serviceProxyUrl(s.name);
+                  if (url) window.open(url, "_blank", "noopener");
+                }}
+              >
+                打开
+              </GhostButton>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex justify-end gap-2">
+        <GhostButton onClick={() => onRemoteDoctor(device.name, device.peerId)}>
+          远程诊断
+        </GhostButton>
+        <PrimaryButton onClick={() => onTerminal(device.name)}>
+          打开终端
+        </PrimaryButton>
+      </div>
+    </Modal>
+  );
+}
 
 export function Devices() {
   const { api } = useApi();
@@ -29,18 +121,34 @@ export function Devices() {
   const [doctorOpen, setDoctorOpen] = useState(false);
   const [remoteDoctor, setRemoteDoctor] = useState<{ name: string; peerId: Uint8Array<ArrayBuffer> } | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<{ name: string; peerId: Uint8Array<ArrayBuffer> } | null>(null);
+  const [detail, setDetail] = useState<Device | null>(null);
 
   const devicesLoad = useLoad(() => api.listDevices(), [api]);
   const reportLoad = useLoad(() => api.getReport(), [api]);
 
   const devices = devicesLoad.data?.devices ?? [];
   const latencies = useDeviceLatencies(devices.map((d) => d.name));
+  // R148: devices sharing one machine id are nodes on the same
+  // physical/virtual machine. Group only on a non-empty id — an
+  // empty id means "unknown" (admitted by an older binary), never an
+  // identity.
+  const sameMachine = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const d of devices) {
+      if (!d.machineId) continue;
+      const names = groups.get(d.machineId) ?? [];
+      names.push(d.name);
+      groups.set(d.machineId, names);
+    }
+    return groups;
+  }, [devices]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return devices;
     return devices.filter(
       (d) =>
         d.name.toLowerCase().includes(q) ||
+        (d.machineId ?? "").toLowerCase().includes(q) ||
         capsOf(d).some((c) => c.toLowerCase().includes(q)),
     );
   }, [devices, query]);
@@ -80,6 +188,14 @@ export function Devices() {
                   <span className="w-44 shrink-0">
                     <span className="block text-[15px] text-slate-100">{d.name}</span>
                     <span className="block font-mono text-xs text-slate-500">v{d.version || "0.1.0"}</span>
+                    {d.machineId ? (
+                      <span className="block font-mono text-xs text-slate-500">
+                        机器 {d.machineId.slice(0, 8)}
+                        {(sameMachine.get(d.machineId) ?? []).length > 1
+                          ? ` · 与 ${(sameMachine.get(d.machineId) ?? []).filter((n) => n !== d.name).join("、")} 同机`
+                          : ""}
+                      </span>
+                    ) : null}
                   </span>
                   <span className="w-24 shrink-0">
                     <StatusDot tone={st.tone} label={st.label} />
@@ -99,6 +215,7 @@ export function Devices() {
                     ))}
                   </span>
                   <span className="flex shrink-0 gap-2">
+                    <GhostButton onClick={() => setDetail(d)}>详情</GhostButton>
                     {d.online ? (
                       <>
                         {/* 远程诊断（P4，I4）：本地 daemon 拨号对端并回流其自检结果。 */}
@@ -155,6 +272,20 @@ export function Devices() {
         </div>
       </GlassCard>
 
+      {detail && (
+        <DeviceDetail
+          device={detail}
+          onClose={() => setDetail(null)}
+          onTerminal={(name) => {
+            setDetail(null);
+            window.location.hash = `#/terminal?device=${encodeURIComponent(name)}`;
+          }}
+          onRemoteDoctor={(name, peerId) => {
+            setDetail(null);
+            setRemoteDoctor({ name, peerId });
+          }}
+        />
+      )}
       {joinOpen && <JoinDeviceModal onClose={() => setJoinOpen(false)} onDone={() => devicesLoad.retry()} />}
       {inviteOpen && <InviteCodeModal onClose={() => setInviteOpen(false)} />}
       {doctorOpen && <DoctorModal onClose={() => setDoctorOpen(false)} />}

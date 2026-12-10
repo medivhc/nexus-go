@@ -3,7 +3,7 @@
 /* eslint-disable */
 // @ts-nocheck
 
-import { AskHumanRequest, AskHumanResponse, CancelTaskRequest, CancelTaskResponse, SubmitTaskRequest, SubmitTaskResponse, TaskEventsRequest, TaskEventsResponse } from "./agent_pb.js";
+import { AnswerQuestionRequest, AnswerQuestionResponse, AskHumanRequest, AskHumanResponse, CancelTaskRequest, CancelTaskResponse, ListQuestionsRequest, ListQuestionsResponse, NotifyQuestionRequest, NotifyQuestionResponse, SubmitTaskRequest, SubmitTaskResponse, TaskEventsRequest, TaskEventsResponse, WatchQuestionsRequest, WatchQuestionsResponse } from "./agent_pb.js";
 import { MethodKind } from "@bufbuild/protobuf";
 
 /**
@@ -59,6 +59,72 @@ export const AgentService = {
       name: "AskHuman",
       I: AskHumanRequest,
       O: AskHumanResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * AnswerQuestion answers a pending question (R139, I5 A3): the RPC
+     * form of `nexus agent answer`, so an answer no longer depends on
+     * the CLI and the daemon sharing a machine (the file path stays as
+     * the fallback when the daemon is down). Remote (cross-device)
+     * answering dials this RPC over the QUIC control plane; the
+     * dial-out is a follow-up, not part of this method.
+     *
+     * @generated from rpc nexus.v1.AgentService.AnswerQuestion
+     */
+    answerQuestion: {
+      name: "AnswerQuestion",
+      I: AnswerQuestionRequest,
+      O: AnswerQuestionResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * ListQuestions lists pending questions on this daemon (R139, I5
+     * C1): the owner's own questions plus remote notices this daemon
+     * has received. The CLI's file listing stays as the fallback when
+     * the daemon is down.
+     *
+     * @generated from rpc nexus.v1.AgentService.ListQuestions
+     */
+    listQuestions: {
+      name: "ListQuestions",
+      I: ListQuestionsRequest,
+      O: ListQuestionsResponse,
+      kind: MethodKind.Unary,
+    },
+    /**
+     * WatchQuestions streams question events as they happen (R139, I5
+     * C1): on subscribe it replays every currently pending question,
+     * then pushes each new question (asked), each remote notice
+     * (notice), and each answer (answered) immediately — subscribers
+     * never poll. This is the push/event-stream mechanism C2 consumes
+     * read-only for the console; no second channel exists.
+     *
+     * @generated from rpc nexus.v1.AgentService.WatchQuestions
+     */
+    watchQuestions: {
+      name: "WatchQuestions",
+      I: WatchQuestionsRequest,
+      O: WatchQuestionsResponse,
+      kind: MethodKind.ServerStreaming,
+    },
+    /**
+     * NotifyQuestion delivers a question asked on another device to
+     * this daemon (R139, I5 C1, m8 push). It is the daemon-to-daemon
+     * form of the roster-notice dial-out pattern (doc.go ask_human):
+     * the asking daemon dials each roster member best-effort, and the
+     * receiving daemon fans the notice out to its own WatchQuestions
+     * subscribers and logs it. The notice carries no authority — the
+     * question still lives on the asking daemon, and answering it
+     * dials AnswerQuestion there. Admission is roster membership,
+     * enforced by the QUIC control-plane dispatcher before this RPC
+     * is served.
+     *
+     * @generated from rpc nexus.v1.AgentService.NotifyQuestion
+     */
+    notifyQuestion: {
+      name: "NotifyQuestion",
+      I: NotifyQuestionRequest,
+      O: NotifyQuestionResponse,
       kind: MethodKind.Unary,
     },
   }

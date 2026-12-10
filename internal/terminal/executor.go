@@ -35,10 +35,11 @@ func defaultShell() (string, []string) {
 
 // StartSession runs command in a pty. An empty command starts the
 // default shell interactively; a non-empty command runs through
-// "$SHELL -c <command>". On Unix stdout stays on the pty and stderr
-// is split onto a pipe (see pty_unix.go): output chunks are tagged
-// "stdout" or "stderr". On Windows both stay merged on the pty
-// (pty_windows.go).
+// "$SHELL -c <command>". On all platforms stdout and stderr are
+// merged on the pty and tagged "stdout": the I4 Unix split (stderr
+// on a pipe) was reverted in I5-E route B round 2 because it made
+// bash non-interactive (see pty_unix.go). On Windows both stay
+// merged on the pty (pty_windows.go).
 func (e *localExecutor) StartSession(ctx context.Context, command string, cols, rows int) (SessionHandle, error) {
 	var cmd *exec.Cmd
 	if command == "" {
@@ -55,11 +56,8 @@ func (e *localExecutor) StartSession(ctx context.Context, command string, cols, 
 type ptySession struct {
 	cmd    *exec.Cmd
 	master *os.File
-	// errR, when non-nil (Unix split path), is the read end of the
-	// child's stderr pipe. Nil on the Windows merged path.
-	errR *os.File
-	out  chan chunk
-	done chan struct{}
+	out    chan chunk
+	done   chan struct{}
 	// stop unblocks readers that are mid-send when the session ends.
 	// It is closed exactly once, by pump, after the process is
 	// reaped; readers select on it when offering a chunk.
@@ -92,47 +90,24 @@ func (h *ptySession) closeMaster() {
 // closes Out and Done. The executor leaves Seq zero: the Manager stamps
 // the absolute scrollback offset when it appends the chunk.
 //
-// Two readers feed one channel: the pty master ("stdout") and, on the
-// Unix split path, the stderr pipe ("stderr"). The master reader is
-// the lifetime signal — it ends when the process exits (or the master
-// is closed by Kill). The stderr reader may outlive the process (a
-// grandchild holding stderr open), so pump does NOT wait for it
-// unboundedly: after reaping, it gets a short drain grace, then stop
-// closes (unblocking any mid-send) and the pipe is closed (unblocking
-// any mid-read). Trailing stderr from a lingering grandchild after
-// the grace is lost; the session's own stderr is already in the
-// kernel pipe buffer and drains inside the grace.
+// One reader feeds the channel: the pty master ("stdout") — stdout
+// and stderr are merged on the pty (see pty_unix.go), so there is no
+// second lane to drain. The master reader is the lifetime signal:
+// it ends when the process exits (or the master is closed by Kill).
+// Note the honest limit, unchanged from the split shape: the master
+// read returns EOF only once every holder of the slave is gone, so a
+// backgrounded grandchild that inherited the pty keeps the pump
+// alive until it exits or closes the slave; Kill/Hangup close the
+// master, which unblocks the read.
 func (h *ptySession) pump() {
 	defer close(h.out)
 	defer close(h.done)
-	masterDone := make(chan struct{})
-	go func() {
-		defer close(masterDone)
-		h.readLoop(h.master, "stdout")
-	}()
-	errDone := make(chan struct{})
-	if h.errR != nil {
-		go func() {
-			defer close(errDone)
-			h.readLoop(h.errR, "stderr")
-		}()
-	} else {
-		close(errDone)
-	}
-	<-masterDone
+	h.readLoop(h.master, "stdout")
 	h.mu.Lock()
 	h.waitErr = h.cmd.Wait()
 	h.mu.Unlock()
 	h.closeMaster()
-	select {
-	case <-errDone:
-	case <-time.After(200 * time.Millisecond):
-	}
 	close(h.stop)
-	if h.errR != nil {
-		_ = h.errR.Close()
-	}
-	<-errDone
 }
 
 // readLoop copies one stream into h.out until EOF/error, tagging each

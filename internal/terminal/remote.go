@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -25,6 +27,14 @@ func (m *Manager) openTerminalStream(ctx context.Context, dev core.Device) (Conn
 	conn, err := m.Dialer.Dial(ctx, dev.PeerID, dev.Addrs)
 	if err != nil {
 		return nil, nil, err
+	}
+	if conn == nil {
+		// Last line of defence (I5-D4): Dial must never return
+		// (nil, nil), but if any dial path ever does, fail the
+		// exchange instead of panicking on conn.OpenStream below
+		// and taking the daemon's terminal RPC handler — and the
+		// daemon — down with it.
+		return nil, nil, fmt.Errorf("terminal: dial to %q returned no connection and no error", dev.Name)
 	}
 	stream, err := conn.OpenStream(0x02)
 	if err != nil {
@@ -123,6 +133,15 @@ type remoteAttachPump struct {
 	// sendInput's fast path, flushPending and sendResize must not
 	// interleave bytes.
 	writeMu sync.Mutex
+	// migRemote is the remote address of the current connection
+	// (captured once at attach, see remoteOf in migrate.go), and
+	// migEgress is the source address the OS currently uses to
+	// reach it (recorded at attach, updated on each successful
+	// Migrate). Both are guarded by mu; the migration loop reads
+	// them to decide whether an address change moved this
+	// connection's egress.
+	migRemote netip.AddrPort
+	migEgress netip.Addr
 }
 
 // maxPendingInputBytes caps input queued while the pump has no stream.
@@ -139,6 +158,10 @@ func (p *remoteAttachPump) closeCurrent() {
 		p.conn = nil
 	}
 	p.mu.Unlock()
+	// The pump holds no live connection any more (redial cycle,
+	// detach, or run exit): it is not a migration candidate until
+	// the next attachOnce registers it again.
+	p.mgr.migrationUnregister(p)
 }
 
 func (p *remoteAttachPump) sendInput(data []byte) error {
@@ -252,10 +275,20 @@ func (p *remoteAttachPump) run() {
 			// client is attached — the session's fate is decided by
 			// the remote daemon, and a transient drop must not kill
 			// the attach. But an explicit "unknown session" refusal
-			// is terminal: the session is gone.
+			// is terminal: the session is gone, so the local ref is
+			// marked dead (I5 A3: the kill=false fix — the pump is
+			// the channel by which an attached client learns the
+			// remote process ended).
 			if errors.Is(err, errUnknownSession) {
+				p.mgr.markRemoteDead(p.sess)
 				return
 			}
+			// A silent retry leaves no trace when the attach
+			// never lands (B1: the share-attach wedge was
+			// diagnosed from an empty daemon log) — log every
+			// failed attempt with its backoff, so a stuck pump
+			// is visible in the log instead of invisible.
+			p.mgr.logf("terminal: attach to session %s on %q failed (%v); retrying in %v", p.sess.rec.ID, p.dev.Name, err, backoff)
 			select {
 			case <-p.ctx.Done():
 				return
@@ -271,9 +304,16 @@ func (p *remoteAttachPump) run() {
 			if p.ctx.Err() != nil {
 				return
 			}
+			// The owner sent "end": the remote process exited and
+			// no more output will ever come. Mark the local ref
+			// dead — before this fix the pump stopped here without
+			// recording the death, so the ref stayed live until a
+			// TerminatePeer or a kill=true close (I5 A3).
 			if errors.Is(err, errSessionEnded) {
+				p.mgr.markRemoteDead(p.sess)
 				return
 			}
+			p.mgr.logf("terminal: attach to session %s on %q lost its stream (%v); re-dialing in %v", p.sess.rec.ID, p.dev.Name, err, backoff)
 			p.closeCurrent()
 			select {
 			case <-p.ctx.Done():
@@ -336,7 +376,22 @@ func (p *remoteAttachPump) attachOnce() error {
 	p.mu.Lock()
 	p.conn = conn
 	p.stream = stream
+	// Record the migration baseline for this connection (see
+	// migrate.go): the remote, read once here before any migration
+	// can run on this connection, and the egress the OS uses for it
+	// now. A failed egress lookup leaves migEgress invalid, which
+	// makes the next address change attempt a migration
+	// conservatively instead of skipping it.
+	p.migRemote = remoteOf(conn, p.dev)
+	if eg, err := p.mgr.egressFor(p.migRemote); err == nil {
+		p.migEgress = eg
+	} else {
+		p.migEgress = netip.Addr{}
+	}
 	p.mu.Unlock()
+	// Registered only now that the stream is up: the migration loop
+	// must never see a pump whose connection is not yet attached.
+	p.mgr.migrationRegister(p)
 	// The stream is established: flush input queued while dialing,
 	// before forward() starts reading. A flush error is an attach
 	// error — run() closes the stream and retries, and the unsent
@@ -695,12 +750,42 @@ func appendCapped(dst, src []byte) []byte {
 	return append(dst, src...)
 }
 
+// closeProbeTimeout bounds the kill=false close probe (see
+// probeRemoteDead): a dead session answers "end" at once, a live one
+// heartbeats within a second, so 3s only ever binds when the owner
+// is silent — and then the ref is left live, not guessed dead.
+const closeProbeTimeout = 3 * time.Second
+
+// markRemoteDead records that a remote session's process has ended:
+// the owner told us ("end" frame, or "unknown session"), or the
+// close probe saw it end. It is the remote half of what the local
+// pump does on process exit (pumpSession): the record keeps its
+// scrollback, but its state is dead and it is persisted at once.
+// Idempotent: several pumps can learn the same death at once.
+func (m *Manager) markRemoteDead(s *session) {
+	s.mu.Lock()
+	if s.dead {
+		s.mu.Unlock()
+		return
+	}
+	s.dead = true
+	s.rec.State = core.SessionDead
+	s.mu.Unlock()
+	m.logf("terminal: remote session %s ended", s.rec.ID)
+	m.saveSoon()
+}
+
 // closeRemote closes a session on its owning daemon over a 0x02
 // close frame (I4 M4 polish, proposal §4): the owner executes the
 // same close (kill flag included) and replies "ok". For kill=true
 // the local ref is marked dead, like TerminatePeer marks a remote
-// ref; for kill=false the ref stays live until the process exits
-// (the attach pump stops on the owner's "end" frame then).
+// ref. For kill=false the owner hangs up and the process decides:
+// the ref is marked dead only once the process is known to have
+// exited — the close probe (probeRemoteDead) asks the owner right
+// after the close, and an attached pump learns the same thing from
+// the owner's "end" frame (see remoteAttachPump.run). A process
+// that ignores SIGHUP keeps running and the ref stays live, until
+// a kill=true retry or a later attach learns it ended.
 func (m *Manager) closeRemote(ctx context.Context, s *session, kill bool) error {
 	dev, err := m.resolveDevice(s.rec.Device)
 	if err != nil {
@@ -723,11 +808,19 @@ func (m *Manager) closeRemote(ctx context.Context, s *session, kill bool) error 
 		return fmt.Errorf("terminal: unexpected reply to close from %q: %q", dev.Name, f.Type)
 	}
 	if !kill {
+		// Graceful: the process may already have exited on the
+		// hangup (a plain sleep dies at once), or may still be
+		// running (it ignores SIGHUP). Ask the owner which — a
+		// probe that sees "end" marks the ref dead here; anything
+		// else leaves it live, and the next attach (or an
+		// attached pump) learns a later exit.
+		if m.probeRemoteDead(ctx, s) {
+			m.markRemoteDead(s)
+		}
 		return nil
 	}
+	m.markRemoteDead(s)
 	s.mu.Lock()
-	s.dead = true
-	s.rec.State = core.SessionDead
 	subs := make([]*subscriber, 0, len(s.subs))
 	for sub := range s.subs {
 		subs = append(subs, sub)
@@ -741,6 +834,54 @@ func (m *Manager) closeRemote(ctx context.Context, s *session, kill bool) error 
 	m.logf("terminal: closed remote session %s on %q", s.rec.ID, dev.Name)
 	m.saveSoon()
 	return nil
+}
+
+// probeRemoteDead asks the owner whether a remote session has
+// ended, with a one-shot attach exchange. From is the end of time,
+// so the owner sends no replay: a dead session answers "resumed"
+// and then "end" at once (its subscriber channel is already
+// closed); a live one answers "resumed" and then heartbeats, which
+// is the early "alive" verdict. A silent owner (or a dead dial)
+// leaves the question open — the ref stays live, never guessed
+// dead. The probe is a transient attach on the owner (its state
+// flips Attached and back to Detached when the stream closes); it
+// registers no subscriber on this daemon.
+func (m *Manager) probeRemoteDead(ctx context.Context, s *session) bool {
+	dev, err := m.resolveDevice(s.rec.Device)
+	if err != nil {
+		return false
+	}
+	conn, stream, err := m.openTerminalStream(ctx, dev)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = stream.Close(); _ = conn.Close() }()
+	setFrameDeadline(stream, m.frameTimeout())
+	if err := writeFrame(stream, &wireFrame{Type: "attach", ID: s.rec.ID, From: int64(math.MaxInt64)}); err != nil {
+		return false
+	}
+	_ = stream.SetReadDeadline(time.Now().Add(closeProbeTimeout))
+	_ = stream.SetWriteDeadline(time.Time{})
+	for {
+		f, err := readFrame(stream)
+		if err != nil {
+			return false
+		}
+		switch f.Type {
+		case "end":
+			return true
+		case "err":
+			// "unknown session": the owner has no such session
+			// any more (evicted after death) — it is gone.
+			return f.Msg == "unknown session"
+		case "hb":
+			return false
+		default:
+			// "resumed", or output still arriving while the
+			// process dies: keep reading until "end" or the
+			// deadline proves it is still alive.
+		}
+	}
 }
 
 func (m *Manager) resizeRemote(ctx context.Context, s *session, cols, rows int) error {

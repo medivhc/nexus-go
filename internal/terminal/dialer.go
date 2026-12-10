@@ -77,8 +77,11 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 	}
 
 	// race runs one wave of attempts in parallel and returns the first
-	// established connection, closing the losers. It reports
-	// (nil, nil) only when every attempt in the wave failed.
+	// established connection, closing the losers. It never returns
+	// (nil, nil): a winner in winCh is preferred over the all-done
+	// signal, and an attempt that returns (nil, nil) counts as a
+	// failure (I5-D4 — the old select could pick doneCh with zero
+	// collected errors, and errors.Join of none is nil).
 	race := func(wave []attempt) (Conn, error) {
 		winCh := make(chan Conn, 1)
 		var won atomic.Bool
@@ -93,6 +96,18 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 				if err != nil {
 					mu.Lock()
 					errs = append(errs, fmt.Errorf("%s: %w", a.name, err))
+					mu.Unlock()
+					return
+				}
+				if conn == nil {
+					// A dial function that returns (nil, nil)
+					// violates the Dialer contract (Conn is an
+					// interface; a nil one panics the caller at
+					// OpenStream). Treat it as a failed attempt,
+					// not a win: otherwise race could hand a
+					// nil conn to the caller as a success.
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("%s: dial returned no connection and no error", a.name))
 					mu.Unlock()
 					return
 				}
@@ -113,15 +128,46 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 			// stalled loser would delay the winner.
 			return conn, nil
 		case <-doneCh:
+			// A winner may already be sitting in winCh: the
+			// attempt goroutine sends there and then marks the
+			// wave done, so both cases can be ready at once and
+			// select picks at random. Prefer the winner — the
+			// dial succeeded — over reporting failure with zero
+			// collected errors (errors.Join of none is nil, so
+			// the old code returned (nil, nil) here and the
+			// caller panicked on conn.OpenStream; I5-D4, flaked
+			// in TestAttachHeartbeat /
+			// TestCloseRemoteKillFalseStaysLive; independently
+			// found by I5-D1 in the same -race gate).
+			// Every goroutine either errors (appended), wins
+			// (sent), or loses (which implies someone won), so
+			// an empty errs with no winner is unreachable — the
+			// defensive error below is belt-and-braces only.
+			select {
+			case conn := <-winCh:
+				cancel()
+				return conn, nil
+			default:
+			}
 			mu.Lock()
 			defer mu.Unlock()
-			return nil, errors.Join(errs...)
+			if err := errors.Join(errs...); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("terminal: dial race ended with no connection and no error")
 		case <-dctx.Done():
 			// The caller cancelled: return at once with what has
 			// been collected so far. The loser goroutines clean
 			// themselves up on the cancelled context; waiting for
 			// them here would make a cancelled Dial hang for
 			// seconds after the caller has already given up.
+			// A winner that landed at the same moment is closed,
+			// not returned: the caller has already given up.
+			select {
+			case conn := <-winCh:
+				_ = conn.Close()
+			default:
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if len(errs) == 0 {
@@ -147,6 +193,13 @@ func (d *Dialer) Dial(ctx context.Context, peer core.PeerID, addrs []netip.AddrP
 			c := cand
 			conn, err := d.DialViaRelay(dctx, c.Peer, peer)
 			if err == nil {
+				if conn == nil {
+					// Same contract as the first wave: a
+					// (nil, nil) dial is a failed attempt,
+					// not a connection (I5-D4).
+					firstErr = errors.Join(firstErr, fmt.Errorf("relay:%s: dial returned no connection and no error", shortPeer(c.Peer)))
+					continue
+				}
 				return conn, nil
 			}
 			firstErr = errors.Join(firstErr, fmt.Errorf("relay:%s: %w", shortPeer(c.Peer), err))

@@ -21,7 +21,10 @@
 //     are not listening; the reserved hand-off port 18081 (B8) can
 //     never be published.
 //
-// Explicitly NOT in I4 (deferred to I5): TUN (R43/R91).
+// I5 (B3): TUN (R43/R91) landed — see tun.go: the TUN device
+// (internal/platform/tun), the forwarding manager, and the
+// mesh/egress legs. Explain knows TUN-network destinations (see
+// ExplainWithApp) and doctor checks the TUN interface (R149).
 //
 // Trust model (SCOPE §2): inside the network there are no gates. The
 // only admission checks here are roster membership + revocation, which
@@ -572,6 +575,9 @@ func (e *Engine) Publish(svc core.Service) error {
 	if svc.Proto != "tcp" && svc.Proto != "udp" && svc.Proto != "http" {
 		return fmt.Errorf("routing: publish: proto must be tcp, udp or http, got %q", svc.Proto)
 	}
+	if err := ValidateGroup(svc.Group); err != nil {
+		return err
+	}
 	if svc.Port < 1 || svc.Port > 65535 {
 		return fmt.Errorf("routing: publish: port %d out of range", svc.Port)
 	}
@@ -659,6 +665,55 @@ func (e *Engine) RevokeService(name string) error {
 	}
 	e.logf("revoked service %s", name)
 	return nil
+}
+
+// ValidateGroup checks an R159 port-group label: empty (ungrouped)
+// or a lower-case DNS-style label, max 32 chars. The label is
+// normalized to lower case by the caller (Publish stores it as
+// given after validation; the CLI lower-cases it first).
+func ValidateGroup(g string) error {
+	if g == "" {
+		return nil
+	}
+	if len(g) > 32 {
+		return fmt.Errorf("routing: publish: group %q is too long (max 32 chars)", g)
+	}
+	for i, c := range g {
+		ok := c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-'
+		if !ok || i == 0 && c == '-' || i == len(g)-1 && c == '-' {
+			return fmt.Errorf("routing: publish: group %q must be a lower-case label (letters, digits, hyphens, not starting/ending with a hyphen)", g)
+		}
+	}
+	return nil
+}
+
+// RevokeGroup withdraws every locally published service in a group
+// (R159: a port group is revoked together). It errors when the group
+// holds nothing.
+func (e *Engine) RevokeGroup(group string) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	svcs, err := e.loadServices()
+	if err != nil {
+		return 0, err
+	}
+	kept := svcs[:0]
+	n := 0
+	for _, s := range svcs {
+		if s.Group == group {
+			n++
+			continue
+		}
+		kept = append(kept, s)
+	}
+	if n == 0 {
+		return 0, fmt.Errorf("routing: no published service in group %q", group)
+	}
+	if err := e.saveServices(kept); err != nil {
+		return 0, err
+	}
+	e.logf("revoked service group %s (%d services)", group, n)
+	return n, nil
 }
 
 // --- resolution ---
@@ -1028,6 +1083,35 @@ func (e *Engine) ExplainWithApp(app, dst string) (RouteExplanation, error) {
 		}, nil
 	}
 	if ip, err := netip.ParseAddr(dst); err == nil {
+		// Normalize first: a 4-in-6 literal
+		// (::ffff:100.64.x.y) is the same address as its
+		// 4-byte form, but Prefix.Contains and == would both
+		// miss it (m-2, I5 wave B review; doctor checkTUN
+		// already Unmaps).
+		ip = ip.Unmap()
+		if TUNNetwork.Contains(ip) {
+			// A TUN-network address belongs to a roster
+			// device (or to us): the packet goes through the
+			// TUN device and the mesh, direct to that device.
+			// No proto change: Via stays "direct"/"blocked",
+			// the TUN leg is named in the Reason.
+			if ip == TUNAddressFor(e.Self) {
+				return RouteExplanation{
+					Destination: dst, Via: "direct",
+					Reason: "this device's TUN address: delivered locally through the TUN device",
+				}, nil
+			}
+			if dev, ok := e.deviceByTUNAddr(ip); ok {
+				return RouteExplanation{
+					Destination: dst, Via: "direct",
+					Reason: fmt.Sprintf("TUN address of roster device %q: via the TUN device (100.64.0.0/10) to that device", dev.Name),
+				}, nil
+			}
+			return RouteExplanation{
+				Destination: dst, Via: "blocked",
+				Reason: fmt.Sprintf("TUN address %s belongs to no roster device (TUN addresses are derived from PeerIDs; the owner is not in the network)", ip),
+			}, nil
+		}
 		_ = ip
 		return RouteExplanation{
 			Destination: dst, Via: "direct",

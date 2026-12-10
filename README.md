@@ -16,6 +16,39 @@ No interop with the Rust nexus-next nodes or protocol.
 - `SCOPE.md` — requirements (final state, no history)
 - `DESIGN.md` — architecture, 14 modules (M1–M14), parallel work plan
 
+## Connection policy changes reach members within 5 minutes
+
+`nexus connconfig issue` changes connection policy only — which relays
+members may use, rendezvous, transit, max hops. It does not change the
+roster, so it propagates on a different clock than joins and revocations:
+
+- **The manager itself applies the new policy within ~10s** (its daemon
+  re-reads `connconfig.json` on a 10s poll). The daemon log confirms it:
+  `connection config: applied vN (...)`.
+- **Members learn it at their next roster sync, at most 5 minutes later.**
+  Members pull roster + config from the manager every 5 minutes
+  (`RosterSyncInterval`). The manager's push notice only carries the
+  *roster* version, so a config-only change — no roster version bump —
+  sends no notice; the next 5-minute pull compares both versions and
+  pulls, applies, and persists the new config. This is by design, not a
+  bug: the pull gate is the OR of the two versions, so a config-only
+  change is never missed, only delayed.
+- **Roster changes are not delayed.** Joins and revocations bump the
+  roster version, the manager's notice fires, and members pull within
+  seconds — the 5-minute bound applies to config-only changes.
+- **To pull immediately** on a member, run `nexus devices --refresh`:
+  it queries the manager's versions (roster + config) and pulls right
+  away when either is newer.
+- **To confirm a member has the new policy**, run `nexus connconfig show`
+  on that member: it reads the config the member holds and prints its
+  version. `nexus devices` also shows when the last sync ran
+  (`last sync … ago`). Until the member's shown version matches the
+  issued one, the old policy is still in force there.
+- **Future:** when a push/notice channel for config changes lands,
+  members will learn config-only changes in seconds like roster changes,
+  and this section will be updated. Until then, plan policy changes with
+  the 5-minute bound in mind.
+
 ## Build
 
 ```sh

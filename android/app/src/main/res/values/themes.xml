@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.NexusGo" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/obsidian</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_muted</item>
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorOnPrimary">@color/obsidian</item>
+    </style>
+</resources>

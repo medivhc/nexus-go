@@ -8,6 +8,11 @@ import { Services } from "./pages/Services.js";
 import { Paths } from "./pages/Paths.js";
 import { Rules } from "./pages/Rules.js";
 import { Vault } from "./pages/Vault.js";
+import { Terminal } from "./pages/Terminal.js";
+import { Network } from "./pages/Network.js";
+import { Browser } from "./pages/Browser.js";
+import { Desktop } from "./pages/Desktop.js";
+import { SharePage } from "./pages/Share.js";
 import { Chip } from "./components/ui.js";
 
 const TITLES: Record<string, string> = {
@@ -17,11 +22,21 @@ const TITLES: Record<string, string> = {
   "#/paths": "路径",
   "#/rules": "规则",
   "#/vault": "Vault",
+  "#/terminal": "终端",
+  "#/network": "网络参数",
+  "#/browser": "浏览器节点",
+  "#/desktop": "远程桌面",
+  "#/share": "分享",
 };
 
 function routeFromHash(): string {
-  const h = window.location.hash || "#/";
-  return TITLES[h] ? h : "#/";
+  const h = (window.location.hash || "#/").split("?")[0];
+  if (TITLES[h]) return h;
+  // Desktop and Share are opened from a service or a share link,
+  // never from the sidebar — match by prefix.
+  if (h.startsWith("#/desktop")) return "#/desktop";
+  if (h.startsWith("#/share/")) return "#/share";
+  return "#/";
 }
 
 /** Page-level error boundary: a crashing page shows its own fallback and
@@ -52,6 +67,18 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
+  // R32 — closing the page leaves: revoke the web session on
+  // pagehide (beacon with keepalive; best-effort — the server
+  // expires the session anyway). The session token itself lives
+  // only in JS memory, never in storage.
+  useEffect(() => {
+    const onHide = () => {
+      void handle.api.revokeWebSession();
+    };
+    window.addEventListener("pagehide", onHide);
+    return () => window.removeEventListener("pagehide", onHide);
+  }, [handle]);
+
   return (
     <ApiContext.Provider value={handle}>
       <div className="flex min-h-screen bg-[#05080e] text-slate-200">
@@ -77,6 +104,13 @@ export function App() {
                 <span className="h-2 w-2 rounded-full bg-emerald-400" />
                 在线
               </span>
+              <a
+                href="#/browser"
+                className="flex h-9 items-center rounded-full border border-white/10 bg-white/5 px-3 text-sm text-slate-300 hover:bg-white/10"
+                title="浏览器临时节点：会话与通行密钥（R28/R29/R32）"
+              >
+                浏览器节点
+              </a>
               <span
                 className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-slate-400"
                 title="通知（未接线）"
@@ -98,6 +132,11 @@ export function App() {
             {route === "#/paths" && <Paths />}
             {route === "#/rules" && <Rules />}
             {route === "#/vault" && <Vault />}
+            {route === "#/terminal" && <Terminal />}
+            {route === "#/network" && <Network />}
+            {route === "#/browser" && <Browser />}
+            {route === "#/desktop" && <Desktop />}
+            {route === "#/share" && <SharePage />}
           </PageGuard>
           <footer className="mt-8 text-center text-xs text-slate-600">
             Nexus Go v0.1.0 · 管理控制台（M10）· 数据只走 M3 Connect API

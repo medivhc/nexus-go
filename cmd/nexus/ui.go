@@ -52,6 +52,7 @@ import (
 
 	"github.com/medivhc/nexus-go/internal/control"
 	"github.com/medivhc/nexus-go/internal/identity"
+	"github.com/medivhc/nexus-go/internal/platform"
 )
 
 func init() { Register("ui", runUI) }
@@ -59,7 +60,7 @@ func init() { Register("ui", runUI) }
 const uiHelp = `nexus ui — local web console entry point (R158)
 
 Usage:
-  nexus ui [--no-browser] [--listen :4433]
+  nexus ui [--no-browser] [--listen <addr>]
 
 Starts the daemon if it is not running, then opens the browser at
 the loopback console, logged in with the R158 loopback token — no
@@ -75,8 +76,13 @@ Flags:
   --no-browser   print the console URL without opening a browser
                  (use on headless machines)
   --listen <addr> listen address for the daemon when nexus ui has
-                 to start one (default :4433, the same default as
-                 nexus daemon)
+                 to start one. Without it the daemon is started
+                 with no --listen flag, so it inherits the
+                 configured address — the one init/join recorded
+                 (listen.json, then the roster's own entry), or
+                 :4433 when nothing is recorded — exactly as a
+                 bare nexus daemon does. An explicit --listen
+                 wins over the configured address.
 
 On a machine without a browser the command still succeeds and prints
 the URL. The console page itself is served by the daemon (M10): if
@@ -104,7 +110,13 @@ var uiOpenBrowser = openBrowser
 
 func runUI(args []string) error {
 	noBrowser := false
-	listen := ":4433"
+	// listen is empty when the user gave no --listen: ui then
+	// starts the daemon with no --listen flag either, so the
+	// daemon inherits the configured address (C4b, listen.json /
+	// roster / :4433) instead of ui forcing the :4433 default
+	// past it. An explicit --listen is passed through verbatim
+	// and wins, as before.
+	listen := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -202,12 +214,13 @@ func probeConsole(consoleURL string) bool {
 
 // ensureDaemonRunning returns (started, controlAddr, err): it
 // reuses the running daemon when its control plane answers, and
-// starts one on listen (then waits for it) otherwise. started is
-// true only when the daemon now running is the process this call
-// spawned (pid match against daemon.json): when two `nexus ui`
-// race, the loser spawns a process that fails to bind and then
-// reuses the winner's daemon — that is "already running", not
-// "started".
+// starts one (then waits for it) otherwise. listen is the address
+// to start it on, or "" to start a bare daemon that inherits the
+// configured address. started is true only when the daemon now
+// running is the process this call spawned (pid match against
+// daemon.json): when two `nexus ui` race, the loser spawns a
+// process that fails to bind and then reuses the winner's daemon
+// — that is "already running", not "started".
 func ensureDaemonRunning(listen string) (bool, string, error) {
 	if addr, err := control.ReadControlAddr(); err == nil {
 		if probeControlAddr(addr) == nil {
@@ -251,6 +264,18 @@ func probeControlAddr(addr string) error {
 	return conn.Close()
 }
 
+// uiDaemonArgs returns the argv for the daemon ui starts: a bare
+// "daemon" when ui got no --listen (""), so the daemon inherits
+// the configured listen address via resolveDaemonListen exactly
+// as a bare `nexus daemon` does, or "daemon --listen <addr>"
+// when the user gave one explicitly (explicit flag wins).
+func uiDaemonArgs(listen string) []string {
+	if listen == "" {
+		return []string{"daemon"}
+	}
+	return []string{"daemon", "--listen", listen}
+}
+
 // startDaemonDetached starts this binary's daemon subcommand as a
 // detached background process (new session, so it survives nexus ui
 // exiting), with stdin from /dev/null and stdout/stderr appended to
@@ -276,11 +301,11 @@ func startDaemonDetached(listen string) (int, error) {
 		return 0, fmt.Errorf("open /dev/null: %w", err)
 	}
 	defer devNull.Close()
-	cmd := exec.Command(exe, "daemon", "--listen", listen)
+	cmd := exec.Command(exe, uiDaemonArgs(listen)...)
 	cmd.Stdin = devNull
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	cmd.SysProcAttr = daemonSysProcAttr()
+	platform.DetachForDaemon(cmd)
 	// The child keeps its own copies of the log fds; the parent
 	// closes its copies after Start returns.
 	if err := cmd.Start(); err != nil {

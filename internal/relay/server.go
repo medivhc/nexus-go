@@ -37,8 +37,12 @@ type RevocationChecker interface {
 //	0x02 terminal -> OnTerminalStream, when set (M4; see below)
 //	0x03 service -> ServiceHandler when wired (M5, I2); logged and
 //	                  closed when not (I1 behaviour)
+//	0x04 file    -> refused explicitly: the file workspace is a V1.1
+//	                  interface placeholder (M7, I5 A3) — the stream
+//	                  is logged as unimplemented and closed, never
+//	                  mistaken for an unknown kind.
 //	0x05 relay   -> Forwarder (forward.go)
-//	other        -> logged and closed (0x04 files land in V1.1)
+//	other        -> logged and closed
 //
 // The transport must already be listening (Transport.Listen was called by
 // the caller, e.g. cmd/nexus daemon); Serve only runs the Accept loop.
@@ -114,21 +118,45 @@ type Server struct {
 	// streams) and may run long: an attach lives as long as the
 	// client stays attached.
 	OnTerminalStream func(ctx context.Context, peer core.PeerID, stream Stream)
+	// DatagramHandler, when set, receives QUIC datagrams (RFC 9221)
+	// arriving on accepted direct connections (R91 TUN mesh leg:
+	// the routing TUN manager). It runs on a dedicated goroutine
+	// per connection, with a copy of each datagram, and must never
+	// block: a slow handler stalls that connection's datagram pump
+	// only, not the stream loop. Admission is the handler's job
+	// (the TUN manager checks roster membership + revocation) —
+	// the relay only routes, it never admits. Relayed connections
+	// never reach this hook: their datagrams do not exist (I4),
+	// so only direct peers can send datagrams. When unset, inbound
+	// datagrams are not read at all.
+	DatagramHandler func(ctx context.Context, peer core.PeerID, payload []byte)
 	// Rendezvous is the hole-punch coordination registry (R130, op
 	// 0x07). Nil means a fresh registry is created by init().
 	Rendezvous *RendezvousRegistry
 	// Reachability is the reachability-advert store (R133, op 0x08).
 	// Nil means a fresh store is created by init().
 	Reachability *ReachabilityStore
+	// AcceptWorkers is how many concurrent Accept loops Serve runs
+	// (I5-D2, M-1): one loop's drain rate is capped by a single
+	// application handshake (~1 RTT; ~330ms to the far node), so a
+	// burst of inbound handshakes pins quic-go's 32-deep accept
+	// queue full and dialers see CONNECTION_REFUSED. Concurrent
+	// Accept calls are safe (quic-go's Listener.Accept is, and
+	// each call runs its own handshake outside any lock), so N
+	// workers drain ~N handshakes at once. Zero means
+	// defaultAcceptWorkers. Tests set 1 to reproduce serial
+	// behaviour.
+	AcceptWorkers int
 
-	join      *JoinHandler
-	sync      *RosterSyncHandler
-	identify  *IdentifyHandler
-	subscribe *SubscribeHandler
-	subs      *SubscriberRegistry
-	announce  *AddrAnnounceHandler
-	forward   *Forwarder
-	once      sync.Once
+	join         *JoinHandler
+	sync         *RosterSyncHandler
+	identify     *IdentifyHandler
+	subscribe    *SubscribeHandler
+	subs         *SubscriberRegistry
+	announce     *AddrAnnounceHandler
+	announceSelf *SelfAnnounceHandler
+	forward      *Forwarder
+	once         sync.Once
 
 	// conns is the live inbound connection registry, keyed by peer:
 	// revocation propagation (I2-TASK.md §1 (b)) closes a newly
@@ -161,6 +189,7 @@ func (s *Server) init() {
 		s.subs = NewSubscriberRegistry()
 		s.subscribe = &SubscribeHandler{Store: s.Store, Subs: s.subs, Logger: s.Logger}
 		s.announce = &AddrAnnounceHandler{Store: s.Store, Logger: s.Logger}
+		s.announceSelf = &SelfAnnounceHandler{Store: s.Store, Logger: s.Logger}
 		if s.Rendezvous == nil {
 			s.Rendezvous = NewRendezvousRegistry()
 		}
@@ -189,7 +218,85 @@ func (s *Server) init() {
 	})
 }
 
-// Serve runs the Accept loop until ctx ends or the transport can no
+// acceptPressureWindow / acceptPressureMin bound the accept-pressure
+// detector (I5-A4, M-1): a burst of failed accepts means inbound
+// handshakes arrive faster than the Accept workers can drain them —
+// quic-go's accept queue is 32 deep, so a sustained burst pins it
+// full and dialers start seeing CONNECTION_REFUSED. Healthy
+// background is ~1–2 failed accepts per minute (parallel-dial losers
+// closed with "dial: superseded"); 10 failures in 10s is ~300x
+// background, so the line fires within seconds of a storm onset and
+// at most once per window while it lasts. It is a log line only: it
+// never changes accept behaviour.
+//
+// defaultAcceptWorkers is the Serve worker count when AcceptWorkers
+// is unset: 8 parallel handshakes drain a full 32-deep queue of
+// ~330ms far-node handshakes in ~1.3s, against ~10.6s for a single
+// loop — comfortably inside one dial timeout — while staying far
+// below any goroutine or socket pressure (workers block in Accept
+// when idle).
+const (
+	acceptPressureWindow = 10 * time.Second
+	acceptPressureMin    = 10
+	defaultAcceptWorkers = 8
+)
+
+// acceptPressureTracker is the shared failed-accept detector for
+// Serve's workers (I5-D2): the A4 version kept its window in Serve's
+// locals, which only works for a single loop. All workers record
+// here; noteFailure returns whether the pressure line should be
+// logged now, with the per-reason counts for the line.
+type acceptPressureTracker struct {
+	mu          sync.Mutex
+	failTimes   []time.Time
+	failReasons []string
+	lastLog     time.Time
+}
+
+// noteFailure records one failed accept and reports whether the
+// pressure line fires on this failure, with the window's counts.
+func (p *acceptPressureTracker) noteFailure(err error) (log bool, n, superseded, timeout, reset, refused, unreachable, other int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	p.failTimes = append(p.failTimes, now)
+	p.failReasons = append(p.failReasons, ClassifyDialError(err))
+	cutoff := now.Add(-acceptPressureWindow)
+	keep := 0
+	for i, t := range p.failTimes {
+		if !t.Before(cutoff) {
+			p.failTimes[keep] = p.failTimes[i]
+			p.failReasons[keep] = p.failReasons[i]
+			keep++
+		}
+	}
+	p.failTimes = p.failTimes[:keep]
+	p.failReasons = p.failReasons[:keep]
+	n = len(p.failTimes)
+	for _, r := range p.failReasons {
+		switch r {
+		case "superseded":
+			superseded++
+		case "timeout":
+			timeout++
+		case "reset":
+			reset++
+		case "refused":
+			refused++
+		case "unreachable":
+			unreachable++
+		default:
+			other++
+		}
+	}
+	if n >= acceptPressureMin && now.Sub(p.lastLog) >= acceptPressureWindow {
+		p.lastLog = now
+		log = true
+	}
+	return log, n, superseded, timeout, reset, refused, unreachable, other
+}
+
+// Serve runs the Accept loops until ctx ends or the transport can no
 // longer accept. A failed handshake (a client that connects and aborts
 // mid-handshake — e.g. a parallel-dial loser the dialer closed with
 // "dial: superseded") is NOT fatal: it is logged and the loop keeps
@@ -198,8 +305,38 @@ func (s *Server) init() {
 // keeps a client that hammers failing handshakes from spinning the
 // loop. (Live-test catch 2026-12-09: the first version returned the
 // first Accept error, so one aborted handshake killed the xc daemon.)
+//
+// The loops run concurrently (AcceptWorkers of them, default 8):
+// Transport.Accept does the QUIC accept plus the application
+// handshake inline (~1 RTT per connection), so a single loop drains
+// at most ~3 far-node handshakes a second and a burst pins quic-go's
+// 32-deep accept queue (I5-A4 §2.2). Workers share one pressure
+// tracker and the accept counters (RecordAccept); the first terminal
+// error ends Serve.
 func (s *Server) Serve(ctx context.Context) error {
 	s.init()
+	workers := s.AcceptWorkers
+	if workers <= 0 {
+		workers = defaultAcceptWorkers
+	}
+	pressure := &acceptPressureTracker{}
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			errCh <- s.acceptLoop(ctx, pressure)
+		}()
+	}
+	// The first terminal error ends Serve; a ctx cancellation makes
+	// every loop return nil. The remaining loops exit on their own
+	// when the transport closes or ctx ends (the daemon cancels ctx
+	// on shutdown), so Serve does not wait for them here.
+	return <-errCh
+}
+
+// acceptLoop is one Serve worker: Accept, hand the connection to
+// handleConn in its own goroutine, repeat. See Serve for the error
+// contract.
+func (s *Server) acceptLoop(ctx context.Context, pressure *acceptPressureTracker) error {
 	for {
 		conn, err := s.Transport.Accept(ctx)
 		if err != nil {
@@ -209,7 +346,15 @@ func (s *Server) Serve(ctx context.Context) error {
 			if errors.Is(err, transport.ErrClosed) || errors.Is(err, transport.ErrNotListening) {
 				return fmt.Errorf("relay: accept connection: %w", err)
 			}
+			RecordAccept(false, err)
 			s.logf("accept failed (continuing): %v", err)
+			// Accept-pressure detector (I5-A4): count failures in a
+			// sliding window and log once per window when the rate
+			// says the Accept drain is saturated.
+			if log, n, superseded, timeout, reset, refused, unreachable, other := pressure.noteFailure(err); log {
+				s.logf("accept pressure: %d failed accepts in %s (superseded=%d timeout=%d reset=%d refused=%d unreachable=%d other=%d) — inbound handshakes exceed the Accept drain; dialers may see CONNECTION_REFUSED",
+					n, acceptPressureWindow, superseded, timeout, reset, refused, unreachable, other)
+			}
 			select {
 			case <-ctx.Done():
 				return nil
@@ -217,6 +362,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			continue
 		}
+		RecordAccept(true, nil)
 		go s.handleConn(ctx, conn)
 	}
 }
@@ -247,6 +393,14 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 		// time it dials (TerminatePeers).
 		s.trackConn(peer, conn)
 		defer s.untrackConn(peer, conn)
+		// Datagram pump (R91): when a handler is wired, one
+		// goroutine reads this connection's QUIC datagrams for
+		// as long as the connection lives. It runs beside the
+		// AcceptStream loop, never in it: a datagram-heavy peer
+		// must not stall stream dispatch.
+		if s.DatagramHandler != nil {
+			go s.pumpDatagrams(ctx, conn, peer)
+		}
 		// A connection from the manager is a pull opportunity
 		// (I2-TASK.md §1): the syncer re-checks the roster version
 		// on it. Async, so a slow pull never stalls this loop.
@@ -260,6 +414,24 @@ func (s *Server) handleConn(ctx context.Context, conn Conn) {
 			return
 		}
 		go s.handleStream(ctx, conn, stream)
+	}
+}
+
+// pumpDatagrams reads QUIC datagrams from one accepted connection
+// until the connection closes (ReceiveDatagram errors) or ctx ends,
+// handing a copy of each to the DatagramHandler. The copy matters:
+// a handler may retain the payload past the call, and the
+// transport reuses no buffer it must not outlive — copying is the
+// cheap, obviously-correct contract.
+func (s *Server) pumpDatagrams(ctx context.Context, conn Conn, peer core.PeerID) {
+	for {
+		payload, err := conn.ReceiveDatagram(ctx)
+		if err != nil {
+			return
+		}
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		s.DatagramHandler(ctx, peer, cp)
 	}
 }
 
@@ -364,6 +536,14 @@ func (s *Server) handleStream(ctx context.Context, conn Conn, stream Stream) {
 		if err := s.forward.Handle(ctx, conn, stream); err != nil {
 			s.logf("relay stream: %v", err)
 		}
+	case transport.StreamFile:
+		// M7 (I5 A3): the file stream type is reserved, but the
+		// workspace is a V1.1 interface placeholder — there is no
+		// handler yet. Refuse explicitly (and say so in the log)
+		// instead of falling through to "unknown kind": a V1.1
+		// peer gets a clean close, and the log names the reason.
+		peer, _ := conn.PeerID()
+		s.logf("file stream from %x: workspace not implemented in V1 (M7 placeholder), closing", peer)
 	default:
 		peer, _ := conn.PeerID()
 		s.logf("unknown stream kind 0x%02x from %x: closing", kind, peer)
@@ -456,7 +636,8 @@ func (s *Server) handleTerminalStream(ctx context.Context, peer core.PeerID, str
 // subscribe (0x05) to the SubscribeHandler, NAT probe (0x06) to the
 // NAT probe handler, rendezvous (0x07) to the rendezvous handler,
 // reachability advert (0x08) to the reachability handler, and address
-// announce (0x09) to the AddrAnnounceHandler. The op byte is read
+// announce (0x09) to the AddrAnnounceHandler, self-description
+// announce (0x0A) to the SelfAnnounceHandler. The op byte is read
 // here, so the join handler's own layout (Handshake first) is
 // unchanged, and the relayed control endpoint routes through this same
 // function with the originator peer.
@@ -496,6 +677,8 @@ func (s *Server) handleControlOpConn(ctx context.Context, conn Conn, peer core.P
 		return s.handleReachability(peer, stream)
 	case controlOpAnnounceAddrs:
 		return s.announce.HandleAs(ctx, peer, stream)
+	case controlOpAnnounceSelf:
+		return s.announceSelf.HandleAs(ctx, peer, stream)
 	default:
 		s.logf("unknown control op 0x%02x from %x: closing", op, peer)
 		return fmt.Errorf("relay: unknown control op 0x%02x", op)
